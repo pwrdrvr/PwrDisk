@@ -1269,6 +1269,67 @@ fn remote_review_never_deletes_even_through_direct_actions(
     assert!(temp.path().join("keep/notes.txt").exists());
 }
 
+/// A scan that failed or was stopped leaves no walk and no tree, so "Worth
+/// a look" must not go on waiting for one that is not coming.
+#[gpui_kit::test]
+fn a_scan_that_ended_without_a_tree_is_not_waited_for(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let saved_tree = read(&view, cx, |app| app.tree.clone());
+
+    update(&view, cx, |app, _| {
+        app.tree = None;
+        app.insights.clear();
+        app.scan = Some(disktree_core::scan::ScanHandle::spawn(
+            temp.path().into(),
+            options(),
+        ));
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-waiting").is_some());
+    assert!(cx.debug_bounds("insights-unscanned").is_none());
+    assert!(cx.debug_bounds("insights-none").is_none());
+
+    // Failed scan with no tree.
+    update(&view, cx, |app, _| {
+        if let Some(scan) = app.scan.take() {
+            scan.cancel();
+        }
+        app.scan_error = Some("fixture scan failed".into());
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("scan-error").is_some(), "it says so");
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(
+        cx.debug_bounds("insights-unscanned").is_some(),
+        "no scan is left to wait for"
+    );
+
+    // Stopped/cancelled scan with no tree.
+    update(&view, cx, |app, _| {
+        app.scan_error = None;
+        app.progress.cancelled = true;
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(
+        cx.debug_bounds("insights-unscanned").is_some(),
+        "stopped scan with no tree is not waited for"
+    );
+
+    // Completed scan with a tree and no suggestions.
+    update(&view, cx, |app, _| {
+        app.progress.cancelled = false;
+        app.tree = saved_tree;
+        app.insights.clear();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-none").is_some());
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(cx.debug_bounds("insights-unscanned").is_none());
+}
+
 #[gpui_kit::test]
 fn a_failed_remote_scan_stops_showing_the_reading_screen(
     cx: &mut TestAppContext,

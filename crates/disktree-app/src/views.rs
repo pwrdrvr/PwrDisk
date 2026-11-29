@@ -3989,6 +3989,23 @@ fn insight_bytes(
     }
 }
 
+/// The selector and quiet header note when `Worth a look` has no rows:
+/// a finished tree has none to suggest, an active walk has not finished
+/// yet, and a failed or stopped scan with no tree is not waited for.
+const fn worth_empty_note(
+    has_tree: bool,
+    is_indexing: bool,
+) -> (&'static str, &'static str) {
+    if has_tree {
+        ("insights-none", "none")
+    } else if is_indexing {
+        ("insights-waiting", "after the scan")
+    } else {
+        // Cancelled, or failed: there is none to wait for.
+        ("insights-unscanned", "nothing scanned")
+    }
+}
+
 fn worth_head(
     app: &Disktree,
     theme: &Theme,
@@ -4003,14 +4020,11 @@ fn worth_head(
     if app.insights.is_empty() {
         // Listed rows are suggestions for review, so an empty list says
         // there are none, never that nothing is disposable.
-        return head.child(head_note(
-            if app.tree().is_some() {
-                "none"
-            } else {
-                "after the scan"
-            },
-            theme,
-        ));
+        let (selector, line) =
+            worth_empty_note(app.tree().is_some(), app.is_indexing());
+        return head.child(
+            head_note(line, theme).debug_selector(move || selector.into()),
+        );
     }
     head.when(total > 0, |head| {
         head.child(
@@ -8838,5 +8852,43 @@ mod tests {
             status.blocked(Path::new(&path.to_string_lossy().into_owned())),
             None
         );
+    }
+
+    #[test]
+    fn worth_empty_note_matches_scan_state_invariant() {
+        use proptest::prelude::*;
+        let mut runner =
+            proptest::test_runner::TestRunner::new(ProptestConfig {
+                cases: 64,
+                failure_persistence: None,
+                ..ProptestConfig::default()
+            });
+        runner
+            .run(
+                &(any::<bool>(), any::<bool>()),
+                |(has_tree, is_indexing)| {
+                    let (selector, line) =
+                        worth_empty_note(has_tree, is_indexing);
+                    if has_tree {
+                        prop_assert_eq!(
+                            (selector, line),
+                            ("insights-none", "none")
+                        );
+                    } else if is_indexing {
+                        prop_assert_eq!(
+                            (selector, line),
+                            ("insights-waiting", "after the scan")
+                        );
+                    } else {
+                        prop_assert_eq!(
+                            (selector, line),
+                            ("insights-unscanned", "nothing scanned")
+                        );
+                        prop_assert_ne!(line, "after the scan");
+                    }
+                    Ok(())
+                },
+            )
+            .expect("worth_empty_note invariant");
     }
 }
