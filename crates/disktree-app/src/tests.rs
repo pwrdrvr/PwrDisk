@@ -2039,7 +2039,114 @@ fn a_click_on_a_file_at_the_top_selects_it_and_opens_nothing(
 }
 
 #[gpui_kit::test]
-fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
+fn right_click_opens_a_directory_and_reveals_a_file(cx: &mut TestAppContext) {
+    use crate::state::FileManagerAction;
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("inner.bin"), vec![b'a'; 200_000]).expect("write");
+    let file = root.join("standalone.bin");
+    std::fs::write(&file, vec![b'b'; 200_000]).expect("write");
+
+    let (view, cx) = view_over(root, cx);
+    update(&view, cx, |app, _| {
+        app.recorded_file_manager = Some(Vec::new());
+    });
+    draw(cx);
+
+    let (dir_crumbs, dir_point, file_crumbs, file_point) =
+        update(&view, cx, |app, _| {
+            let dir_crumbs = app.crumbs_for_path(&dir).expect("dir crumbs");
+            let file_crumbs = app.crumbs_for_path(&file).expect("file crumbs");
+            let origin = app.treemap_origin.get();
+            let dir_tile = app
+                .layout()
+                .expect("layout")
+                .iter()
+                .find(|tile| tile.crumbs() == dir_crumbs.as_slice())
+                .expect("dir tile");
+            // Click the directory header band so hit testing lands on the
+            // directory tile itself rather than its child file.
+            let band = dir_tile.header.expect("dir header");
+            let screen = app.view.project(band);
+            let dir_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            let file_rect = app.tile_rect(&file_crumbs).expect("file rect");
+            let screen = app.view.project(file_rect);
+            let file_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            (dir_crumbs, dir_point, file_crumbs, file_point)
+        });
+
+    // Right-clicking a directory opens it directly in the file manager.
+    cx.simulate_mouse_down(
+        dir_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        dir_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(dir_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::OpenDirectory(dir.clone())]);
+
+    // Pressing `o` on the same directory still reveals it in its parent.
+    press(cx, "o");
+    let actions = update(&view, cx, |app, _| {
+        app.recorded_file_manager
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    });
+    assert_eq!(actions, vec![FileManagerAction::Reveal(dir)]);
+
+    // Right-clicking a file reveals it selected in its parent, never opening
+    // (which would execute it).
+    cx.simulate_mouse_down(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(file_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::Reveal(file)]);
+}
+
+#[gpui_kit::test]
+fn right_click_selects_the_tile_and_opens_it(cx: &mut TestAppContext) {
     cx.update(init);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
@@ -2068,7 +2175,7 @@ fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
     });
 
     // The test platform cannot open a file manager, so take the path away
-    // first: the reveal then reports it instead of reaching the platform.
+    // first: the click then reports it instead of reaching the platform.
     if path.is_dir() {
         std::fs::remove_dir_all(&path).expect("remove");
     } else {
@@ -2093,8 +2200,164 @@ fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
     assert_eq!(selected, Some(target), "the clicked tile is selected");
     assert!(
         notice.is_some_and(|text| text.contains("no longer on disk")),
-        "the reveal ran for it"
+        "the click reached the file manager step"
     );
+}
+
+/// Property oracle: `open_target` opens only a local, still-present real
+/// directory (`symlink_metadata(&path).is_dir()`). Files and every kind of
+/// symlink (including symlinks to directories and dangling symlinks) are
+/// revealed in their parent so a file is never executed and links are never
+/// followed. `reveal_target` always reveals present local paths. Neither acts
+/// on a remote scan or a missing path.
+#[gpui_kit::test]
+fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
+    use crate::state::FileManagerAction;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Dir,
+        File,
+        #[cfg(unix)]
+        SymlinkToDir,
+        #[cfg(unix)]
+        SymlinkToFile,
+        #[cfg(unix)]
+        DanglingSymlink,
+        RemovedDir,
+        RemovedFile,
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+
+    let dir = root.join("real_dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("inside.bin"), vec![b'd'; 4096]).expect("write");
+
+    let file = root.join("script.sh");
+    std::fs::write(&file, b"#!/bin/sh\necho never\n").expect("write");
+
+    let removed_dir = root.join("gone_dir");
+    std::fs::create_dir_all(&removed_dir).expect("mkdir");
+    std::fs::write(removed_dir.join("old.bin"), vec![b'g'; 4096])
+        .expect("write");
+
+    let removed_file = root.join("gone.bin");
+    std::fs::write(&removed_file, vec![b'f'; 4096]).expect("write");
+
+    #[cfg(unix)]
+    let (link_to_dir, link_to_file, dangling_link) = {
+        use std::os::unix::fs::symlink;
+        let link_to_dir = root.join("link_to_dir");
+        symlink(&dir, &link_to_dir).expect("symlink dir");
+        let link_to_file = root.join("link_to_file");
+        symlink(&file, &link_to_file).expect("symlink file");
+        let dangling_link = root.join("dangling_link");
+        symlink(root.join("does_not_exist"), &dangling_link)
+            .expect("dangling symlink");
+        (link_to_dir, link_to_file, dangling_link)
+    };
+
+    let (view, cx) = view_over(root, cx);
+    std::fs::remove_dir_all(&removed_dir).expect("remove dir");
+    std::fs::remove_file(&removed_file).expect("remove file");
+
+    let path_for = |kind: Kind| -> PathBuf {
+        match kind {
+            Kind::Dir => dir.clone(),
+            Kind::File => file.clone(),
+            #[cfg(unix)]
+            Kind::SymlinkToDir => link_to_dir.clone(),
+            #[cfg(unix)]
+            Kind::SymlinkToFile => link_to_file.clone(),
+            #[cfg(unix)]
+            Kind::DanglingSymlink => dangling_link.clone(),
+            Kind::RemovedDir => removed_dir.clone(),
+            Kind::RemovedFile => removed_file.clone(),
+        }
+    };
+
+    #[cfg(unix)]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::SymlinkToDir,
+        Kind::SymlinkToFile,
+        Kind::DanglingSymlink,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+    #[cfg(not(unix))]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+
+    let cx = std::cell::RefCell::new(cx);
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(
+            &(kinds, any::<bool>(), any::<bool>()),
+            |(kind, remote, use_open)| {
+                let target = path_for(kind);
+                let mut cx = cx.borrow_mut();
+                let (actions, notice) = update(&view, &mut cx, |app, cx| {
+                    app.remote = remote.then(|| "dev".into());
+                    app.recorded_file_manager = Some(Vec::new());
+                    app.clear_notice(cx);
+                    let crumbs =
+                        app.crumbs_for_path(&target).expect("in scanned tree");
+                    app.select(Some(crumbs), cx);
+                    if use_open {
+                        app.open_target(cx);
+                    } else {
+                        app.reveal_target(cx);
+                    }
+                    let actions = app
+                        .recorded_file_manager
+                        .as_mut()
+                        .map(std::mem::take)
+                        .unwrap_or_default();
+                    let notice = app.notice().map(|(text, _)| text);
+                    (actions, notice)
+                });
+
+                if remote {
+                    prop_assert!(actions.is_empty());
+                    prop_assert!(notice.is_none());
+                    return Ok(());
+                }
+
+                // Filesystem oracle via symlink_metadata (never follows links).
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    let expected = if use_open && meta.is_dir() {
+                        FileManagerAction::OpenDirectory(target)
+                    } else {
+                        FileManagerAction::Reveal(target)
+                    };
+                    prop_assert_eq!(actions, vec![expected]);
+                    prop_assert!(notice.is_none());
+                } else {
+                    prop_assert!(actions.is_empty());
+                    let missing_notice = notice
+                        .as_deref()
+                        .is_some_and(|text| text.contains("no longer on disk"));
+                    prop_assert!(missing_notice, "notice: {notice:?}");
+                }
+                Ok(())
+            },
+        )
+        .expect("file manager dispatch invariant");
 }
 
 #[gpui_kit::test]
