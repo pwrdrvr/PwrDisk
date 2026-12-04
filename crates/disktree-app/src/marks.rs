@@ -24,9 +24,10 @@ pub mod work {
         pub static RENDERS: Cell<usize> = const { Cell::new(0) };
         pub static PLANS: Cell<usize> = const { Cell::new(0) };
         pub static REFRESHES: Cell<usize> = const { Cell::new(0) };
+        pub static REFRESH_BYTE_LOOKUPS: Cell<usize> = const { Cell::new(0) };
         pub static TILES: Cell<usize> = const { Cell::new(0) };
         pub static MARKING: Cell<usize> = const { Cell::new(0) };
-        pub static BELOW: Cell<usize> = const { Cell::new(0) };
+        pub static BELOW_CANDIDATES: Cell<usize> = const { Cell::new(0) };
         pub static COMPACTION: Cell<usize> = const { Cell::new(0) };
         pub static REVIEW: Cell<usize> = const { Cell::new(0) };
         pub static REVIEW_ROWS: Cell<usize> = const { Cell::new(0) };
@@ -45,8 +46,10 @@ pub mod work {
         RENDERS.set(0);
         PLANS.set(0);
         REFRESHES.set(0);
+        REFRESH_BYTE_LOOKUPS.set(0);
         TILES.set(0);
         MARKING.set(0);
+        BELOW_CANDIDATES.set(0);
         COMPACTION.set(0);
         REVIEW.set(0);
         REVIEW_ROWS.set(0);
@@ -171,12 +174,12 @@ impl Marks {
         self.index
             .range((Excluded(PathKey::new(path, style)), Unbounded))
             .map(|(_, entry)| entry)
-            .take_while(|entry| style.is_below(&entry.path, path))
-            .map(|entry| {
+            .take_while(|entry| {
                 #[cfg(test)]
-                work::BELOW.set(work::BELOW.get() + 1);
-                entry.bytes
+                work::BELOW_CANDIDATES.set(work::BELOW_CANDIDATES.get() + 1);
+                style.is_below(&entry.path, path)
             })
+            .map(|entry| entry.bytes)
             .sum()
     }
 
@@ -285,17 +288,24 @@ impl Marks {
         for item in &mut self.items {
             #[cfg(test)]
             work::step();
-            if let Some((_, node)) = resolver.resolve(&item.path) {
-                item.bytes = node.bytes;
+            let bytes = if let Some((_, node)) = resolver.resolve(&item.path) {
                 item.is_dir = node.is_dir();
                 item.hidden = is_hidden(&item.path, style);
+                node.bytes
             } else {
-                item.bytes = 0;
+                0
+            };
+            if item.bytes == bytes {
+                continue;
             }
+            item.bytes = bytes;
+            #[cfg(test)]
+            work::REFRESH_BYTE_LOOKUPS
+                .set(work::REFRESH_BYTE_LOOKUPS.get() + 1);
             if let Some(entry) =
                 self.index.get_mut(&PathKey::new(&item.path, style))
             {
-                entry.bytes = item.bytes;
+                entry.bytes = bytes;
             }
         }
     }
@@ -463,9 +473,10 @@ mod tests {
     }
 
     #[test]
-    fn discount_visits_only_removed_descendants_of_each_mark() {
+    fn discount_candidate_visits_scale_with_the_matched_descendants() {
         let style = PathStyle::Posix;
-        let counts = [32, 64, 128].map(|count| {
+        let sizes = [32, 64, 128];
+        let counts = sizes.map(|count| {
             let mut gone = Marks::default();
             let mut marks = Marks::default();
             for n in 0..count {
@@ -473,13 +484,20 @@ mod tests {
                 gone.toggle(target(&format!("{parent}/child"), 7), style);
                 marks.toggle(target(&parent, 11), style);
             }
-            work::BELOW.set(0);
+            work::BELOW_CANDIDATES.set(0);
             marks.discount(&gone, style);
             assert!(marks.items().iter().all(|item| item.bytes == 4));
-            work::BELOW.get()
+            work::BELOW_CANDIDATES.get()
         });
-        eprintln!("discount visits at 32, 64, and 128 marks: {counts:?}");
-        assert_eq!(counts, [32, 64, 128]);
+        eprintln!("discount candidate visits at {sizes:?} marks: {counts:?}");
+        // Each lookup sees its descendant and at most one entry after it.
+        assert!(
+            counts
+                .into_iter()
+                .zip(sizes)
+                .all(|(work, marks)| work <= 2 * marks),
+            "discount visited too many candidates: {counts:?}"
+        );
     }
 
     fn target(path: &str, bytes: u64) -> Target {
@@ -489,6 +507,27 @@ mod tests {
             is_dir: false,
             hidden: false,
         }
+    }
+
+    #[test]
+    fn refresh_looks_up_only_changed_byte_counts_in_the_index() {
+        let style = PathStyle::Native;
+        let root_path = Path::new("/home/tobi");
+        let root = tree();
+        let mut marks = Marks::default();
+        marks.toggle(target("/home/tobi/.cache", 900), style);
+        marks.toggle(target("/home/tobi/notes.bin", 100), style);
+        marks.toggle(target("/home/tobi/missing", 500), style);
+
+        let counts = [Metric::Bytes, Metric::Files].map(|metric| {
+            work::REFRESH_BYTE_LOOKUPS.set(0);
+            marks.refresh(root_path, root.root(), metric, style);
+            assert_eq!(marks.below(root_path, style), 1000);
+            assert!(marks.items()[0].is_dir && marks.items()[0].hidden);
+            assert_eq!(marks.items()[2].bytes, 0);
+            work::REFRESH_BYTE_LOOKUPS.get()
+        });
+        assert_eq!(counts, [1, 0], "one vanished mark, then no changes");
     }
 
     #[test]
