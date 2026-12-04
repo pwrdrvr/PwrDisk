@@ -211,8 +211,7 @@ fn place_children(
         return;
     }
 
-    // Rank by importance ourselves: the tree is already sorted, but a metric
-    // switch or a hand-built tree must not produce a bad layout.
+    // Effective weights can change with the metric, filter or private sizes.
     let mut ranked: Vec<(usize, f64)> = node
         .children()
         .iter()
@@ -250,12 +249,14 @@ fn place_children(
     };
 
     let kept = ranked.len().min(options.max_children);
-    // Only the visible prefix needs an order. Resolve ties by the original
-    // child index so partitioning retains the same tiles as a stable sort.
-    if kept < ranked.len() {
-        ranked.select_nth_unstable_by(kept, by_weight);
+    // Scans usually supply the right order. When they don't, order only the
+    // visible prefix. The index tie break preserves the scan order in ties.
+    if !ranked.is_sorted_by(|left, right| by_weight(left, right).is_le()) {
+        if kept < ranked.len() {
+            ranked.select_nth_unstable_by(kept, by_weight);
+        }
+        ranked[..kept].sort_unstable_by(by_weight);
     }
-    ranked[..kept].sort_unstable_by(by_weight);
     let mut values: Vec<f64> =
         ranked[..kept].iter().map(|(_, value)| *value).collect();
     let mut sources: Vec<Option<usize>> = ranked[..kept]
@@ -518,12 +519,60 @@ mod tests {
         Rect::new(0.0, 0.0, 800.0, 500.0)
     }
 
+    fn ranked_layout_comparisons(
+        entries: usize,
+        tie_width: usize,
+        cap: usize,
+    ) -> usize {
+        let children = (0..entries)
+            .map(|index| {
+                file(
+                    &format!("entry-{index}"),
+                    (entries - index).div_ceil(tie_width) as u64,
+                )
+            })
+            .collect();
+        let root = Tree::from(dir("root", children));
+        let options = LayoutOptions {
+            max_children: cap,
+            max_depth: 1,
+            padding_outer: 0.0,
+            min_tile: 0.0,
+            ..LayoutOptions::default()
+        };
+        RANK_COMPARISONS.set(0);
+        let tiles = layout(root.root(), &[], area(), Metric::Bytes, &options);
+        let (tail, visible) = tiles.split_last().expect("merged tail");
+        assert_eq!(visible.len(), cap);
+        for (index, tile) in visible.iter().enumerate() {
+            assert_eq!(tile.crumbs(), &[index]);
+        }
+        assert_eq!(
+            tail.kind,
+            TileKind::Others {
+                crumbs: Vec::new(),
+                count: entries - cap,
+            }
+        );
+        RANK_COMPARISONS.get()
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::prelude::ProptestConfig {
             cases: 256,
             failure_persistence: None,
             ..proptest::prelude::ProptestConfig::default()
         })]
+
+        #[test]
+        fn ranked_children_need_at_most_one_pass_of_comparisons(
+            entries in 256_usize..1024,
+            tie_width in 1_usize..16,
+            cap in 1_usize..130,
+        ) {
+            let work = ranked_layout_comparisons(entries, tie_width, cap);
+            proptest::prop_assert!(work < entries, "{work} comparisons for {entries} entries");
+        }
 
         /// Private weights give each top-level tile its share of what the
         /// level holds alone: a tile's area, padding aside, is its share
@@ -856,6 +905,16 @@ mod tests {
             &LayoutOptions::default(),
         );
         assert!(tiles.iter().all(|tile| tile.header.is_none()));
+    }
+
+    #[test]
+    fn a_wide_ranked_directory_needs_no_partition() {
+        for (entries, cap) in
+            [(256, 1), (100_000, LayoutOptions::default().max_children)]
+        {
+            let work = ranked_layout_comparisons(entries, 1, cap);
+            assert!(work < entries, "{work} comparisons for {entries} entries");
+        }
     }
 
     #[test]
