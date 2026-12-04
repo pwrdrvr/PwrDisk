@@ -1909,6 +1909,8 @@ impl Disktree {
                 let _ = this.update(cx, |this, cx| {
                     let now = cx.background_executor().now();
                     if this.git.finish(&job, answer, now) {
+                        // A visible checkout's wish may have expired while
+                        // a cancelled job held the slot. Let the panel ask again.
                         cx.notify();
                     }
                     this.run_git(cx);

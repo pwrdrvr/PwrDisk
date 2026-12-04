@@ -205,7 +205,11 @@ impl GitStore {
             waiting.path == path
                 || waiting.ask.by_selection() != ask.by_selection()
         });
-        if self.running.contains_key(path) {
+        if self
+            .running
+            .get(path)
+            .is_some_and(|cancel| !cancel.load(Ordering::Relaxed))
+        {
             return Wanted::Pending;
         }
         let ask = match self.answers.get(path) {
@@ -251,6 +255,9 @@ impl GitStore {
                 .queue
                 .iter()
                 .enumerate()
+                .filter(|(_, waiting)| {
+                    !self.running.contains_key(&waiting.path)
+                })
                 .min_by_key(|(_, waiting)| {
                     (waiting.ask, std::cmp::Reverse(waiting.wanted_at))
                 })
@@ -274,14 +281,21 @@ impl GitStore {
         jobs
     }
 
-    /// A job ended. False when its answer is no longer wanted.
+    /// Release the matching job's slot. Only the current generation's
+    /// answer is kept.
     pub fn finish(&mut self, job: &Job, probe: Probe, now: Instant) -> bool {
-        if job.generation != self.generation {
+        if !self
+            .running
+            .get(&job.path)
+            .is_some_and(|cancel| Arc::ptr_eq(cancel, &job.cancel))
+        {
             return false;
         }
         self.running.remove(&job.path);
-        self.answers
-            .insert(job.path.clone(), Answer { probe, at: now });
+        if job.generation == self.generation {
+            self.answers
+                .insert(job.path.clone(), Answer { probe, at: now });
+        }
         true
     }
 
@@ -305,8 +319,10 @@ impl GitStore {
         self.queue.clear();
     }
 
-    fn cancel_running(&mut self) {
-        for (_, cancel) in self.running.drain() {
+    fn cancel_running(&self) {
+        // A cancellation request does not mean the subprocess has exited.
+        // Keep its slot until the window receives completion.
+        for cancel in self.running.values() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -564,6 +580,66 @@ mod tests {
     }
 
     #[test]
+    fn cancelled_probes_keep_their_slots_until_they_finish() {
+        let now = Instant::now();
+        let mut store = GitStore::new(now);
+        let old = fill_slots(&mut store, now);
+        store.clear();
+
+        // A scan can finish and a checkout can be selected before the
+        // previous generation acknowledges cancellation.
+        for next in [old[0].path.clone(), path("new-selection")] {
+            assert_eq!(store.want(&next, Ask::Direct, now), Wanted::Pending);
+            assert!(
+                store.next_jobs(now).is_empty(),
+                "both cancelled probes still own process slots"
+            );
+            assert_eq!(store.shown(&next), Shown::Asking);
+        }
+
+        assert!(store.finish(&old[0], clean(), now));
+        let new = store.next_jobs(now);
+        assert_eq!(new.len(), 1, "only one process slot was released");
+        assert_eq!(new[0].path, path("new-selection"));
+        assert_eq!(store.shown(&old[0].path), Shown::Asking);
+        assert!(store.finish(&old[1], clean(), now));
+        assert!(store.finish(&new[0], clean(), now));
+        assert_eq!(store.shown(&new[0].path), Shown::Answer(&clean()));
+    }
+
+    #[test]
+    fn a_replacement_waits_for_its_own_path_to_finish() {
+        let now = Instant::now();
+        for order in [[0, 1], [1, 0]] {
+            let mut store = GitStore::new(now);
+            let old = fill_slots(&mut store, now);
+            let path = &old[0].path;
+            store.clear();
+            assert_eq!(store.want(path, Ask::Direct, now), Wanted::Pending);
+            assert!(store.next_jobs(now).is_empty(), "both slots are busy");
+
+            let mut replacements = Vec::new();
+            for index in order {
+                assert!(store.finish(&old[index], Probe::TimedOut, now));
+                assert_eq!(store.shown(path), Shown::Asking);
+                let started = store.next_jobs(now);
+                let should_start = index == 0;
+                assert_eq!(
+                    started.len(),
+                    usize::from(should_start),
+                    "completion order {order:?}, released job {index}"
+                );
+                assert!(started.iter().all(|job| job.path == *path));
+                replacements.extend(started);
+            }
+            assert_eq!(replacements.len(), 1);
+            assert!(store.finish(&replacements[0], clean(), now));
+            assert_eq!(store.shown(path), Shown::Answer(&clean()));
+            assert!(store.next_jobs(now).is_empty());
+        }
+    }
+
+    #[test]
     fn clearing_stops_what_runs_and_ignores_its_answer() {
         let t0 = Instant::now();
         let mut store = GitStore::new(t0);
@@ -573,7 +649,7 @@ mod tests {
 
         store.clear();
         assert!(jobs.iter().all(|job| job.cancel.load(Ordering::Relaxed)));
-        assert!(!store.finish(&jobs[0], clean(), t0), "an old generation");
+        assert!(store.finish(&jobs[0], clean(), t0), "released its slot");
         assert_eq!(store.shown(&jobs[0].path), Shown::Asking);
         assert!(store.next_jobs(t0).is_empty(), "the queue went too");
     }
