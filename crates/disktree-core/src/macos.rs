@@ -28,6 +28,7 @@ use crate::sharing::CloneInfo;
 
 mod capacity;
 pub use capacity::presentation as space_presentation;
+pub use capacity::reclaimable_available;
 
 /// Ask macOS libmalloc to purge freed pages in its magazine caches back to the
 /// kernel between scan phases, so temporary buffers from the walk do not stack

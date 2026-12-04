@@ -7,6 +7,10 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
+use super::spill::{
+    ByteChunk, ChunkSpillWriter, SpillPolicy, SpillState, StrChunk,
+};
+
 /// Shift for 4 MiB chunks (`1 << 22` bytes).
 pub(super) const CHUNK_SHIFT: u32 = 22;
 /// Four MiB per chunk: large enough that a whole-disk tree holds ~100 chunks
@@ -268,13 +272,15 @@ const fn encode_len_varint(mut value: u32) -> ([u8; 5], usize) {
 /// exact `&[u8]` slice back in O(1).
 #[derive(Default)]
 pub(super) struct ChunkedBytes {
-    chunks: Vec<Vec<u8>>,
+    chunks: Vec<ByteChunk>,
     overflow: Vec<Box<[u8]>>,
     /// Original slot capacity for inline blocks that were replaced in place
     /// with a shorter payload, so subsequent toggles (e.g. Bytes <-> Files)
     /// reuse the original slot instead of spilling new blocks. Empty on
     /// freshly built trees.
     slot_cap: FxHashMap<BlockLoc, u32>,
+    /// Active Stage 1 spill writer while building under `SpillPolicy::Bounded`.
+    writer: Option<Box<ChunkSpillWriter>>,
 }
 
 impl Clone for ChunkedBytes {
@@ -287,11 +293,27 @@ impl Clone for ChunkedBytes {
             chunks,
             overflow,
             slot_cap: self.slot_cap.clone(),
+            writer: None,
         }
     }
 }
 
 impl ChunkedBytes {
+    pub(super) fn for_policy(policy: &SpillPolicy) -> Self {
+        let writer = match policy {
+            SpillPolicy::Off => None,
+            SpillPolicy::Bounded(budget) => {
+                Some(Box::new(ChunkSpillWriter::new(budget.clone())))
+            }
+        };
+        Self {
+            chunks: Vec::new(),
+            overflow: Vec::new(),
+            slot_cap: FxHashMap::default(),
+            writer,
+        }
+    }
+
     /// Store `block` as one contiguous slice and return its locator.
     pub(super) fn push(&mut self, block: &[u8]) -> BlockLoc {
         let len = u32::try_from(block.len()).expect("block fits in u32");
@@ -302,13 +324,21 @@ impl ChunkedBytes {
         if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
             return self.push_overflow(block);
         }
-        let need_new = self
-            .chunks
-            .last()
-            .is_none_or(|chunk| chunk.len() + total > CHUNK_SIZE);
+        let need_new = match self.chunks.last() {
+            Some(ByteChunk::Ram(chunk)) => chunk.len() + total > CHUNK_SIZE,
+            None | Some(ByteChunk::Staged { .. } | ByteChunk::Spilled(_)) => {
+                true
+            }
+        };
         if need_new {
             if self.chunks.len() >= MAX_CHUNKS {
                 return self.push_overflow(block);
+            }
+            let completed = self.chunks.len();
+            if completed > 0
+                && let Some(writer) = &mut self.writer
+            {
+                writer.maybe_spill(&mut self.chunks, completed);
             }
             // Start small on tiny trees so unit tests and small scans do not
             // reserve 4 MiB for a handful of files.
@@ -317,10 +347,13 @@ impl ChunkedBytes {
             } else {
                 CHUNK_SIZE
             };
-            self.chunks.push(Vec::with_capacity(initial));
+            self.chunks
+                .push(ByteChunk::Ram(Vec::with_capacity(initial)));
         }
         let chunk_idx = self.chunks.len() - 1;
-        let chunk = &mut self.chunks[chunk_idx];
+        let ByteChunk::Ram(chunk) = &mut self.chunks[chunk_idx] else {
+            unreachable!("active tail chunk is always in RAM");
+        };
         if chunk.len() + total > chunk.capacity() {
             let next =
                 (chunk.len() + total).next_power_of_two().min(CHUNK_SIZE);
@@ -345,14 +378,14 @@ impl ChunkedBytes {
         if loc.is_overflow() {
             return &self.overflow[loc.overflow_index()];
         }
-        let chunk = &self.chunks[loc.chunk()];
+        let chunk = self.chunks[loc.chunk()].as_slice();
         let mut pos = loc.offset();
         let len = get_varint_u32(chunk, &mut pos) as usize;
         &chunk[pos..pos + len]
     }
 
     /// Replace the block at `loc` with `replacement`: in place when it fits in
-    /// the existing slot, otherwise as a new block.
+    /// the existing slot (and the chunk is in RAM), otherwise as a new block.
     pub(super) fn replace(
         &mut self,
         loc: BlockLoc,
@@ -363,53 +396,73 @@ impl ChunkedBytes {
                 replacement.to_vec().into_boxed_slice();
             return loc;
         }
-        let chunk = &mut self.chunks[loc.chunk()];
-        let offset = loc.offset();
-        let mut pos = offset;
-        let old_len = get_varint_u32(chunk, &mut pos) as usize;
-        let old_slot = (pos - offset) + old_len;
-        let cap = self
-            .slot_cap
-            .get(&loc)
-            .copied()
-            .map_or(old_slot, |c| c as usize);
-        let new_len =
-            u32::try_from(replacement.len()).expect("block fits in u32");
-        let (hdr, hdr_len) = encode_len_varint(new_len);
-        let needed = hdr_len + replacement.len();
-        if needed <= cap {
-            chunk[offset..offset + hdr_len].copy_from_slice(&hdr[..hdr_len]);
-            chunk[offset + hdr_len..offset + needed]
-                .copy_from_slice(replacement);
-            if needed < cap {
-                self.slot_cap
-                    .insert(loc, u32::try_from(cap).expect("slot cap fits"));
-            } else {
-                self.slot_cap.remove(&loc);
+        if let ByteChunk::Ram(chunk) = &mut self.chunks[loc.chunk()] {
+            let offset = loc.offset();
+            let mut pos = offset;
+            let old_len = get_varint_u32(chunk, &mut pos) as usize;
+            let old_slot = (pos - offset) + old_len;
+            let cap = self
+                .slot_cap
+                .get(&loc)
+                .copied()
+                .map_or(old_slot, |c| c as usize);
+            let new_len =
+                u32::try_from(replacement.len()).expect("block fits in u32");
+            let (hdr, hdr_len) = encode_len_varint(new_len);
+            let needed = hdr_len + replacement.len();
+            if needed <= cap {
+                chunk[offset..offset + hdr_len]
+                    .copy_from_slice(&hdr[..hdr_len]);
+                chunk[offset + hdr_len..offset + needed]
+                    .copy_from_slice(replacement);
+                if needed < cap {
+                    self.slot_cap.insert(
+                        loc,
+                        u32::try_from(cap).expect("slot cap fits"),
+                    );
+                } else {
+                    self.slot_cap.remove(&loc);
+                }
+                return loc;
             }
-            return loc;
         }
         self.slot_cap.remove(&loc);
         self.push(replacement)
     }
 
+    /// Seal Stage 1 spilling at the end of `Tree::build`.
+    pub(super) fn finish_stage1(&mut self, state: &mut SpillState) {
+        if let Some(writer) = self.writer.take() {
+            writer.finish(&mut self.chunks, state);
+        }
+    }
+
     /// Shrink the active tail chunk if a small tree grew past its actual use.
     pub(super) fn seal(&mut self) {
-        if let Some(last) = self.chunks.last_mut()
+        if let Some(ByteChunk::Ram(last)) = self.chunks.last_mut()
             && last.capacity() - last.len() > 64 * 1024
         {
             last.shrink_to_fit();
         }
     }
 
+    pub(super) fn chunks_mut(&mut self) -> &mut [ByteChunk] {
+        &mut self.chunks
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        self.chunks.iter().map(ByteChunk::spilled_bytes).sum()
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
-        let chunk_used: usize = self.chunks.iter().map(Vec::len).sum();
-        let chunk_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
+        let chunk_used: usize = self.chunks.iter().map(ByteChunk::len).sum();
+        let chunk_cap: usize =
+            self.chunks.iter().map(ByteChunk::capacity).sum();
         let over_used: usize = self.overflow.iter().map(|b| b.len()).sum();
         let slot_used = self.slot_cap.len() * size_of::<(BlockLoc, u32)>();
         let slot_cap =
             self.slot_cap.capacity() * (size_of::<(BlockLoc, u32)>() + 1);
-        let meta = self.chunks.capacity() * size_of::<Vec<u8>>()
+        let meta = self.chunks.capacity() * size_of::<ByteChunk>()
             + self.overflow.capacity() * size_of::<Box<[u8]>>()
             + slot_cap;
         (
@@ -427,7 +480,7 @@ impl ChunkedBytes {
 /// or `unsafe`.
 #[derive(Default)]
 pub(super) struct ChunkedStrings {
-    chunks: Vec<String>,
+    chunks: Vec<StrChunk>,
     overflow: Vec<Box<str>>,
 }
 
@@ -463,10 +516,10 @@ impl ChunkedStrings {
         if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
             return self.push_overflow(text);
         }
-        let need_new = self
-            .chunks
-            .last()
-            .is_none_or(|chunk| chunk.len() + total > CHUNK_SIZE);
+        let need_new = match self.chunks.last() {
+            Some(StrChunk::Ram(chunk)) => chunk.len() + total > CHUNK_SIZE,
+            None | Some(StrChunk::Spilled(_)) => true,
+        };
         if need_new {
             if self.chunks.len() >= MAX_CHUNKS {
                 return self.push_overflow(text);
@@ -476,10 +529,13 @@ impl ChunkedStrings {
             } else {
                 CHUNK_SIZE
             };
-            self.chunks.push(String::with_capacity(initial));
+            self.chunks
+                .push(StrChunk::Ram(String::with_capacity(initial)));
         }
         let chunk_idx = self.chunks.len() - 1;
-        let chunk = &mut self.chunks[chunk_idx];
+        let StrChunk::Ram(chunk) = &mut self.chunks[chunk_idx] else {
+            unreachable!("active tail chunk is always in RAM");
+        };
         if chunk.len() + total > chunk.capacity() {
             let next =
                 (chunk.len() + total).next_power_of_two().min(CHUNK_SIZE);
@@ -503,7 +559,7 @@ impl ChunkedStrings {
         if loc & OVERFLOW_BIT != 0 {
             return &self.overflow[(loc & !OVERFLOW_BIT) as usize];
         }
-        let chunk = &self.chunks[(loc >> CHUNK_SHIFT) as usize];
+        let chunk = self.chunks[(loc >> CHUNK_SHIFT) as usize].as_str();
         let rest = &chunk[(loc & CHUNK_MASK) as usize..];
         let mut chars = rest.chars();
         let len = chars.next().map_or(0, |c| c as usize);
@@ -512,18 +568,26 @@ impl ChunkedStrings {
     }
 
     pub(super) fn seal(&mut self) {
-        if let Some(last) = self.chunks.last_mut()
+        if let Some(StrChunk::Ram(last)) = self.chunks.last_mut()
             && last.capacity() - last.len() > 64 * 1024
         {
             last.shrink_to_fit();
         }
     }
 
+    pub(super) fn chunks_mut(&mut self) -> &mut [StrChunk] {
+        &mut self.chunks
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        self.chunks.iter().map(StrChunk::spilled_bytes).sum()
+    }
+
     pub(super) fn bytes(&self) -> (usize, usize) {
-        let chunk_used: usize = self.chunks.iter().map(String::len).sum();
-        let chunk_cap: usize = self.chunks.iter().map(String::capacity).sum();
+        let chunk_used: usize = self.chunks.iter().map(StrChunk::len).sum();
+        let chunk_cap: usize = self.chunks.iter().map(StrChunk::capacity).sum();
         let over_used: usize = self.overflow.iter().map(|s| s.len()).sum();
-        let meta = self.chunks.capacity() * size_of::<String>()
+        let meta = self.chunks.capacity() * size_of::<StrChunk>()
             + self.overflow.capacity() * size_of::<Box<str>>();
         (chunk_used + over_used, chunk_cap + over_used + meta)
     }

@@ -1,0 +1,2088 @@
+//! Bounded-write, ephemeral disk spilling for cold tree buffers.
+//!
+//! Spilling is strictly an optimization: a full disk (zero bytes free) is a
+//! primary use case for PwrDisk, so every write is gated by an explicit byte
+//! budget and live free-space floor, uses sequential `write` syscalls (never
+//! `PROT_WRITE` `mmap`, which raises `SIGBUS` on `ENOSPC`), and falls back
+//! transparently to holding all buffers in RAM on any space or I/O error.
+//!
+//! Two stages keep write amplification at 1.0x on top of the compact tree
+//! layout:
+//!
+//! 1. **Stage 1 (during build)**: completed 4 MiB leaf chunks in
+//!    [`super::compact::ChunkedBytes`] stream sequentially to an unlinked
+//!    scratch file once accumulated leaf bytes pass
+//!    [`SpillBudget::min_spill_bytes`]. Leaf blocks are never read while
+//!    walking, so each full chunk's `Vec<u8>` is dropped as soon as it lands.
+//!    At the end of `Tree::build`, the unlinked file is mapped read-only for
+//!    `aggregate`, `classify`, `sharing::refresh`, and browsing.
+//! 2. **Stage 2 (after finalizing totals, sharing, and classification)**: the
+//!    sealed cold tables (`dirs`, remaining `leaves` tail chunks, interned and
+//!    inline `names` chunks + `ids`, and clone allocation tables) are written
+//!    once sequentially to a second unlinked scratch file and mapped read-only
+//!    if they fit inside the remaining write budget and free-space floor.
+
+use std::fmt;
+use std::fs::File;
+use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
+use std::marker::PhantomData;
+use std::mem::MaybeUninit;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Arc;
+
+#[cfg(any(target_os = "macos", test))]
+use crate::space::NativeSpace;
+use crate::space::{SpaceInfo, space_info};
+
+/// Minimum accumulated bytes before a scan opens a scratch file (32 MiB).
+/// Smaller scans stay completely in RAM and write zero bytes.
+pub const DEFAULT_MIN_SPILL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Hard per-scan write ceiling across Stage 1 and Stage 2 (2 GiB).
+pub const DEFAULT_MAX_WRITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Minimum free space required on the spill volume before writing (4 GiB).
+pub const DEFAULT_MIN_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Minimum percentage of volume capacity that must remain free.
+pub const DEFAULT_MIN_FREE_PERCENT: u8 = 5;
+
+/// Never consume more than `available / DEFAULT_MAX_FREE_DIVISOR` of free space.
+pub const DEFAULT_MAX_FREE_DIVISOR: u64 = 10;
+
+/// Sequential write chunk size for Stage 2 POD slices (4 MiB).
+const WRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// Re-query live volume free space and purge allocator caches every 32 MiB
+/// written during Stage 1 streaming.
+const SPACE_RECHECK_BYTES: usize = 32 * 1024 * 1024;
+
+/// Alignment of each typed region inside the Stage 2 scratch file (64 KiB):
+/// a multiple of 4 KiB x86 pages, 16 KiB Apple Silicon pages, and 64 KiB
+/// Windows allocation granularity, as well as every `SpillPod` alignment.
+const REGION_ALIGN: usize = 64 * 1024;
+
+/// Minimum bytes worth opening a Stage 2 file for when `dirs` did not fit.
+const STAGE2_MIN_USEFUL_BYTES: usize = 4 * 1024 * 1024;
+
+/// How a scan may spill cold tree buffers to ephemeral scratch files.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+pub enum SpillPolicy {
+    /// Keep all tree buffers in RAM (default). Zero scratch files, zero writes.
+    #[default]
+    Off,
+    /// Spill cold buffers within an explicit write budget and free-space floor.
+    Bounded(SpillBudget),
+}
+
+/// Limits governing bounded-write disk spilling.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SpillBudget {
+    /// Minimum accumulated bytes before opening a scratch file.
+    pub min_spill_bytes: u64,
+    /// Hard upper bound on total bytes written across Stage 1 and Stage 2.
+    pub max_write_bytes: u64,
+    /// Minimum free bytes required on the spill volume before writing.
+    pub min_free_bytes: u64,
+    /// Minimum percentage of volume capacity that must be free (`0..=100`).
+    pub min_free_percent: u8,
+    /// Never write more than `available / max_free_divisor` of currently free
+    /// space on the spill volume (`0` disables the fractional cap).
+    pub max_free_divisor: u64,
+    /// After finalizing totals and classification, also spill the sealed
+    /// `dirs`, `names`, tail `leaves`, and cold clone tables if they fit
+    /// inside the remaining budget.
+    pub spill_sealed_nodes: bool,
+    /// Optional explicit directory for unlinked scratch files; defaults to
+    /// [`std::env::temp_dir`].
+    pub dir: Option<PathBuf>,
+}
+
+impl Default for SpillBudget {
+    fn default() -> Self {
+        Self {
+            min_spill_bytes: DEFAULT_MIN_SPILL_BYTES,
+            max_write_bytes: DEFAULT_MAX_WRITE_BYTES,
+            min_free_bytes: DEFAULT_MIN_FREE_BYTES,
+            min_free_percent: DEFAULT_MIN_FREE_PERCENT,
+            max_free_divisor: DEFAULT_MAX_FREE_DIVISOR,
+            spill_sealed_nodes: true,
+            dir: None,
+        }
+    }
+}
+
+/// Why spilling was skipped, stopped early, or rolled back to RAM.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize,
+)]
+pub enum SpillFallback {
+    /// Volume free space was zero or below the configured floor.
+    LowFreeSpace,
+    /// The scratch directory lives on a memory-backed filesystem (`tmpfs`/`ramfs`).
+    MemoryBackedFs,
+    /// The per-scan write budget was reached; remaining data stayed in RAM.
+    BudgetReached,
+    /// Creating, writing, or mapping a scratch file failed (for example
+    /// `ENOSPC`); the spill rolled back to RAM without failing the scan.
+    IoError,
+}
+
+/// Accounting for a tree's ephemeral disk spill.
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub struct SpillStats {
+    /// Total logical bytes written to scratch files while building and sealing
+    /// this tree (including any bytes written before a mid-scan rollback).
+    pub bytes_written: u64,
+    /// Name dictionary and inline directory name bytes currently backed by a
+    /// read-only spill mapping.
+    pub names_spilled_bytes: u64,
+    /// Directory slot and packed leaf bytes currently backed by a read-only
+    /// spill mapping.
+    pub nodes_spilled_bytes: u64,
+    /// Side-table allocation bytes currently backed by a read-only spill mapping.
+    pub allocations_spilled_bytes: u64,
+    /// Reason spilling was skipped, capped, or rolled back, if any.
+    pub fallback: Option<SpillFallback>,
+}
+
+impl SpillStats {
+    /// Total bytes currently backed by read-only spill mappings.
+    pub const fn spilled_bytes(&self) -> u64 {
+        self.names_spilled_bytes
+            + self.nodes_spilled_bytes
+            + self.allocations_spilled_bytes
+    }
+}
+
+/// Last observed Finder/OS reclaimable-available sample during a scan.
+///
+/// On macOS, `CacheDelete` is queried at most once per minute per volume.
+/// Carrying a conservative bound forward lets mid-scan rechecks and Stage 2
+/// keep using Finder's available space until the next `CacheDelete` refresh.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ReclaimableSample {
+    reclaimable: u64,
+    purgeable: u64,
+    bytes_written: u64,
+}
+
+fn apply_reclaimable_sample(
+    space: SpaceInfo,
+    bytes_written: u64,
+    sample: &mut Option<ReclaimableSample>,
+) -> SpaceInfo {
+    if let Some(reclaimable) = space.reclaimable_available() {
+        *sample = Some(ReclaimableSample {
+            reclaimable,
+            purgeable: reclaimable.saturating_sub(space.available),
+            bytes_written,
+        });
+        return space;
+    }
+    let Some(prev) = *sample else {
+        return space;
+    };
+    let spent = bytes_written.saturating_sub(prev.bytes_written);
+    let by_raw = space.available.saturating_add(prev.purgeable);
+    let by_spend = prev.reclaimable.saturating_sub(spent);
+    let estimated = by_raw.min(by_spend).max(space.available).min(space.total);
+    let mut native = space.native.unwrap_or_default();
+    native.available = Some(estimated);
+    SpaceInfo {
+        native: Some(native),
+        ..space
+    }
+}
+
+/// Per-tree spill configuration and cumulative write history.
+#[derive(Clone, Debug, Default)]
+pub(super) struct SpillState {
+    pub(super) policy: SpillPolicy,
+    pub(super) bytes_written: u64,
+    pub(super) fallback: Option<SpillFallback>,
+    pub(super) reclaimable_sample: Option<ReclaimableSample>,
+}
+
+impl SpillState {
+    pub(super) const fn new(policy: SpillPolicy) -> Self {
+        Self {
+            policy,
+            bytes_written: 0,
+            fallback: None,
+            reclaimable_sample: None,
+        }
+    }
+}
+
+/// Pure free-space check returning the maximum bytes that may be written right
+/// now without violating `budget`.
+///
+/// Uses [`SpaceInfo::reclaimable_available`] (Finder's "Available" capacity
+/// including purgeable space on macOS) when present, falling back to raw
+/// `space.available`.
+pub fn effective_write_cap(
+    budget: &SpillBudget,
+    space: SpaceInfo,
+    already_written: u64,
+) -> Result<usize, SpillFallback> {
+    let available = space.reclaimable_available().unwrap_or(space.available);
+    if available == 0 || available < budget.min_free_bytes {
+        return Err(SpillFallback::LowFreeSpace);
+    }
+    if budget.min_free_percent > 0 {
+        let lhs = u128::from(available) * 100;
+        let rhs = u128::from(space.total)
+            * u128::from(budget.min_free_percent.min(100));
+        if space.total == 0 || lhs < rhs {
+            return Err(SpillFallback::LowFreeSpace);
+        }
+    }
+    let remaining_budget =
+        budget.max_write_bytes.saturating_sub(already_written);
+    if remaining_budget == 0 {
+        return Err(SpillFallback::BudgetReached);
+    }
+    let headroom = available.saturating_sub(budget.min_free_bytes);
+    let fractional = available
+        .checked_div(budget.max_free_divisor)
+        .unwrap_or(u64::MAX);
+    let cap = remaining_budget.min(headroom).min(fractional);
+    if cap == 0 {
+        return Err(SpillFallback::LowFreeSpace);
+    }
+    Ok(usize::try_from(cap).unwrap_or(usize::MAX))
+}
+
+/// Whether `path` resolves onto a RAM-backed mount such as `tmpfs` or `ramfs`.
+///
+/// Spilling onto a memory-backed filesystem would copy data from RAM into RAM
+/// while paying syscall overhead.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(
+        dead_code,
+        reason = "used on Linux at runtime and tested on every platform"
+    )
+)]
+pub fn is_memory_backed_mount(
+    mounts: &[crate::space::Mount],
+    path: &Path,
+) -> bool {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.as_os_str().len())
+        .is_some_and(|mount| {
+            matches!(mount.fstype.as_str(), "tmpfs" | "ramfs" | "devtmpfs")
+        })
+}
+
+fn resolve_spill_dir(budget: &SpillBudget) -> Result<PathBuf, SpillFallback> {
+    let dir = budget.dir.clone().unwrap_or_else(std::env::temp_dir);
+    if !dir.is_dir() {
+        return Err(SpillFallback::IoError);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(table) = std::fs::read_to_string("/proc/self/mounts") {
+            let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
+            if is_memory_backed_mount(
+                &crate::space::parse_mounts(&table),
+                &resolved,
+            ) {
+                return Err(SpillFallback::MemoryBackedFs);
+            }
+        }
+    }
+    Ok(dir)
+}
+
+fn query_space(
+    dir: &Path,
+    bytes_written: u64,
+    sample: &mut Option<ReclaimableSample>,
+) -> io::Result<SpaceInfo> {
+    #[cfg(test)]
+    if let Some(space) = fault::space_override() {
+        return Ok(space);
+    }
+    #[allow(unused_mut, reason = "macOS attaches Finder reclaimable available")]
+    let mut space = space_info(dir)?;
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(reclaimable) = crate::macos::reclaimable_available(
+            dir,
+            space.total,
+            space.available,
+        ) {
+            space.native = Some(NativeSpace {
+                used: None,
+                available: Some(reclaimable),
+            });
+        }
+    }
+    Ok(apply_reclaimable_sample(space, bytes_written, sample))
+}
+
+/// Ask the platform allocator to return freed large buffers (such as dropped
+/// leaf chunks or spilled Stage 2 tables) to the OS immediately.
+#[cfg(target_os = "macos")]
+fn release_allocator_cache() {
+    crate::macos::release_unused_memory();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(
+    unsafe_code,
+    reason = "malloc_trim releases freed heap pages back to Linux"
+)]
+fn release_allocator_cache() {
+    unsafe extern "C" {
+        fn malloc_trim(pad: usize) -> std::ffi::c_int;
+    }
+    // SAFETY: `malloc_trim(0)` is a thread-safe glibc hint to trim arenas.
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(not(any(
+    target_os = "macos",
+    all(target_os = "linux", target_env = "gnu")
+)))]
+const fn release_allocator_cache() {}
+
+fn create_scratch_file(dir: &Path) -> io::Result<File> {
+    #[cfg(test)]
+    if fault::should_fail_open() {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            "injected scratch open failure",
+        ));
+    }
+    // `tempfile_in` opens exclusively and unlinks immediately on Unix, and
+    // sets `FILE_SHARE_NONE | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`
+    // on Windows: zero leaked files on crash, zero path exposure.
+    tempfile::tempfile_in(dir)
+}
+
+fn write_checked(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    #[cfg(test)]
+    fault::check_write(bytes.len())?;
+    file.write_all(bytes)
+}
+
+/// An immutable, read-only memory mapping of a private unlinked scratch file.
+///
+/// The file is never mapped writable (`PROT_READ` only), so `ENOSPC` cannot
+/// raise `SIGBUS`, and clean pages can be evicted by the OS without swap I/O.
+#[allow(
+    unsafe_code,
+    reason = "read-only mmap of private unlinked scratch file"
+)]
+pub(super) struct ReadMapping {
+    ptr: NonNull<u8>,
+    len: usize,
+    #[cfg(windows)]
+    _file: File,
+}
+
+// SAFETY: `ReadMapping` owns a read-only (`PROT_READ` / `FILE_MAP_READ`) view
+// of a private unlinked file that is never modified after mapping.
+#[allow(unsafe_code, reason = "immutable read-only mapping is thread-safe")]
+unsafe impl Send for ReadMapping {}
+
+// SAFETY: as above; concurrent reads through `&[u8]` have no data races.
+#[allow(unsafe_code, reason = "immutable read-only mapping is thread-safe")]
+unsafe impl Sync for ReadMapping {}
+
+impl fmt::Debug for ReadMapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadMapping")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ReadMapping {
+    #[cfg(not(windows))]
+    #[allow(unsafe_code, reason = "rustix::mm::mmap for read-only spill file")]
+    fn map(file: File, len: usize) -> io::Result<Self> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap};
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot map zero-length spill file",
+            ));
+        }
+        // SAFETY: `file` is a valid open descriptor of at least `len` bytes
+        // created exclusively by this process and never mutated again. Mapping
+        // with `PROT_READ | MAP_SHARED` exposes immutable bytes and lets the
+        // kernel reclaim clean pages without swap writes.
+        let raw = unsafe {
+            mmap(
+                std::ptr::null_mut(),
+                len,
+                ProtFlags::READ,
+                MapFlags::SHARED,
+                &file,
+                0,
+            )
+        }
+        .map_err(io::Error::from)?;
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap returned null pointer"))?;
+        // Dropping `file` closes the fd while the mapping keeps the unlinked
+        // inode alive until `munmap`, avoiding extra open descriptors per tree.
+        drop(file);
+        Ok(Self { ptr, len })
+    }
+
+    #[cfg(windows)]
+    #[allow(
+        unsafe_code,
+        reason = "Win32 CreateFileMappingW/MapViewOfFile for read-only spill"
+    )]
+    fn map(file: File, len: usize) -> io::Result<Self> {
+        use std::os::windows::io::AsRawHandle as _;
+
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_READ, MapViewOfFile, PAGE_READONLY,
+        };
+
+        if len == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot map zero-length spill file",
+            ));
+        }
+        // SAFETY: `file` is a valid handle of at least `len` bytes, opened
+        // exclusively by this process with `FILE_FLAG_DELETE_ON_CLOSE`.
+        let mapping = unsafe {
+            CreateFileMappingW(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                PAGE_READONLY,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        if mapping.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `mapping` is a valid read-only section object covering `len`.
+        let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, len) };
+        let map_error = view.Value.is_null().then(io::Error::last_os_error);
+        // SAFETY: closing the section handle while the view exists is valid;
+        // the mapped view retains its kernel reference until `UnmapViewOfFile`.
+        unsafe {
+            CloseHandle(mapping);
+        }
+        let Some(ptr) = NonNull::new(view.Value.cast::<u8>()) else {
+            return Err(map_error.unwrap_or_else(|| {
+                io::Error::other("MapViewOfFile returned null pointer")
+            }));
+        };
+        Ok(Self {
+            ptr,
+            len,
+            _file: file,
+        })
+    }
+
+    const fn as_ptr(&self) -> *const u8 {
+        self.ptr.as_ptr()
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(unsafe_code, reason = "borrow immutable mapped byte subslice")]
+    fn subslice(&self, offset: usize, len: usize) -> &[u8] {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= self.len),
+            "mapped subslice out of bounds"
+        );
+        // SAFETY: bounds checked above; `self.ptr` points to `self.len`
+        // immutable bytes for the lifetime of `&self`.
+        unsafe {
+            std::slice::from_raw_parts(self.ptr.as_ptr().add(offset), len)
+        }
+    }
+}
+
+impl Drop for ReadMapping {
+    #[cfg(not(windows))]
+    #[allow(unsafe_code, reason = "rustix::mm::munmap pairs with mmap")]
+    fn drop(&mut self) {
+        // SAFETY: `(self.ptr, self.len)` came from `rustix::mm::mmap` and is
+        // unmapped exactly once here.
+        let _ =
+            unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast(), self.len) };
+    }
+
+    #[cfg(windows)]
+    #[allow(unsafe_code, reason = "UnmapViewOfFile pairs with MapViewOfFile")]
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{
+            MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile,
+        };
+        // SAFETY: `self.ptr` came from `MapViewOfFile` and is unmapped once.
+        let _ = unsafe {
+            UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
+                Value: self.ptr.as_ptr().cast(),
+            })
+        };
+    }
+}
+
+/// Plain-old-data element that may be written sequentially to a private
+/// ephemeral scratch file and mapped back read-only in the same process.
+///
+/// # Safety
+///
+/// Implementors must guarantee:
+/// 1. `align_of::<Self>() <= REGION_ALIGN` and `size_of::<Self>() > 0`.
+/// 2. `write_all_initialized` writes exactly `slice.len() * size_of::<Self>()`
+///    fully initialized bytes whose bit pattern is a valid representation of
+///    `slice` in the current process (no uninitialized padding or niche bytes
+///    are ever exposed as `&[u8]`).
+#[allow(
+    unsafe_code,
+    reason = "trait encodes invariants for POD spill mappings"
+)]
+pub(super) unsafe trait SpillPod:
+    Copy + Send + Sync + 'static
+{
+    fn write_all_initialized(slice: &[Self], file: &mut File)
+    -> io::Result<()>;
+}
+
+/// Write a slice of zero-padding, always-initialized `T` values directly.
+///
+/// # Safety
+///
+/// Every byte in every `T` value must be initialized (no struct padding and
+/// no enums with uninitialized payload bytes).
+#[allow(
+    unsafe_code,
+    reason = "caller guarantees zero uninitialized bytes in T"
+)]
+pub(super) unsafe fn write_zero_pad_pod<T: Copy>(
+    slice: &[T],
+    file: &mut File,
+) -> io::Result<()> {
+    let byte_len = slice
+        .len()
+        .checked_mul(size_of::<T>())
+        .ok_or_else(|| io::Error::other("spill slice byte length overflow"))?;
+    if byte_len == 0 {
+        return Ok(());
+    }
+    // SAFETY: caller guarantees `T` has no padding or uninitialized bytes, so
+    // the entire `byte_len` span is initialized and valid as `&[u8]`.
+    let bytes = unsafe {
+        std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len)
+    };
+    // Stream in 4 MiB chunks so fault injection and OS write buffering stay
+    // bounded and consistent across Stage 1 and Stage 2.
+    for chunk in bytes.chunks(WRITE_CHUNK_BYTES) {
+        write_checked(file, chunk)?;
+    }
+    Ok(())
+}
+
+/// Write a slice of `T` values through a scratch chunk buffer, calling
+/// `normalize` on each element inside the chunk so any niche payload bytes are
+/// initialized in-place before the chunk is viewed as `&[u8]`.
+///
+/// # Safety
+///
+/// After `normalize(ptr)` runs on an element copied into `MaybeUninit<T>`,
+/// every byte of that `T` must be initialized and still represent a valid `T`
+/// equal to the original element.
+#[allow(
+    dead_code,
+    unsafe_code,
+    reason = "in-place initialization of niche bytes before viewing as &[u8]"
+)]
+pub(super) unsafe fn write_normalized_pod<T: Copy>(
+    slice: &[T],
+    file: &mut File,
+    normalize: impl Fn(*mut T),
+) -> io::Result<()> {
+    const CHUNK_BYTES: usize = 256 * 1024;
+    let per_chunk = (CHUNK_BYTES / size_of::<T>()).max(1);
+    let mut scratch: Vec<MaybeUninit<T>> = Vec::with_capacity(per_chunk);
+    for chunk in slice.chunks(per_chunk) {
+        scratch.clear();
+        for &item in chunk {
+            scratch.push(MaybeUninit::new(item));
+        }
+        for slot in &mut scratch {
+            normalize(slot.as_mut_ptr());
+        }
+        let byte_len = std::mem::size_of_val(chunk);
+        // SAFETY: every element in `scratch[..chunk.len()]` was initialized
+        // from `chunk` and normalized in-place so zero uninitialized bytes
+        // remain; no value copy occurs before reading the bytes.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), byte_len)
+        };
+        write_checked(file, bytes)?;
+    }
+    Ok(())
+}
+
+/// `u8` has zero padding and is always initialized.
+#[allow(unsafe_code, reason = "u8 has no padding or uninitialized bytes")]
+unsafe impl SpillPod for u8 {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut File,
+    ) -> io::Result<()> {
+        // SAFETY: `u8` has zero padding and is always initialized.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
+
+/// `u32` has zero padding and is always initialized.
+#[allow(unsafe_code, reason = "u32 has no padding or uninitialized bytes")]
+unsafe impl SpillPod for u32 {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut File,
+    ) -> io::Result<()> {
+        // SAFETY: `u32` has zero padding and is always initialized.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
+
+/// Read-only memory-mapped slice of `T` residing at an aligned offset inside a
+/// shared [`ReadMapping`].
+pub(super) struct MappedSlice<T: SpillPod> {
+    mapping: Arc<ReadMapping>,
+    offset: usize,
+    len: usize,
+    _marker: PhantomData<[T]>,
+}
+
+impl<T: SpillPod> fmt::Debug for MappedSlice<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappedSlice")
+            .field("offset", &self.offset)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: SpillPod> MappedSlice<T> {
+    fn new(mapping: Arc<ReadMapping>, offset: usize, len: usize) -> Self {
+        let byte_len = len
+            .checked_mul(size_of::<T>())
+            .expect("mapped slice byte length overflow");
+        assert!(
+            offset.is_multiple_of(align_of::<T>()),
+            "unaligned spill region"
+        );
+        assert!(
+            offset
+                .checked_add(byte_len)
+                .is_some_and(|end| end <= mapping.len()),
+            "spill region out of bounds"
+        );
+        Self {
+            mapping,
+            offset,
+            len,
+            _marker: PhantomData,
+        }
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(unsafe_code, reason = "borrow immutable mapped POD slice")]
+    pub(super) fn as_slice(&self) -> &[T] {
+        // SAFETY: `new` verified `offset` is aligned for `T` and
+        // `offset + len * size_of::<T>() <= mapping.len()`. The mapping holds
+        // valid, immutable `T` values written by `T::write_all_initialized` in
+        // this process.
+        unsafe {
+            let ptr = self.mapping.as_ptr().add(self.offset).cast::<T>();
+            std::slice::from_raw_parts(ptr, self.len)
+        }
+    }
+}
+
+/// Read-only memory-mapped UTF-8 string chunk inside a shared [`ReadMapping`].
+#[derive(Debug)]
+pub(super) struct MappedStrSlice {
+    mapping: Arc<ReadMapping>,
+    offset: usize,
+    len: usize,
+}
+
+impl MappedStrSlice {
+    fn new(mapping: Arc<ReadMapping>, offset: usize, len: usize) -> Self {
+        assert!(
+            offset
+                .checked_add(len)
+                .is_some_and(|end| end <= mapping.len()),
+            "mapped string slice out of bounds"
+        );
+        Self {
+            mapping,
+            offset,
+            len,
+        }
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        self.len
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "only valid &str UTF-8 slices are written into this private file"
+    )]
+    pub(super) fn as_str(&self) -> &str {
+        // SAFETY: `seal_stage2` writes exclusively `&str` UTF-8 bytes into an
+        // unlinked, exclusively opened scratch file and maps that exact span
+        // read-only. No external writer can observe or mutate the file.
+        unsafe {
+            std::str::from_utf8_unchecked(
+                self.mapping.subslice(self.offset, self.len),
+            )
+        }
+    }
+}
+
+/// One 4 MiB chunk inside [`super::compact::ChunkedBytes`].
+#[derive(Debug)]
+pub(super) enum ByteChunk {
+    Ram(Vec<u8>),
+    /// Written to the unlinked Stage 1 file and dropped from RAM while
+    /// `Builder` is still walking; converted to `Spilled` on `finish_stage1`.
+    Staged {
+        offset: usize,
+        len: usize,
+    },
+    Spilled(Arc<MappedSlice<u8>>),
+}
+
+impl Clone for ByteChunk {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ram(v) => Self::Ram(v.clone()),
+            Self::Spilled(m) => Self::Spilled(Arc::clone(m)),
+            Self::Staged { .. } => {
+                panic!(
+                    "cannot clone ChunkedBytes while Stage 1 writer is active"
+                )
+            }
+        }
+    }
+}
+
+impl ByteChunk {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Ram(v) => v.len(),
+            Self::Staged { len, .. } => *len,
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Ram(v) => v.capacity(),
+            Self::Staged { len, .. } => *len,
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        match self {
+            Self::Spilled(m) => m.len() as u64,
+            Self::Ram(_) | Self::Staged { .. } => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Ram(v) => v,
+            Self::Spilled(m) => m.as_slice(),
+            Self::Staged { .. } => {
+                panic!(
+                    "cannot read ChunkedBytes while Stage 1 writer is active"
+                )
+            }
+        }
+    }
+}
+
+/// One 4 MiB chunk inside [`super::compact::ChunkedStrings`].
+#[derive(Debug)]
+pub(super) enum StrChunk {
+    Ram(String),
+    Spilled(Arc<MappedStrSlice>),
+}
+
+impl Clone for StrChunk {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Ram(s) => Self::Ram(s.clone()),
+            Self::Spilled(m) => Self::Spilled(Arc::clone(m)),
+        }
+    }
+}
+
+impl StrChunk {
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Ram(s) => s.len(),
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Ram(s) => s.capacity(),
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        match self {
+            Self::Spilled(m) => m.len() as u64,
+            Self::Ram(_) => 0,
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Ram(s) => s,
+            Self::Spilled(m) => m.as_str(),
+        }
+    }
+}
+
+/// Streaming Stage 1 writer for completed leaf chunks during `Tree::build`.
+#[derive(Debug)]
+pub(super) struct ChunkSpillWriter {
+    budget: SpillBudget,
+    /// Unlinked Stage 1 file, opened lazily once completed RAM chunks reach
+    /// `budget.min_spill_bytes`.
+    file: Option<File>,
+    /// Directory where `file` lives, used for periodic live free-space checks.
+    spill_dir: Option<PathBuf>,
+    /// Committed bytes already written to `file`.
+    file_len: usize,
+    /// Cumulative logical bytes written (preserved even after rollback).
+    bytes_written: u64,
+    /// Value of `file_len` at the last free-space check and allocator purge.
+    last_space_check: usize,
+    /// Active byte cap for Stage 1 writes derived from budget and free space.
+    effective_cap: usize,
+    /// Index of the next chunk to consider spilling.
+    next_chunk: usize,
+    /// Last Finder/OS reclaimable-available sample observed during Stage 1.
+    reclaimable_sample: Option<ReclaimableSample>,
+    /// Once set, no further Stage 1 writes are attempted.
+    fallback: Option<SpillFallback>,
+}
+
+impl ChunkSpillWriter {
+    pub(super) const fn new(budget: SpillBudget) -> Self {
+        Self {
+            budget,
+            file: None,
+            spill_dir: None,
+            file_len: 0,
+            bytes_written: 0,
+            last_space_check: 0,
+            effective_cap: 0,
+            next_chunk: 0,
+            reclaimable_sample: None,
+            fallback: None,
+        }
+    }
+
+    /// Spill any completed `ByteChunk::Ram` chunks in `chunks[..completed]`
+    /// once accumulated bytes pass `min_spill_bytes`.
+    pub(super) fn maybe_spill(
+        &mut self,
+        chunks: &mut [ByteChunk],
+        completed: usize,
+    ) {
+        if self.fallback.is_some() || completed <= self.next_chunk {
+            return;
+        }
+        if self.file.is_none() {
+            let pending_bytes: u64 =
+                chunks[..completed].iter().map(|c| c.len() as u64).sum();
+            if pending_bytes < self.budget.min_spill_bytes {
+                return;
+            }
+            if !self.open_file() {
+                return;
+            }
+        }
+        self.spill_range(chunks, completed);
+    }
+
+    fn open_file(&mut self) -> bool {
+        let dir = match resolve_spill_dir(&self.budget) {
+            Ok(dir) => dir,
+            Err(reason) => {
+                self.fallback = Some(reason);
+                return false;
+            }
+        };
+        let Ok(space) =
+            query_space(&dir, self.bytes_written, &mut self.reclaimable_sample)
+        else {
+            self.fallback = Some(SpillFallback::IoError);
+            return false;
+        };
+        let cap = match effective_write_cap(
+            &self.budget,
+            space,
+            self.bytes_written,
+        ) {
+            Ok(cap) => cap,
+            Err(reason) => {
+                self.fallback = Some(reason);
+                return false;
+            }
+        };
+        let Ok(file) = create_scratch_file(&dir) else {
+            self.fallback = Some(SpillFallback::IoError);
+            return false;
+        };
+        self.file = Some(file);
+        self.spill_dir = Some(dir);
+        self.effective_cap = cap;
+        self.last_space_check = 0;
+        true
+    }
+
+    fn spill_range(&mut self, chunks: &mut [ByteChunk], end: usize) {
+        let mut dropped_bytes = 0usize;
+        while self.next_chunk < end {
+            if self.fallback.is_some() || self.file.is_none() {
+                break;
+            }
+            // Periodically verify live volume free space while streaming.
+            if self.file_len.saturating_sub(self.last_space_check)
+                >= SPACE_RECHECK_BYTES
+                && let Some(dir) = self.spill_dir.as_deref()
+            {
+                match query_space(
+                    dir,
+                    self.bytes_written,
+                    &mut self.reclaimable_sample,
+                )
+                .map_err(|_| SpillFallback::IoError)
+                .and_then(|space| {
+                    effective_write_cap(&self.budget, space, self.bytes_written)
+                }) {
+                    Ok(remaining) => {
+                        self.effective_cap =
+                            self.file_len.saturating_add(remaining);
+                        self.last_space_check = self.file_len;
+                    }
+                    Err(SpillFallback::BudgetReached) => {
+                        self.effective_cap = self.file_len;
+                        self.fallback = Some(SpillFallback::BudgetReached);
+                        break;
+                    }
+                    Err(reason) => {
+                        self.rollback_to_ram(chunks, reason);
+                        return;
+                    }
+                }
+            }
+
+            let idx = self.next_chunk;
+            let ByteChunk::Ram(vec) = &chunks[idx] else {
+                self.next_chunk += 1;
+                continue;
+            };
+            let len = vec.len();
+            if len == 0 {
+                self.next_chunk += 1;
+                continue;
+            }
+            let remaining = self.effective_cap.saturating_sub(self.file_len);
+            if len > remaining {
+                self.fallback = Some(SpillFallback::BudgetReached);
+                break;
+            }
+            let write_res = {
+                let Some(file) = self.file.as_mut() else {
+                    break;
+                };
+                write_checked(file, vec)
+            };
+            if write_res.is_ok() {
+                let offset = self.file_len;
+                self.file_len += len;
+                self.bytes_written =
+                    self.bytes_written.saturating_add(len as u64);
+                chunks[idx] = ByteChunk::Staged { offset, len };
+                dropped_bytes += len;
+                self.next_chunk += 1;
+            } else {
+                self.rollback_to_ram(chunks, SpillFallback::IoError);
+                return;
+            }
+        }
+        if dropped_bytes >= SPACE_RECHECK_BYTES {
+            release_allocator_cache();
+        }
+    }
+
+    /// Recover every staged chunk from the unlinked Stage 1 file back into RAM
+    /// and close the file so the OS reclaims 100% of scratch blocks.
+    fn rollback_to_ram(
+        &mut self,
+        chunks: &mut [ByteChunk],
+        reason: SpillFallback,
+    ) {
+        self.fallback = Some(reason);
+        let Some(mut file) = self.file.take() else {
+            return;
+        };
+        for chunk in chunks {
+            let ByteChunk::Staged { offset, len } = *chunk else {
+                continue;
+            };
+            let mut recovered = vec![0u8; len];
+            let read_ok = file
+                .seek(SeekFrom::Start(offset as u64))
+                .and_then(|_| file.read_exact(&mut recovered))
+                .is_ok();
+            assert!(
+                read_ok,
+                "failed to read back committed Stage 1 leaf chunk during RAM rollback"
+            );
+            *chunk = ByteChunk::Ram(recovered);
+        }
+        drop(file);
+        self.file_len = 0;
+    }
+
+    /// Seal Stage 1 at the end of `Tree::build`: flush remaining in-budget
+    /// chunks (including the final tail chunk), map the unlinked file
+    /// read-only, and convert every staged chunk into `ByteChunk::Spilled`.
+    pub(super) fn finish(
+        mut self,
+        chunks: &mut [ByteChunk],
+        state: &mut SpillState,
+    ) {
+        if self.fallback.is_none() {
+            if self.file.is_none() {
+                let total_bytes: u64 =
+                    chunks.iter().map(|c| c.len() as u64).sum();
+                if total_bytes >= self.budget.min_spill_bytes {
+                    let _ = self.open_file();
+                }
+            }
+            if self.file.is_some() {
+                self.spill_range(chunks, chunks.len());
+            }
+        }
+        if self.file.is_some() && self.file_len > 0 {
+            let mapped = self
+                .file
+                .as_ref()
+                .expect("file present")
+                .try_clone()
+                .and_then(|dup| ReadMapping::map(dup, self.file_len));
+            match mapped {
+                Ok(mapping) => {
+                    self.file = None;
+                    let mapping = Arc::new(mapping);
+                    for chunk in chunks {
+                        if let ByteChunk::Staged { offset, len } = *chunk {
+                            *chunk =
+                                ByteChunk::Spilled(Arc::new(MappedSlice::new(
+                                    Arc::clone(&mapping),
+                                    offset,
+                                    len,
+                                )));
+                        }
+                    }
+                    release_allocator_cache();
+                }
+                Err(_) => {
+                    self.rollback_to_ram(chunks, SpillFallback::IoError);
+                }
+            }
+        } else {
+            self.file = None;
+        }
+        state.bytes_written =
+            state.bytes_written.saturating_add(self.bytes_written);
+        if self.reclaimable_sample.is_some() {
+            state.reclaimable_sample = self.reclaimable_sample;
+        }
+        if state.fallback.is_none() {
+            state.fallback = self.fallback;
+        }
+    }
+}
+
+/// A buffer that lives in RAM or in a read-only Stage 2 spill mapping.
+///
+/// Reading (`Deref<Target = [T]>`) is uniform; mutating lazily copies back to
+/// RAM once without writing any extra bytes to disk; cloning a spilled buffer
+/// is an O(1) `Arc::clone`.
+#[derive(Debug)]
+pub(super) enum Buf<T: SpillPod> {
+    Ram(Vec<T>),
+    Spilled(Arc<MappedSlice<T>>),
+}
+
+impl<T: SpillPod> Default for Buf<T> {
+    fn default() -> Self {
+        Self::Ram(Vec::new())
+    }
+}
+
+impl<T: SpillPod> From<Vec<T>> for Buf<T> {
+    fn from(v: Vec<T>) -> Self {
+        Self::Ram(v)
+    }
+}
+
+impl<T: SpillPod> Deref for Buf<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        self.as_slice()
+    }
+}
+
+impl<T: SpillPod> Buf<T> {
+    pub(super) fn as_slice(&self) -> &[T] {
+        match self {
+            Self::Ram(v) => v,
+            Self::Spilled(m) => m.as_slice(),
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Ram(v) => v.len(),
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Ram(v) => v.capacity(),
+            Self::Spilled(m) => m.len(),
+        }
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        match self {
+            Self::Ram(_) => 0,
+            Self::Spilled(m) => (m.len() * size_of::<T>()) as u64,
+        }
+    }
+
+    /// Obtain mutable slice access, copying back to RAM on first mutation if
+    /// currently backed by a read-only spill mapping.
+    pub(super) fn make_mut_slice(&mut self) -> &mut [T] {
+        if let Self::Spilled(mapped) = self {
+            let copy = super::copied(mapped.as_slice());
+            *self = Self::Ram(copy);
+        }
+        match self {
+            Self::Ram(v) => v,
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn truncate(&mut self, len: usize) {
+        if let Self::Spilled(mapped) = self {
+            let mut copy = super::copied(mapped.as_slice());
+            copy.truncate(len);
+            *self = Self::Ram(copy);
+            return;
+        }
+        match self {
+            Self::Ram(v) => v.truncate(len),
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn shrink_to_fit(&mut self) {
+        if let Self::Ram(v) = self {
+            v.shrink_to_fit();
+        }
+    }
+
+    pub(super) fn par_clone(&self) -> Self {
+        match self {
+            Self::Ram(v) => Self::Ram(super::copied(v)),
+            Self::Spilled(m) => Self::Spilled(Arc::clone(m)),
+        }
+    }
+
+    pub(super) fn push(&mut self, value: T) {
+        if let Self::Spilled(mapped) = self {
+            let mut copy = super::copied(mapped.as_slice());
+            copy.push(value);
+            *self = Self::Ram(copy);
+            return;
+        }
+        match self {
+            Self::Ram(v) => v.push(value),
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Ram(v) => v.clear(),
+            Self::Spilled(_) => *self = Self::Ram(Vec::new()),
+        }
+    }
+
+    pub(super) fn extend_from_slice(&mut self, other: &[T]) {
+        if let Self::Spilled(mapped) = self {
+            let mut copy = super::copied(mapped.as_slice());
+            copy.extend_from_slice(other);
+            *self = Self::Ram(copy);
+            return;
+        }
+        match self {
+            Self::Ram(v) => v.extend_from_slice(other),
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+}
+
+const fn align_up(value: usize, align: usize) -> usize {
+    let rem = value % align;
+    if rem == 0 {
+        value
+    } else {
+        value + (align - rem)
+    }
+}
+
+/// Planned Stage 2 region for one typed buffer.
+struct RegionPlan {
+    offset: usize,
+    byte_len: usize,
+    elem_len: usize,
+}
+
+/// Planned Stage 2 region for one chunk inside `ChunkedBytes` or `ChunkedStrings`.
+struct ChunkPlan {
+    index: usize,
+    offset: usize,
+    len: usize,
+}
+
+fn plan_region<T: SpillPod>(
+    buf: &Buf<T>,
+    cursor: &mut usize,
+    cap: usize,
+) -> Option<RegionPlan> {
+    if matches!(buf, Buf::Spilled(_)) {
+        return None;
+    }
+    let slice = buf.as_slice();
+    if slice.is_empty() {
+        return None;
+    }
+    let byte_len = slice.len().checked_mul(size_of::<T>())?;
+    let offset = align_up(*cursor, REGION_ALIGN);
+    let end = offset.checked_add(byte_len)?;
+    if end > cap {
+        return None;
+    }
+    *cursor = end;
+    Some(RegionPlan {
+        offset,
+        byte_len,
+        elem_len: slice.len(),
+    })
+}
+
+fn plan_byte_chunks(
+    chunks: &[ByteChunk],
+    cursor: &mut usize,
+    cap: usize,
+) -> (Vec<ChunkPlan>, bool) {
+    let mut plans = Vec::new();
+    let mut skipped_any = false;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let ByteChunk::Ram(vec) = chunk else {
+            continue;
+        };
+        if vec.is_empty() {
+            continue;
+        }
+        let offset = *cursor;
+        let Some(end) = offset.checked_add(vec.len()) else {
+            skipped_any = true;
+            continue;
+        };
+        if end > cap {
+            skipped_any = true;
+            continue;
+        }
+        *cursor = end;
+        plans.push(ChunkPlan {
+            index,
+            offset,
+            len: vec.len(),
+        });
+    }
+    (plans, skipped_any)
+}
+
+fn plan_str_chunks(
+    chunks: &[StrChunk],
+    cursor: &mut usize,
+    cap: usize,
+) -> (Vec<ChunkPlan>, bool) {
+    let mut plans = Vec::new();
+    let mut skipped_any = false;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let StrChunk::Ram(s) = chunk else {
+            continue;
+        };
+        if s.is_empty() {
+            continue;
+        }
+        let offset = *cursor;
+        let Some(end) = offset.checked_add(s.len()) else {
+            skipped_any = true;
+            continue;
+        };
+        if end > cap {
+            skipped_any = true;
+            continue;
+        }
+        *cursor = end;
+        plans.push(ChunkPlan {
+            index,
+            offset,
+            len: s.len(),
+        });
+    }
+    (plans, skipped_any)
+}
+
+fn pad_to(
+    file: &mut File,
+    written: &mut usize,
+    target: usize,
+) -> io::Result<()> {
+    // `REGION_ALIGN` is 64 KiB, so a static zero page writes any gap in a
+    // handful of calls.
+    const ZEROS: [u8; 4096] = [0; 4096];
+    let gap = target.saturating_sub(*written);
+    if gap == 0 {
+        return Ok(());
+    }
+    let mut left = gap;
+    while left > 0 {
+        let take = left.min(ZEROS.len());
+        write_checked(file, &ZEROS[..take])?;
+        *written += take;
+        left -= take;
+    }
+    Ok(())
+}
+
+/// Mutable bundle of sealed cold buffers passed into Stage 2 spilling.
+pub(super) struct Stage2Targets<'a, D, S, C>
+where
+    D: SpillPod,
+    S: SpillPod,
+    C: SpillPod,
+{
+    pub(super) dirs: &'a mut Buf<D>,
+    pub(super) leaves: &'a mut [ByteChunk],
+    pub(super) dict_strings: &'a mut [StrChunk],
+    pub(super) dir_inline_strings: &'a mut [StrChunk],
+    pub(super) dict_ids: &'a mut Buf<u32>,
+    pub(super) shared: &'a mut Buf<S>,
+    pub(super) clones: &'a mut Buf<C>,
+}
+
+/// Stage 2: write sealed cold buffers once sequentially to one unlinked scratch
+/// file if they fit inside the remaining write budget and live free-space
+/// floor, then map read-only and drop the heap `Vec`s / `String`s.
+///
+/// On any space limit or I/O failure, the unlinked Stage 2 file is closed
+/// immediately and every in-RAM buffer remains untouched.
+pub(super) fn seal_stage2<D, S, C>(
+    state: &mut SpillState,
+    total_tree_bytes: u64,
+    targets: &mut Stage2Targets<'_, D, S, C>,
+) where
+    D: SpillPod,
+    S: SpillPod,
+    C: SpillPod,
+{
+    let SpillPolicy::Bounded(budget) = &state.policy else {
+        return;
+    };
+    if !budget.spill_sealed_nodes {
+        return;
+    }
+    if matches!(
+        state.fallback,
+        Some(
+            SpillFallback::LowFreeSpace
+                | SpillFallback::MemoryBackedFs
+                | SpillFallback::IoError
+                | SpillFallback::BudgetReached
+        )
+    ) {
+        return;
+    }
+    // Small trees stay completely in RAM (zero scratch files, zero writes).
+    if total_tree_bytes < budget.min_spill_bytes {
+        return;
+    }
+
+    let dir = match resolve_spill_dir(budget) {
+        Ok(dir) => dir,
+        Err(reason) => {
+            state.fallback = Some(reason);
+            return;
+        }
+    };
+    let Ok(space) =
+        query_space(&dir, state.bytes_written, &mut state.reclaimable_sample)
+    else {
+        state.fallback = Some(SpillFallback::IoError);
+        return;
+    };
+    let cap = match effective_write_cap(budget, space, state.bytes_written) {
+        Ok(cap) => cap,
+        Err(reason) => {
+            state.fallback = Some(reason);
+            return;
+        }
+    };
+
+    let mut cursor = 0usize;
+    let dirs_plan = plan_region(targets.dirs, &mut cursor, cap);
+    let (leaves_plans, leaves_skipped) =
+        plan_byte_chunks(targets.leaves, &mut cursor, cap);
+    let (dict_plans, dict_skipped) =
+        plan_str_chunks(targets.dict_strings, &mut cursor, cap);
+    let (inline_plans, inline_skipped) =
+        plan_str_chunks(targets.dir_inline_strings, &mut cursor, cap);
+    let ids_plan = plan_region(targets.dict_ids, &mut cursor, cap);
+    let clones_plan = plan_region(targets.clones, &mut cursor, cap);
+    let shared_plan = plan_region(targets.shared, &mut cursor, cap);
+
+    let dirs_skipped = dirs_plan.is_none()
+        && !matches!(targets.dirs, Buf::Spilled(_))
+        && !targets.dirs.is_empty();
+    let ids_skipped = ids_plan.is_none()
+        && !matches!(targets.dict_ids, Buf::Spilled(_))
+        && !targets.dict_ids.is_empty();
+    let clones_skipped = clones_plan.is_none()
+        && !matches!(targets.clones, Buf::Spilled(_))
+        && !targets.clones.is_empty();
+    let shared_skipped = shared_plan.is_none()
+        && !matches!(targets.shared, Buf::Spilled(_))
+        && !targets.shared.is_empty();
+
+    if dirs_skipped
+        || leaves_skipped
+        || dict_skipped
+        || inline_skipped
+        || ids_skipped
+        || clones_skipped
+        || shared_skipped
+    {
+        state.fallback = Some(SpillFallback::BudgetReached);
+    }
+
+    let payload_bytes = dirs_plan.as_ref().map_or(0, |p| p.byte_len)
+        + leaves_plans.iter().map(|p| p.len).sum::<usize>()
+        + dict_plans.iter().map(|p| p.len).sum::<usize>()
+        + inline_plans.iter().map(|p| p.len).sum::<usize>()
+        + ids_plan.as_ref().map_or(0, |p| p.byte_len)
+        + clones_plan.as_ref().map_or(0, |p| p.byte_len)
+        + shared_plan.as_ref().map_or(0, |p| p.byte_len);
+
+    // Avoid creating a Stage 2 file when nothing meaningful fit in the
+    // remaining budget (unless `dirs` itself fit).
+    if cursor == 0
+        || (dirs_plan.is_none() && payload_bytes < STAGE2_MIN_USEFUL_BYTES)
+    {
+        return;
+    }
+
+    let Ok(mut file) = create_scratch_file(&dir) else {
+        state.fallback = Some(SpillFallback::IoError);
+        return;
+    };
+
+    let mut written = 0usize;
+    let write_res = (|| -> io::Result<()> {
+        if let Some(plan) = &dirs_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            D::write_all_initialized(targets.dirs.as_slice(), &mut file)?;
+            written += plan.byte_len;
+        }
+        for plan in &leaves_plans {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            write_checked(&mut file, targets.leaves[plan.index].as_slice())?;
+            written += plan.len;
+        }
+        for plan in &dict_plans {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            write_checked(
+                &mut file,
+                targets.dict_strings[plan.index].as_str().as_bytes(),
+            )?;
+            written += plan.len;
+        }
+        for plan in &inline_plans {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            write_checked(
+                &mut file,
+                targets.dir_inline_strings[plan.index].as_str().as_bytes(),
+            )?;
+            written += plan.len;
+        }
+        if let Some(plan) = &ids_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            u32::write_all_initialized(targets.dict_ids.as_slice(), &mut file)?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &clones_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            C::write_all_initialized(targets.clones.as_slice(), &mut file)?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &shared_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            S::write_all_initialized(targets.shared.as_slice(), &mut file)?;
+            written += plan.byte_len;
+        }
+        Ok(())
+    })();
+
+    state.bytes_written = state.bytes_written.saturating_add(written as u64);
+
+    if write_res.is_err() {
+        // Dropping the unlinked file frees every written block immediately;
+        // every in-RAM buffer is completely untouched.
+        drop(file);
+        state.fallback = Some(SpillFallback::IoError);
+        return;
+    }
+
+    let Ok(mapping) = ReadMapping::map(file, written) else {
+        state.fallback = Some(SpillFallback::IoError);
+        return;
+    };
+    let mapping = Arc::new(mapping);
+
+    if let Some(plan) = dirs_plan {
+        *targets.dirs = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    for plan in leaves_plans {
+        targets.leaves[plan.index] = ByteChunk::Spilled(Arc::new(
+            MappedSlice::new(Arc::clone(&mapping), plan.offset, plan.len),
+        ));
+    }
+    for plan in dict_plans {
+        targets.dict_strings[plan.index] = StrChunk::Spilled(Arc::new(
+            MappedStrSlice::new(Arc::clone(&mapping), plan.offset, plan.len),
+        ));
+    }
+    for plan in inline_plans {
+        targets.dir_inline_strings[plan.index] = StrChunk::Spilled(Arc::new(
+            MappedStrSlice::new(Arc::clone(&mapping), plan.offset, plan.len),
+        ));
+    }
+    if let Some(plan) = ids_plan {
+        *targets.dict_ids = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = clones_plan {
+        *targets.clones = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = shared_plan {
+        *targets.shared = Buf::Spilled(Arc::new(MappedSlice::new(
+            mapping,
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    // Ask the platform allocator to return the just-dropped large `Vec`s /
+    // `String`s back to the kernel immediately.
+    release_allocator_cache();
+}
+
+#[cfg(test)]
+pub mod fault {
+    use std::cell::RefCell;
+    use std::io;
+    use std::sync::{Mutex, RwLock};
+
+    use crate::space::SpaceInfo;
+
+    /// Deterministic fault injection for testing full-disk and `ENOSPC`
+    /// fallback paths without needing a real full partition.
+    #[derive(Clone, Debug)]
+    pub struct Plan {
+        pub space: Option<SpaceInfo>,
+        pub fail_open: bool,
+        pub fail_write_after: Option<usize>,
+        pub written_so_far: usize,
+    }
+
+    impl Plan {
+        pub const fn space(space: SpaceInfo) -> Self {
+            Self {
+                space: Some(space),
+                fail_open: false,
+                fail_write_after: None,
+                written_so_far: 0,
+            }
+        }
+
+        pub const fn fail_open() -> Self {
+            Self {
+                space: None,
+                fail_open: true,
+                fail_write_after: None,
+                written_so_far: 0,
+            }
+        }
+
+        pub const fn fail_write_after(bytes: usize) -> Self {
+            Self {
+                space: None,
+                fail_open: false,
+                fail_write_after: Some(bytes),
+                written_so_far: 0,
+            }
+        }
+    }
+
+    thread_local! {
+        static ACTIVE: RefCell<Option<Plan>> = const { RefCell::new(None) };
+    }
+
+    static GLOBAL_LOCK: RwLock<()> = RwLock::new(());
+    static GLOBAL_ACTIVE: Mutex<Option<Plan>> = Mutex::new(None);
+
+    struct ResetLocal;
+
+    impl Drop for ResetLocal {
+        fn drop(&mut self) {
+            ACTIVE.with_borrow_mut(|slot| *slot = None);
+        }
+    }
+
+    struct ResetGlobal;
+
+    impl Drop for ResetGlobal {
+        fn drop(&mut self) {
+            *GLOBAL_ACTIVE
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+    }
+
+    /// Run `f` with a thread-local fault plan installed; clears on exit/panic.
+    pub fn with<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
+        let _shared = GLOBAL_LOCK
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        ACTIVE.with_borrow_mut(|slot| *slot = Some(plan));
+        let _guard = ResetLocal;
+        f()
+    }
+
+    /// Run `f` with a process-wide fault plan installed (needed when worker
+    /// threads inside `scan::scan` run on Rayon pools). Serializes against
+    /// other fault-injected tests via `GLOBAL_LOCK`.
+    pub fn with_global<R>(plan: Plan, f: impl FnOnce() -> R) -> R {
+        let _exclusive = GLOBAL_LOCK
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *GLOBAL_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
+        let _guard = ResetGlobal;
+        f()
+    }
+
+    pub(super) fn space_override() -> Option<SpaceInfo> {
+        if let Some(space) =
+            ACTIVE.with_borrow(|slot| slot.as_ref().and_then(|p| p.space))
+        {
+            return Some(space);
+        }
+        GLOBAL_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|p| p.space)
+    }
+
+    pub(super) fn should_fail_open() -> bool {
+        if ACTIVE.with_borrow(|slot| slot.as_ref().is_some_and(|p| p.fail_open))
+        {
+            return true;
+        }
+        GLOBAL_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|p| p.fail_open)
+    }
+
+    pub(super) fn check_write(len: usize) -> io::Result<()> {
+        let local = ACTIVE.with_borrow_mut(|slot| {
+            let plan = slot.as_mut()?;
+            let limit = plan.fail_write_after?;
+            let next = plan.written_so_far.saturating_add(len);
+            if next > limit {
+                return Some(Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected ENOSPC during spill write",
+                )));
+            }
+            plan.written_so_far = next;
+            Some(Ok(()))
+        });
+        if let Some(res) = local {
+            return res;
+        }
+        let mut global = GLOBAL_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(plan) = global.as_mut()
+            && let Some(limit) = plan.fail_write_after
+        {
+            let next = plan.written_so_far.saturating_add(len);
+            if next > limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "injected ENOSPC during spill write",
+                ));
+            }
+            plan.written_so_far = next;
+        }
+        drop(global);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::space::Mount;
+
+    #[test]
+    fn zero_bytes_free_refuses_to_spill() {
+        let budget = SpillBudget::default();
+        let zero = SpaceInfo {
+            total: 1_000_000_000_000,
+            free: 0,
+            available: 0,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, zero, 0),
+            Err(SpillFallback::LowFreeSpace)
+        );
+    }
+
+    #[test]
+    fn free_space_below_floor_or_percent_refuses_to_spill() {
+        let budget = SpillBudget {
+            min_free_bytes: 4 * 1024 * 1024 * 1024,
+            min_free_percent: 5,
+            max_free_divisor: 10,
+            max_write_bytes: 2 * 1024 * 1024 * 1024,
+            ..SpillBudget::default()
+        };
+        // Below 4 GiB absolute floor.
+        let low_abs = SpaceInfo {
+            total: 50 * 1024 * 1024 * 1024,
+            free: 3 * 1024 * 1024 * 1024,
+            available: 3 * 1024 * 1024 * 1024,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, low_abs, 0),
+            Err(SpillFallback::LowFreeSpace)
+        );
+        // Above 4 GiB, but below 5% of a 1 TiB volume (40 GiB < 51.2 GiB).
+        let low_pct = SpaceInfo {
+            total: 1024 * 1024 * 1024 * 1024,
+            free: 40 * 1024 * 1024 * 1024,
+            available: 40 * 1024 * 1024 * 1024,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, low_pct, 0),
+            Err(SpillFallback::LowFreeSpace)
+        );
+        // Healthy volume: capped by fractional headroom (10% of 10 GiB = 1 GiB)
+        // rather than the 2 GiB global max.
+        let healthy = SpaceInfo {
+            total: 100 * 1024 * 1024 * 1024,
+            free: 10 * 1024 * 1024 * 1024,
+            available: 10 * 1024 * 1024 * 1024,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, healthy, 0),
+            Ok(1024 * 1024 * 1024)
+        );
+    }
+
+    #[test]
+    fn finder_reclaimable_available_counts_toward_free_space_floor() {
+        let budget = SpillBudget::default();
+        let gib = 1024_u64 * 1024 * 1024;
+        // 2 TiB volume with 87 GiB raw free (< 5% of 2 TiB) but 165 GiB
+        // Finder-available (including purgeable space, > 8% of 2 TiB).
+        let raw_only = SpaceInfo {
+            total: 2048 * gib,
+            free: 87 * gib,
+            available: 87 * gib,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, raw_only, 0),
+            Err(SpillFallback::LowFreeSpace)
+        );
+
+        let with_purgeable = SpaceInfo {
+            native: Some(NativeSpace {
+                used: None,
+                available: Some(165 * gib),
+            }),
+            ..raw_only
+        };
+        assert_eq!(
+            effective_write_cap(&budget, with_purgeable, 0),
+            Ok(usize::try_from(budget.max_write_bytes).expect("fits usize"))
+        );
+
+        // Truly full volume (zero raw and zero reclaimable) still refuses.
+        let truly_full = SpaceInfo {
+            total: 2048 * gib,
+            free: 0,
+            available: 0,
+            native: Some(NativeSpace {
+                used: Some(2048 * gib),
+                available: Some(0),
+            }),
+        };
+        assert_eq!(
+            effective_write_cap(&budget, truly_full, 0),
+            Err(SpillFallback::LowFreeSpace)
+        );
+    }
+
+    #[test]
+    fn reclaimable_sample_carries_forward_conservatively_during_cooldown() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let total = 2048 * gib;
+        let mut sample = None;
+
+        // Initial Finder sample: 87 GiB raw + 78 GiB purgeable = 165 GiB.
+        let initial = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 87 * gib,
+                available: 87 * gib,
+                native: Some(NativeSpace {
+                    used: None,
+                    available: Some(165 * gib),
+                }),
+            },
+            0,
+            &mut sample,
+        );
+        assert_eq!(initial.reclaimable_available(), Some(165 * gib));
+
+        // After 1 GiB written by Stage 1, macOS omits native.available inside
+        // its 1-minute cooldown: raw dropped 1 GiB -> 164 GiB.
+        let after_write = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 86 * gib,
+                available: 86 * gib,
+                native: None,
+            },
+            gib,
+            &mut sample,
+        );
+        assert_eq!(after_write.reclaimable_available(), Some(164 * gib));
+
+        // If macOS purged 2 GiB (so raw went up to 88 GiB) after 1 GiB written,
+        // the carry-forward never double-counts purged space: stays at 164 GiB.
+        let after_purge = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 88 * gib,
+                available: 88 * gib,
+                native: None,
+            },
+            gib,
+            &mut sample,
+        );
+        assert_eq!(after_purge.reclaimable_available(), Some(164 * gib));
+
+        // If another process wrote 50 GiB (raw dropped to 36 GiB), the estimate
+        // drops conservatively to 36 + 78 = 114 GiB.
+        let after_external_write = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 36 * gib,
+                available: 36 * gib,
+                native: None,
+            },
+            gib,
+            &mut sample,
+        );
+        assert_eq!(
+            after_external_write.reclaimable_available(),
+            Some(114 * gib)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn reclaimable_carry_forward_stays_within_conservative_bounds(
+            total in 1_u64..10_000_000,
+            raw0_pct in 0_u64..=100,
+            purge_pct in 0_u64..=100,
+            raw1_pct in 0_u64..=100,
+            spent in 0_u64..10_000_000,
+        ) {
+            let raw0 = total * raw0_pct / 100;
+            let purge0 = (total - raw0) * purge_pct / 100;
+            let reclaim0 = raw0 + purge0;
+            let raw1 = total * raw1_pct / 100;
+
+            let mut sample = None;
+            let _ = apply_reclaimable_sample(
+                SpaceInfo {
+                    total,
+                    free: raw0,
+                    available: raw0,
+                    native: Some(NativeSpace {
+                        used: None,
+                        available: Some(reclaim0),
+                    }),
+                },
+                0,
+                &mut sample,
+            );
+            let next = apply_reclaimable_sample(
+                SpaceInfo {
+                    total,
+                    free: raw1,
+                    available: raw1,
+                    native: None,
+                },
+                spent,
+                &mut sample,
+            );
+            let est = next
+                .reclaimable_available()
+                .expect("cached sample populates reclaimable_available");
+            proptest::prop_assert!(est >= raw1);
+            proptest::prop_assert!(est <= total);
+            proptest::prop_assert!(est <= raw1.saturating_add(purge0));
+            proptest::prop_assert!(
+                est <= reclaim0.saturating_sub(spent).max(raw1)
+            );
+        }
+    }
+
+    #[test]
+    fn linux_tmpfs_and_ramfs_mounts_are_detected() {
+        let mounts = vec![
+            Mount {
+                source: "/dev/nvme0n1p2".to_string(),
+                point: PathBuf::from("/"),
+                fstype: "ext4".to_string(),
+                options: String::new(),
+            },
+            Mount {
+                source: "tmpfs".to_string(),
+                point: PathBuf::from("/tmp"),
+                fstype: "tmpfs".to_string(),
+                options: String::new(),
+            },
+            Mount {
+                source: "ramfs".to_string(),
+                point: PathBuf::from("/mnt/ram"),
+                fstype: "ramfs".to_string(),
+                options: String::new(),
+            },
+        ];
+        assert!(is_memory_backed_mount(&mounts, Path::new("/tmp")));
+        assert!(is_memory_backed_mount(&mounts, Path::new("/tmp/pwrdisk")));
+        assert!(is_memory_backed_mount(&mounts, Path::new("/mnt/ram/sub")));
+        assert!(!is_memory_backed_mount(&mounts, Path::new("/var/tmp")));
+    }
+}

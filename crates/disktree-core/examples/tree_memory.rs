@@ -22,7 +22,9 @@ fn main() -> std::io::Result<()> {
     use std::time::Instant;
 
     use disktree_core::scan::{ScanOptions, scan};
-    use disktree_core::tree::{Metric, aggregate, reorder};
+    use disktree_core::tree::{
+        Metric, SpillBudget, SpillPolicy, aggregate, reorder,
+    };
 
     let mut args: Vec<_> = std::env::args_os().skip(1).collect();
     let mut options = ScanOptions::default();
@@ -30,21 +32,34 @@ fn main() -> std::io::Result<()> {
         args.remove(at);
         options.apfs_clone_metadata = false;
     }
+    if let Some(at) = args.iter().position(|arg| arg == "--spill") {
+        args.remove(at);
+        options.spill = SpillPolicy::Bounded(SpillBudget::default());
+    }
+    if let Some(at) = args.iter().position(|arg| arg == "--spill-names") {
+        args.remove(at);
+        options.spill = SpillPolicy::Bounded(SpillBudget {
+            spill_sealed_nodes: false,
+            ..SpillBudget::default()
+        });
+    }
     let root = args
         .into_iter()
         .next()
         .map_or_else(|| PathBuf::from("."), PathBuf::from);
 
-    let (before, _) = footprint_mib();
+    let (before, _, written_before) = footprint_mib();
     let started = Instant::now();
     let tree = scan(&root, options)?;
     let scanned = started.elapsed().as_secs_f64();
-    let (now, peak) = footprint_mib();
+    let (now, peak, written_now) = footprint_mib();
     let storage = tree.storage_bytes();
+    let spill = tree.spill_stats();
     let (allocations, sharings, both) = tree.side_records();
     println!(
         "scan={scanned:.2}s files={} dirs={} footprint+={:.0}MiB \
          peak+={:.0}MiB storage_used={:.0}MiB storage_reserved={:.0}MiB \
+         spilled={:.0}MiB spill_written={:.0}MiB diskio_written={:.0}MiB \
          allocations={allocations} sharings={sharings} both={both}",
         tree.root().files,
         tree.root().dirs,
@@ -52,6 +67,9 @@ fn main() -> std::io::Result<()> {
         peak - before,
         storage.used as f64 / MIB,
         storage.reserved as f64 / MIB,
+        spill.spilled_bytes() as f64 / MIB,
+        spill.bytes_written as f64 / MIB,
+        written_now - written_before,
     );
 
     let started = Instant::now();
@@ -66,12 +84,14 @@ fn main() -> std::io::Result<()> {
     let started = Instant::now();
     disktree_core::classify::classify(&mut copy);
     let classified = started.elapsed().as_secs_f64();
-    let (now, peak) = footprint_mib();
+    let (now, peak, written_after) = footprint_mib();
     println!(
         "copy={cloned:.2}s reorder={reordered:.2}s aggregate={aggregated:.2}s \
-         classify={classified:.3}s footprint+={:.0}MiB peak+={:.0}MiB",
+         classify={classified:.3}s footprint+={:.0}MiB peak+={:.0}MiB \
+         diskio_written={:.0}MiB",
         now - before,
         peak - before,
+        written_after - written_before,
     );
     timed_drop("copy", copy);
     timed_drop("scanned tree", tree);
@@ -98,7 +118,7 @@ fn faults() -> (i64, i64) {
 /// Resident plus compressed, now and at its highest: plain RSS leaves out
 /// what the compressor holds, which on a large tree is most of it.
 #[cfg(target_os = "macos")]
-fn footprint_mib() -> (f64, f64) {
+fn footprint_mib() -> (f64, f64, f64) {
     // SAFETY: proc_pid_rusage fills the v4 struct it is given.
     let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let pid = i32::try_from(std::process::id()).expect("a pid fits");
@@ -116,6 +136,7 @@ fn footprint_mib() -> (f64, f64) {
     (
         info.ri_phys_footprint as f64 / MIB,
         info.ri_lifetime_max_phys_footprint as f64 / MIB,
+        info.ri_diskio_byteswritten as f64 / MIB,
     )
 }
 

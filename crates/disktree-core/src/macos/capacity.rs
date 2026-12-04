@@ -268,6 +268,68 @@ fn volume_attribute<const N: usize>(
     Some(buffer)
 }
 
+struct RelaxedProbe;
+
+impl CapacityProbe for RelaxedProbe {
+    fn important_available(&mut self, volume: &MountedVolume) -> Option<u64> {
+        let available = read_important_available(&volume.root)?;
+        (volume_uuid(&volume.root) == Some(volume.uuid)).then_some(available)
+    }
+}
+
+/// Finder's available capacity for a volume (including purgeable space),
+/// sharing the per-volume 1-minute `CacheDelete` refresh budget.
+///
+/// Unlike [`presentation`], this does not discard a measurement when
+/// background activity moves raw free blocks by a few kilobytes during the
+/// `CoreFoundation` call, making it suitable for spill free-space checks.
+pub fn reclaimable_available(
+    path: &Path,
+    total: u64,
+    raw_available: u64,
+) -> Option<u64> {
+    let root = mount_root(path)?;
+    let uuid = volume_uuid(&root)?;
+    let volume = MountedVolume { root, uuid };
+    let now = Instant::now();
+    {
+        let mut samples = CAPACITY.samples.lock().ok()?;
+        match samples.get(&volume) {
+            Some(Entry::InFlight) => return None,
+            Some(Entry::Ready(sample))
+                if now.duration_since(sample.at) < REFRESH_INTERVAL =>
+            {
+                let drop_in_raw =
+                    sample.raw_available.saturating_sub(raw_available);
+                return sample
+                    .available
+                    .map(|avail| {
+                        avail.saturating_sub(drop_in_raw).max(raw_available)
+                    })
+                    .filter(|avail| *avail <= total);
+            }
+            _ => {}
+        }
+        samples.retain(|_, entry| match entry {
+            Entry::InFlight => true,
+            Entry::Ready(sample) => {
+                now.duration_since(sample.at) < REFRESH_INTERVAL
+            }
+        });
+        samples.insert(volume.clone(), Entry::InFlight);
+    }
+    let available = RelaxedProbe.important_available(&volume);
+    CAPACITY.samples.lock().ok()?.insert(
+        volume,
+        Entry::Ready(Sample {
+            at: Instant::now(),
+            raw_available,
+            available,
+        }),
+    );
+    available.filter(|avail| *avail >= raw_available && *avail <= total)
+}
+
 pub fn presentation(
     path: &Path,
     total: u64,
