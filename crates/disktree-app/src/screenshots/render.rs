@@ -3,7 +3,7 @@
 use std::{path::Path, sync::Arc, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
-use disktree_core::{classify::Category, scan::ScanOptions};
+use disktree_core::{classify::Category, scan::ScanOptions, space::SpaceInfo};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, MouseButton,
     MouseDownEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollWheelEvent,
@@ -66,8 +66,14 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
         }
         .apply(cx);
     });
-    let options = ScanOptions::default();
+    let options = ScanOptions {
+        apparent_size: scenario.apparent_size,
+        ..ScanOptions::default()
+    };
     let tree = disktree_core::scan::scan(root, options.clone())?;
+    // `with_tree` stands in for a finished walk, which leaves the status
+    // bar's count at zero: give it this scan's own.
+    let scanned_files = tree.root().files;
     let [width, height] = scenario.size.map(f32::from);
     let handle = cx.open_window(size(px(width), px(height)), |_, cx| {
         cx.new(|cx| {
@@ -76,6 +82,7 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
             // Never persist fixture choices in the operator's settings.
             app.removal_settings_dir = None;
             app.power_settings_path = None;
+            app.progress.files = scanned_files;
             app
         })
     })?;
@@ -475,6 +482,14 @@ fn setup(
                         }))?);
                     app.device = Some("/dev/fixture".into());
                 }
+                State::DiskFree { gb } => {
+                    ensure!(
+                        root.starts_with("/Volumes/Studio"),
+                        "invented free space requires the sparse Studio image"
+                    );
+                    let space = app.space.context("no disk meter")?;
+                    app.space = Some(invented_free(space, *gb)?);
+                }
                 State::SystemFolders => {
                     ensure!(
                         root == Path::new("/Volumes/Fixtures/Demo"),
@@ -548,8 +563,8 @@ fn setup(
                 State::Help => app.open_help(cx),
                 State::Chooser => {
                     ensure!(
-                        root.starts_with("/Volumes/Fixtures"),
-                        "chooser pictures require the contrived Fixtures image"
+                        contrived_image(root),
+                        "chooser pictures require a contrived fixture image"
                     );
                     // The fixture stands in for this Mac's mounts, which
                     // are never listed: no discovery runs.
@@ -567,8 +582,8 @@ fn setup(
                 }
                 State::ChooserRecent => {
                     ensure!(
-                        root.starts_with("/Volumes/Fixtures"),
-                        "chooser pictures require the contrived Fixtures image"
+                        contrived_image(root),
+                        "chooser pictures require a contrived fixture image"
                     );
                     // The same two invented rows, with the fixture root and
                     // its Projects folder as the recent roots above the
@@ -610,6 +625,28 @@ fn setup(
             cx.notify();
             Ok(())
         })
+    })
+}
+
+/// The owned, hidden images a chooser picture may name: `fixtures.sh`'s
+/// Fixtures image and `studio.sh`'s Studio image. `Path::starts_with` matches
+/// whole components, so a volume such as `/Volumes/Studio2` is not one.
+fn contrived_image(root: &Path) -> bool {
+    root.starts_with("/Volumes/Fixtures") || root.starts_with("/Volumes/Studio")
+}
+
+/// `space` with `gb` decimal gigabytes free. Sparse files fill nothing, and
+/// macOS caps a sparse image's free space at the host disk's, so the Studio
+/// image cannot show a nearly full disk by itself. Keep the image's own
+/// capacity and invent only what is free.
+fn invented_free(space: SpaceInfo, gb: u16) -> Result<SpaceInfo> {
+    let free = u64::from(gb) * 1_000_000_000;
+    ensure!(free < space.total, "more free than capacity");
+    Ok(SpaceInfo {
+        free,
+        available: free,
+        native: None,
+        ..space
     })
 }
 
@@ -667,6 +704,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_the_owned_images_are_contrived() {
+        for (root, expected) in [
+            ("/Volumes/Fixtures/Demo", true),
+            ("/Volumes/Studio/riley", true),
+            ("/Volumes/Studio", true),
+            // Whole components: a volume whose name only starts alike is
+            // somebody else's disk.
+            ("/Volumes/Studio2/riley", false),
+            ("/Volumes/FixturesOld", false),
+            ("/Volumes", false),
+            ("/Users/riley", false),
+            ("/", false),
+        ] {
+            assert_eq!(contrived_image(Path::new(root)), expected, "{root}");
+        }
+    }
+
+    #[test]
     fn pointer_clips_at_the_image_edge() {
         let mut image = image::RgbaImage::from_pixel(
             100,
@@ -683,6 +738,39 @@ mod tests {
             failure_persistence: None,
             ..ProptestConfig::default()
         })]
+
+        // Only free space is invented: capacity stays the image's own, and a
+        // figure at or past capacity is refused rather than clamped.
+        #[test]
+        fn invented_free_space_keeps_the_capacity(
+            total in 0_u64..=1 << 50,
+            raw_free in any::<u64>(),
+            gb in any::<u16>(),
+            native in any::<bool>(),
+        ) {
+            let space = SpaceInfo {
+                total,
+                free: raw_free,
+                available: raw_free / 2,
+                native: native.then_some(
+                    disktree_core::space::NativeSpace {
+                        used: Some(1),
+                        available: Some(2),
+                    },
+                ),
+            };
+            let free = u64::from(gb) * 1_000_000_000;
+            match invented_free(space, gb) {
+                Ok(invented) => {
+                    prop_assert!(free < total);
+                    prop_assert_eq!(invented.total, total);
+                    prop_assert_eq!(invented.free, free);
+                    prop_assert_eq!(invented.available, free);
+                    prop_assert!(invented.native.is_none());
+                }
+                Err(_) => prop_assert!(free >= total),
+            }
+        }
 
         // A rectangle has an independent interval oracle for the pointer's
         // polygon rasterizer, including the scale used for its outline.

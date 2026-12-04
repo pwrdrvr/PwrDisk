@@ -1,0 +1,14 @@
+{
+  "size": [1728, 1080],
+  "theme": "flexoki_light",
+  "apparent_size": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/atlas-engine/target/debug/deps"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": ".codex/worktrees/checkout-redesign"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Library/Developer/Xcode/DerivedData"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/telemetry-pipeline/target/debug/deps"}},
+    {"op": "setup", "state": {"type": "permanent_review"}},
+    {"op": "capture", "name": "03-agent-request.png"}
+  ]
+}

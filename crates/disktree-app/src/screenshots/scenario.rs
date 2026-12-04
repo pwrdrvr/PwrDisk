@@ -11,6 +11,10 @@ use serde::Deserialize;
 pub struct Scenario {
     pub size: [u16; 2],
     pub theme: Theme,
+    /// Weigh files by apparent length, as the toolbar's Apparent size does.
+    /// A fixture of sparse files can then stand in for a large disk.
+    #[serde(default)]
+    pub apparent_size: bool,
     pub steps: Vec<Step>,
 }
 
@@ -72,6 +76,8 @@ pub enum State {
     CleanupReview,
     SystemFolders,
     DiskCapacity,
+    // Invented free space, in decimal GB, on the sparse Studio image.
+    DiskFree { gb: u16 },
     RemovalCheck,
     RemovalRefused,
     FileList,
@@ -172,6 +178,9 @@ impl Scenario {
                             "setup path must be relative to the fixture root"
                         );
                     }
+                    State::DiskFree { gb } => {
+                        ensure!(*gb > 0, "free space must be positive");
+                    }
                     State::Review
                     | State::PermanentReview
                     | State::CleanupReview
@@ -211,6 +220,17 @@ mod tests {
     fn script(steps: &serde_json::Value) -> String {
         json!({"size": [1180, 620], "theme": "tokyo_night", "steps": steps})
             .to_string()
+    }
+
+    #[test]
+    fn apparent_size_is_off_unless_asked() {
+        let steps = json!([{"op": "capture", "name": "x.png"}]);
+        let plain = script(&steps);
+        assert!(!Scenario::parse(&plain).expect("valid").apparent_size);
+        let apparent = plain.replacen('{', "{\"apparent_size\": true,", 1);
+        assert!(Scenario::parse(&apparent).expect("valid").apparent_size);
+        let mistyped = plain.replacen('{', "{\"apparent_size\": 1,", 1);
+        assert!(Scenario::parse(&mistyped).is_err());
     }
 
     #[test]
@@ -256,6 +276,7 @@ mod tests {
             {"op": "setup", "state": {"type": "chooser_recent"}},
             {"op": "setup", "state": {"type": "system_folders"}},
             {"op": "setup", "state": {"type": "disk_capacity"}},
+            {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
             {"op": "setup", "state": {"type": "removal_check"}},
             {"op": "setup", "state": {"type": "removal_refused"}},
             {"op": "hover", "at": [100, 200]},
@@ -287,6 +308,9 @@ mod tests {
             json!([{"op": "setup", "state": {"type": "delete"}}]),
             json!([{"op": "setup", "state": {"type": "size_units", "units": "invalid"}}]),
             json!([{"op": "setup", "state": {"type": "legend", "kind": "x"}}]),
+            json!([{"op": "setup", "state": {"type": "disk_free", "gb": 0}}]),
+            json!([{"op": "setup", "state": {"type": "disk_free"}}]),
+            json!([{"op": "setup", "state": {"type": "disk_free", "gb": -1}}]),
         ] {
             assert!(Scenario::parse(&script(&steps)).is_err());
         }

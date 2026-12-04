@@ -56,7 +56,9 @@ target/debug/pwrdisk offscreen-screenshots \
 ```
 
 Run that direct command only while the fixture wrapper owns the mounted
-image. Never substitute a normal app launch or `cargo run`.
+image. Never substitute a normal app launch or `cargo run`. `render.sh`
+takes several scenarios before the output directory and renders them all
+from one build.
 
 For before and after with one fixture mount and the same scenario:
 
@@ -87,7 +89,9 @@ The scan root and output directory are explicit command arguments; there
 is no implicit home scan. `size` is in logical pixels (320..2560 per side),
 and `theme` is `tokyo_night` or `flexoki_light`. PNG dimensions depend on the
 renderer scale; the command prints both sizes. Keep the same Mac and fonts
-for before and after.
+for before and after. Optional `"apparent_size": true` weighs files by
+apparent length, as the toolbar's Sizes: Apparent does, so a tree of sparse
+files can stand in for a large disk; the toolbar then shows that setting.
 
 ```json
 {
@@ -191,6 +195,13 @@ It requires the owned Fixtures image and never changes its actual capacity.
 Use it with `system_folders` to compare startup-disk presentation across
 revisions; old versions ignore the optional native counters.
 
+`disk_free` with `gb` sets the disk meter's free space to that many
+decimal GB and keeps the volume's own capacity. It requires the Studio
+image below, whose sparse files fill nothing: macOS caps a sparse image's
+free space at the host disk's, so the meter cannot show a nearly full disk
+by itself. The meter's own refresh reads the disk every 1.2 s of the
+simulated clock, so set `disk_free` after any `wait` that long.
+
 `removal_check` and `removal_refused` render the marked fixture paths in
 preflight and a simulated whole-selection limit refusal. They require the
 owned Fixtures image and never start a removal worker or approve deletion.
@@ -220,6 +231,36 @@ every resulting URL; an upload can silently return 404.
 explicit binary override, and Settings › General. Its `size_units` setup
 changes only the offscreen process; `settings` opens another TestWindow,
 with saving disabled. Neither reads nor writes the saved size preference.
+
+### Portfolio and README pictures
+
+```sh
+scripts/screenshots/portfolio.sh target/portfolio-shots
+```
+
+This renders every scenario in `scripts/screenshots/portfolio/` from one
+build: the treemap with the inspector, Worth a look and the disk meter;
+Review with marks and the free space they give back; an agent's request
+waiting past the removal limit; the source chooser with recent roots; and
+the treemap with a suggestion selected. Each is the light theme at
+1728×1080 logical pixels, 3456×2160 PNG, window contents only. Rendering
+takes a few seconds after the build.
+
+The data is riley's invented home folder, the one in `assets/screenshot.png`:
+673 GB on a 1 TB volume with 21 GB free. `studio.sh` makes a hidden, sparse
+APFS image named Studio, mounts it at `/Volumes/Studio`, fills
+`/Volumes/Studio/riley` with `studio_home.py`, runs the command and
+removes the image, as `fixtures.sh` does for Fixtures. It refuses an
+existing `/Volumes/Studio`. The 960 files are sparse, so the image holds a
+few megabytes: the scenarios set `apparent_size`, and `disk_free` supplies
+the 21 GB. Folder sizes are decimal GB from a fixed seed; file ages count
+back from the run, so "2 days ago" stays true. `studio_test.py` checks the
+folder totals against the picture and that every scenario's paths exist.
+
+The window draws no title-bar buttons offscreen, so the strip left of the
+logo is empty. The README picture was a desktop capture framed on a
+gradient; regenerating it from these scenarios changes a README asset, so
+do that in its own PR.
 
 ## When this needs the lab or the operator
 
