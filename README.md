@@ -234,28 +234,32 @@ swaps the typing for a checkbox or nothing; agents are always held to it.
 
 PwrDisk forked from disktree at
 [`9b18b27`](https://github.com/tobi/disktree/commit/9b18b27) and has
-merged about 90 pull requests since. Compared with disktree 0.11.0 and its
-`main`:
+merged about 160 pull requests since. Compared with disktree 0.11.0, its
+latest release, and its `main` (1.5.0, not yet released):
 
 | | disktree | PwrDisk |
 | --- | --- | --- |
 | **macOS download** | zip, ad hoc signed; Gatekeeper refuses it | Universal DMG, Developer ID signed and notarized |
-| **Windows download** | unsigned zip | signed Setup.exe, MSI and portable zip, x64 and ARM64 |
+| **Windows download** | unsigned zip; `main` adds an unsigned Setup.exe | signed Setup.exe, MSI and portable zip, x64 and ARM64 |
 | **Updates** | download the next release | in the app, in the background, with a stable or prerelease channel |
-| **AI agents** | — | `pwrdisk mcp`: an agent scans, explains and marks; the list opens in Review for you to decide |
-| **Protected folders** | your own home refused when you commit | `/Users`, `/home`, `C:\Users` and every account folder in them are never offered for marking |
+| **AI agents** | Review copies a prompt for a coding agent to remove what you marked | `pwrdisk mcp`: an agent scans, explains and marks; the list opens in Review for you to decide |
+| **Caches** | removed like any folder | npm, npx, uv, pip, Cypress and Playwright caches cleaned by their owner's own command, with your approval for each path |
+| **Protected folders** | your home and any folder holding it; on Windows, every profile | `/Users`, `/home`, `C:\Users` and every account folder in them, on every system, are never offered for marking |
 | **Size limit** | — | one removal may take 5% of a disk; past that, Mark anyway and a typed confirmation. Agents are always held to it |
 | **Removing** | finished items appear as bare names; Done drops the list | the whole list is on screen from the start and checks off item by item, with the space measured back as it goes; Done keeps it |
-| **APFS clones** | each clone counted at full size | shared and private bytes reported apart, so savings are never overstated |
-| **Quitting** | frees the whole tree on the main thread: about 1 s for a whole disk (34M files) when idle, up to 15 s under memory pressure | instant |
-| **Memory for a whole-disk scan** (34M files) | 4.85 GiB | 3.6 GiB, 25% less; 4.2–4.3 GiB with APFS clone accounting, the macOS default |
+| **APFS clones** | each clone counted at full size | tiles sized by what each item holds alone; shared and private bytes shown apart, so savings are never overstated |
+| **Over time** | `main` keeps scans in a cache: a folder seen before shows at once, then refreshes | usage reports, saved from the window or `pwrdisk report`, compared in Usage History |
+| **Quitting** | frees the whole tree on the main thread: 1.3 s for a whole disk (44M files) when idle, up to 15 s under memory pressure; `main`'s new tree frees at once | instant |
+| **Memory for a whole-disk scan** (44M files) | 6.4 GiB | 4.65 GiB, 27% less; 5.6 GiB with APFS clone accounting, the macOS default |
 | **Window** | system title bar | custom title strip, menus, Settings, Help, Changelog and Logs windows |
 | **Accessibility** | not audited | audited: keyboard focus, screen-reader labels, 200% text, reduced motion |
 
-Without clone accounting a whole-disk scan takes 2–4% longer than
-disktree's; with it, the macOS default, up to 1.35× as long (PwrDisk
-v0.18.0). The measurements, the program
-behind them and the caveats are in
+Without clone accounting a whole-disk scan takes as long as disktree's;
+with it, the macOS default, 1.2× as long (PwrDisk v0.27.1). Those numbers
+are against disktree at the fork: `main`'s new scanner is quadratic on
+macOS until [tobi/disktree#138](https://github.com/tobi/disktree/pull/138)
+lands, and peaked at 8.7 GiB for the same disk with that fix. The
+measurements, the program behind them and the caveats are in
 [docs/performance/vs-disktree](docs/performance/vs-disktree/README.md).
 
 ## Thanks, Tobi
