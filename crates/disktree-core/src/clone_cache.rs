@@ -12,9 +12,24 @@ const GROUPS_PER_SHARD: usize = 1_000_000 / SHARDS;
 const ALIASES_PER_SHARD: usize = GROUPS_PER_SHARD;
 
 struct Sample {
-    info: CloneInfo,
+    references: u32,
     remaining: u32,
-    aliases: FxHashSet<u64>,
+    data_bytes: u64,
+    /// Allocated only for hardlinked clones (`links > 1`), saving 32 bytes on
+    /// the 99.5 % of clone groups whose members have a single name.
+    aliases: Option<Box<FxHashSet<u64>>>,
+}
+
+impl Sample {
+    const fn info(&self, device: u64, id: u64) -> CloneInfo {
+        CloneInfo {
+            device,
+            id,
+            references: self.references,
+            private_bytes: Some(0),
+            data_bytes: self.data_bytes,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -65,6 +80,16 @@ impl Cache {
                 .contains_key(&key)
     }
 
+    /// Drop all cached groups once directory enumeration ends, freeing tens of
+    /// megabytes before `relayout`, `aggregate` and `sharing::refresh` run.
+    pub fn clear(&self) {
+        for shard in &self.shards {
+            let mut shard = shard.lock().expect("clone cache");
+            shard.groups = FxHashMap::default();
+            shard.aliases = 0;
+        }
+    }
+
     /// A reference count is a reuse budget, not a permanent fact. A later
     /// member past that budget is measured again, catching clone growth.
     /// Modified clones and unknown physical volumes are never reused.
@@ -84,15 +109,24 @@ impl Cache {
             if let Some(sample) = shard
                 .groups
                 .get_mut(&key)
-                .filter(|sample| sample.info.data_bytes == allocated)
+                .filter(|sample| sample.data_bytes == allocated)
             {
-                if sample.aliases.contains(&inode) {
-                    return sample.info;
+                if sample
+                    .aliases
+                    .as_deref()
+                    .is_some_and(|set| set.contains(&inode))
+                {
+                    return sample.info(device, id);
                 }
                 if sample.remaining > 0 && (links == 1 || alias_room) {
                     sample.remaining -= 1;
-                    let info = sample.info;
-                    if links > 1 && sample.aliases.insert(inode) {
+                    let info = sample.info(device, id);
+                    if links > 1
+                        && sample
+                            .aliases
+                            .get_or_insert_with(Box::default)
+                            .insert(inode)
+                    {
                         shard.aliases += 1;
                     }
                     return info;
@@ -115,21 +149,25 @@ impl Cache {
         }
         let mut shard = self.shard(key).lock().expect("clone cache");
         if let Some(old) = shard.groups.remove(&key) {
-            shard.aliases -= old.aliases.len();
+            shard.aliases -= old.aliases.as_deref().map_or(0, FxHashSet::len);
         }
         if shard.groups.len() < self.group_limit
             && (links == 1 || shard.aliases < self.alias_limit)
         {
-            let mut aliases = FxHashSet::default();
-            if links > 1 {
-                aliases.insert(inode);
+            let aliases = if links > 1 {
+                let mut set = FxHashSet::default();
+                set.insert(inode);
                 shard.aliases += 1;
-            }
+                Some(Box::new(set))
+            } else {
+                None
+            };
             shard.groups.insert(
                 key,
                 Sample {
-                    info,
+                    references: info.references,
                     remaining: info.references - 1,
+                    data_bytes: info.data_bytes,
                     aliases,
                 },
             );
@@ -275,5 +313,28 @@ mod tests {
             }
             assert_eq!(calls.get(), n, "one query per confirmed group");
         }
+    }
+
+    #[test]
+    fn clear_drops_cached_groups_and_resets_alias_budgets() {
+        let cache = Cache::default();
+        cache.get(1, 42, 1, 2, 4096, || sample(1, 42, 3));
+        assert!(cache.shares_all(1, 42));
+
+        cache.clear();
+        assert!(!cache.shares_all(1, 42));
+        for shard in &cache.shards {
+            let shard = shard.lock().expect("cache");
+            assert!(shard.groups.is_empty());
+            assert_eq!(shard.aliases, 0);
+            drop(shard);
+        }
+
+        let mut measured = false;
+        cache.get(1, 42, 1, 2, 4096, || {
+            measured = true;
+            sample(1, 42, 3)
+        });
+        assert!(measured, "cleared cache must measure again");
     }
 }

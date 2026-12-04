@@ -11,7 +11,7 @@ use std::sync::{Arc, Weak};
 
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::Target;
-use disktree_core::tree::{Facts, Metric, Node, Tree};
+use disktree_core::tree::{Metric, Node, NodeId, Tree};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[cfg(test)]
@@ -358,8 +358,8 @@ pub struct Resolver<'a> {
     root: Node<'a>,
     style: PathStyle,
     /// Keyed by where a node's facts live, which is unique per node in
-    /// one tree: `Node` is a by-value cursor with no identity of its own.
-    indexes: FxHashMap<*const Facts, FxHashMap<&'a str, usize>>,
+    /// Keyed by each node's opaque [`NodeId`] within this tree.
+    indexes: FxHashMap<NodeId, FxHashMap<&'a str, usize>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -381,18 +381,15 @@ impl<'a> Resolver<'a> {
         for name in relative {
             #[cfg(test)]
             work::step();
-            let children = self
-                .indexes
-                .entry(std::ptr::from_ref(node.facts()))
-                .or_insert_with(|| {
-                    let mut children = FxHashMap::default();
-                    for (index, child) in node.children().iter().enumerate() {
-                        #[cfg(test)]
-                        work::step();
-                        children.entry(child.name()).or_insert(index);
-                    }
-                    children
-                });
+            let children = self.indexes.entry(node.id()).or_insert_with(|| {
+                let mut children = FxHashMap::default();
+                for (index, child) in node.children().iter().enumerate() {
+                    #[cfg(test)]
+                    work::step();
+                    children.entry(child.name()).or_insert(index);
+                }
+                children
+            });
             let index = *children.get(name.as_ref())?;
             crumbs.push(index);
             node = node.children().at(index);

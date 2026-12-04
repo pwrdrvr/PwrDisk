@@ -2613,14 +2613,12 @@ impl Disktree {
             return trail;
         };
         let mut crumbs: Vec<usize> = Vec::new();
+        let mut node = tree.root();
         for &index in &self.crumbs {
-            let Some(node) = tree
-                .root()
-                .resolve(&crumbs)
-                .and_then(|node| node.child(index))
-            else {
+            let Some(child) = node.child(index) else {
                 break;
             };
+            node = child;
             crumbs.push(index);
             trail.push((node.name().to_string(), Crumb::Tree(crumbs.clone())));
         }
@@ -3769,8 +3767,8 @@ impl Disktree {
                 continue;
             }
             match &tile.kind {
-                TileKind::Node { crumbs } => {
-                    let Some(node) = self.node_at(crumbs) else {
+                TileKind::Node { .. } => {
+                    let Some(node) = node else {
                         continue;
                     };
                     // State is said without colour, and without spending
@@ -3894,13 +3892,14 @@ impl Disktree {
         let mut node = tree.root();
         let mut crumbs = Vec::new();
         for name in relative {
-            let index = node.children().iter().position(|child| {
-                #[cfg(test)]
-                crate::marks::work::step();
-                child.name() == name
-            })?;
+            let (index, child) =
+                node.children().iter().enumerate().find(|(_, child)| {
+                    #[cfg(test)]
+                    crate::marks::work::step();
+                    child.name() == name
+                })?;
             crumbs.push(index);
-            node = node.child(index)?;
+            node = child;
         }
         Some(crumbs)
     }

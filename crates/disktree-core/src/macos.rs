@@ -29,6 +29,22 @@ use crate::sharing::CloneInfo;
 mod capacity;
 pub use capacity::presentation as space_presentation;
 
+/// Ask macOS libmalloc to purge freed pages in its magazine caches back to the
+/// kernel between scan phases, so temporary buffers from the walk do not stack
+/// with post-walk aggregation and sharing maps in `phys_footprint`.
+pub fn release_unused_memory() {
+    unsafe extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut c_void, goal: usize)
+        -> usize;
+    }
+    // SAFETY: Passing NULL requests pressure relief across all registered
+    // zones with goal 0 (release as much unused cache as practical); safe to
+    // call from any thread at any time per `<malloc/malloc.h>`.
+    unsafe {
+        let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
 /// APFS listing throughput can fall as more workers contend in the kernel.
 /// On an 8P/4E M2 Max, ten workers beat twelve on 6.2 million files while
 /// using 19% less system CPU. Keep all performance cores and half the

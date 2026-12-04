@@ -2,7 +2,9 @@
 
 use rustc_hash::FxHashMap;
 
-use super::{Allocation, CloneInfo};
+#[cfg(test)]
+use super::Allocation;
+use super::CloneInfo;
 use crate::tree::Node;
 
 #[cfg(all(test, target_os = "macos"))]
@@ -19,37 +21,99 @@ pub struct Estimate {
     pub partial: bool,
 }
 
+const ZERO_PRIVATE_BIT: u32 = 1 << 31;
+const MEMBERS_MASK: u32 = !ZERO_PRIVATE_BIT;
+
 #[derive(Clone, Copy, Default)]
 struct Group {
-    members: u64,
-    references: u32,
     shared: u64,
-    all_zero_private: bool,
+    dup_bytes: u64,
+    references: u32,
+    /// Bit 31: `all_zero_private`; bits 0..31: `members` (saturating).
+    members_and_flag: u32,
+    /// Duplicate-accounting member count (0 when this entry is reclaim-only).
+    dup_count: u32,
 }
 
 impl Group {
+    const fn empty() -> Self {
+        Self {
+            shared: u64::MAX,
+            dup_bytes: 0,
+            references: 0,
+            members_and_flag: ZERO_PRIVATE_BIT,
+            dup_count: 0,
+        }
+    }
+
+    const fn has_acc(&self) -> bool {
+        self.references >= 2
+    }
+
+    const fn has_dup(&self) -> bool {
+        self.dup_count > 0
+    }
+
+    const fn duplicates(&self) -> u64 {
+        if self.dup_count <= 1 {
+            0
+        } else {
+            self.dup_bytes.saturating_mul((self.dup_count - 1) as u64)
+        }
+    }
+
+    const fn members(&self) -> u32 {
+        self.members_and_flag & MEMBERS_MASK
+    }
+
+    const fn all_zero_private(&self) -> bool {
+        (self.members_and_flag & ZERO_PRIVATE_BIT) != 0
+    }
+
+    const fn set_members(&mut self, members: u32) {
+        let clamped = if members > MEMBERS_MASK {
+            MEMBERS_MASK
+        } else {
+            members
+        };
+        self.members_and_flag =
+            (self.members_and_flag & ZERO_PRIVATE_BIT) | clamped;
+    }
+
+    const fn and_zero_private(&mut self, zero: bool) {
+        if !zero {
+            self.members_and_flag &= MEMBERS_MASK;
+        }
+    }
+
     /// One file's membership of its clone group.
     fn member(info: CloneInfo, allocated: u64) -> Self {
+        let flag = if info.private_bytes == Some(0) {
+            ZERO_PRIVATE_BIT
+        } else {
+            0
+        };
         Self {
-            members: 1,
-            references: info.references,
             shared: info.data_bytes.min(
                 allocated
                     .saturating_sub(info.private_bytes.unwrap_or(allocated)),
             ),
-            all_zero_private: info.private_bytes == Some(0),
+            dup_bytes: 0,
+            references: info.references,
+            members_and_flag: flag | 1,
+            dup_count: 0,
         }
     }
 
-    fn credit(&self) -> Estimate {
+    const fn credit(&self) -> Estimate {
         let complete =
-            self.references >= 2 && self.members == u64::from(self.references);
+            self.references >= 2 && self.members() == self.references;
         // APFS gives a modified clone a new ID even while it retains some
         // of this group's blocks. It may be outside the scanned root, so
         // selecting every reference to this ID proves only possible savings.
         Estimate {
             lower: 0,
-            upper: if complete && self.all_zero_private {
+            upper: if complete && self.all_zero_private() {
                 self.shared
             } else {
                 0
@@ -61,13 +125,19 @@ impl Group {
 
 #[derive(Clone)]
 struct Links {
-    allocation: Allocation,
+    bytes: u64,
+    total: u64,
     names: u64,
+    clone: Option<Box<CloneInfo>>,
 }
 
 impl Links {
     const fn complete(&self) -> bool {
-        self.names == self.allocation.links
+        self.names == self.total
+    }
+
+    fn clone_info(&self) -> Option<CloneInfo> {
+        self.clone.as_deref().copied()
     }
 }
 
@@ -76,11 +146,18 @@ pub(super) struct Accumulator {
     base: Estimate,
     credit: Estimate,
     uncertain_groups: u64,
+    /// Unified clone-group table shared by both reclaim estimation and
+    /// directory duplicate-byte accounting, avoiding a second hash map per
+    /// active worker.
     groups: FxHashMap<(u64, u64), Group>,
     links: FxHashMap<(u64, u64), Links>,
+    acc_groups: usize,
+    dup_groups: usize,
+    duplicate_bytes: u64,
     limit: usize,
     incomplete: bool,
     extents_uncertain: bool,
+    groups_truncated: bool,
 }
 
 impl Accumulator {
@@ -92,7 +169,75 @@ impl Accumulator {
     }
 
     pub(super) fn needs_selection(&self) -> bool {
-        !self.groups.is_empty() || !self.links.is_empty() || self.base.partial
+        self.acc_groups > 0 || !self.links.is_empty() || self.base.partial
+    }
+
+    pub(super) const fn duplicate_bytes(&self) -> u64 {
+        self.duplicate_bytes
+    }
+
+    pub(super) const fn groups_truncated(&self) -> bool {
+        self.groups_truncated
+    }
+
+    /// Reset reclaim-estimate state (used for a followed symlink directory,
+    /// whose target files are not removed when the link is removed) while
+    /// preserving duplicate-accounting clone groups.
+    pub(super) fn clear_reclaim(&mut self) {
+        self.base = Estimate::default();
+        self.credit = Estimate::default();
+        self.uncertain_groups = 0;
+        self.links.clear();
+        self.acc_groups = 0;
+        self.incomplete = false;
+        self.extents_uncertain = false;
+        self.groups.retain(|_, g| {
+            if g.has_dup() {
+                g.references = 0;
+                g.shared = u64::MAX;
+                g.members_and_flag = ZERO_PRIVATE_BIT;
+                true
+            } else {
+                false
+            }
+        });
+    }
+
+    /// Fold one duplicate-accounting clone observation into the unified map.
+    pub(super) fn add_dup(&mut self, key: (u64, u64), bytes: u64, count: u32) {
+        work();
+        if let Some(old) = self.groups.get_mut(&key) {
+            if old.has_dup() {
+                let added_dup = if count <= 1 {
+                    0
+                } else {
+                    bytes.saturating_mul(u64::from(count - 1))
+                };
+                let before = old.duplicates().saturating_add(added_dup);
+                old.dup_bytes = old.dup_bytes.min(bytes);
+                old.dup_count = old.dup_count.saturating_add(count);
+                self.duplicate_bytes = self
+                    .duplicate_bytes
+                    .saturating_sub(before)
+                    .saturating_add(old.duplicates());
+            } else if self.dup_groups >= self.limit {
+                self.groups_truncated = true;
+            } else {
+                self.dup_groups += 1;
+                old.dup_bytes = bytes;
+                old.dup_count = count;
+            }
+            return;
+        }
+        if self.dup_groups >= self.limit {
+            self.groups_truncated = true;
+            return;
+        }
+        self.dup_groups += 1;
+        let mut g = Group::empty();
+        g.dup_bytes = bytes;
+        g.dup_count = count;
+        self.groups.insert(key, g);
     }
 
     pub(super) const fn estimate(&self) -> Estimate {
@@ -113,6 +258,12 @@ impl Accumulator {
         acc
     }
 
+    /// Fold `bytes` of ordinary (non-allocated) direct leaves at once.
+    pub(super) const fn add_plain_bytes(&mut self, bytes: u64) {
+        self.base.lower = self.base.lower.saturating_add(bytes);
+        self.base.upper = self.base.upper.saturating_add(bytes);
+    }
+
     /// Add one file: its private and possible bytes, its clone group, or
     /// its name among a hardlink's. This is what merging a file's own
     /// accumulator did, without making one: a tree of millions of clones
@@ -131,8 +282,10 @@ impl Accumulator {
                 self.join_links(
                     key,
                     Links {
-                        allocation,
+                        bytes: allocation.bytes,
+                        total: allocation.links,
                         names: 1,
+                        clone: allocation.clone.map(Box::new),
                     },
                 );
             } else {
@@ -142,7 +295,9 @@ impl Accumulator {
             }
             return;
         }
-        if let Some(info) = self.bounds(&allocation, true) {
+        if let Some(info) =
+            self.bounds(allocation.bytes, allocation.clone, true)
+        {
             work();
             self.join(
                 (info.device, info.id),
@@ -151,9 +306,9 @@ impl Accumulator {
         }
     }
 
-    fn file(&mut self, allocation: &Allocation, add: bool) {
-        if let Some(info) = self.bounds(allocation, add) {
-            self.member(info, allocation.bytes, add);
+    fn file(&mut self, links: &Links, add: bool) {
+        if let Some(info) = self.bounds(links.bytes, links.clone_info(), add) {
+            self.member(info, links.bytes, add);
         }
     }
 
@@ -161,18 +316,17 @@ impl Accumulator {
     /// join a group.
     fn bounds(
         &mut self,
-        allocation: &Allocation,
+        bytes: u64,
+        info: Option<CloneInfo>,
         add: bool,
     ) -> Option<CloneInfo> {
-        let info = allocation.clone;
         // Missing clone facts may widen the bounds but cannot prove group
         // completeness. Keep that limitation when crossing the window link.
         self.incomplete |= info.is_some_and(CloneInfo::metadata_incomplete);
         self.extents_uncertain |=
             info.is_some_and(CloneInfo::extents_uncertain);
-        let private = info.map_or(allocation.bytes, |info| {
-            info.private_bytes.unwrap_or(0).min(allocation.bytes)
-        });
+        let private = info
+            .map_or(bytes, |info| info.private_bytes.unwrap_or(0).min(bytes));
         let grouped = info.filter(|info| {
             info.device != 0
                 && info.id != 0
@@ -184,9 +338,9 @@ impl Accumulator {
         let upper = if let Some(info) = grouped.filter(|_| private == 0) {
             // PRIVATESIZE describes the data fork. Other forks may still
             // have allocation even when that fork is fully shared.
-            allocation.bytes.saturating_sub(info.data_bytes)
+            bytes.saturating_sub(info.data_bytes)
         } else {
-            allocation.bytes
+            bytes
         };
         adjust(&mut self.base.lower, private, add);
         adjust(&mut self.base.upper, upper, add);
@@ -196,7 +350,8 @@ impl Accumulator {
     fn member(&mut self, info: CloneInfo, allocated: u64, add: bool) {
         work();
         let key = (info.device, info.id);
-        if !self.groups.contains_key(&key) && self.groups.len() >= self.limit {
+        let has_acc = self.groups.get(&key).is_some_and(Group::has_acc);
+        if !has_acc && self.acc_groups >= self.limit {
             self.base.partial = true;
             // Group credit cannot be proved, but these blocks may be freed.
             if add && info.private_bytes == Some(0) {
@@ -204,17 +359,21 @@ impl Accumulator {
             }
             return;
         }
-        let group = self.groups.entry(key).or_insert_with(|| Group {
-            all_zero_private: true,
-            shared: u64::MAX,
-            ..Group::default()
-        });
+        let group = self.groups.entry(key).or_insert_with(Group::empty);
+        if !group.has_acc() {
+            self.acc_groups += 1;
+        }
         let before = group.credit();
         let file = Group::member(info, allocated);
-        adjust(&mut group.members, file.members, add);
+        let next_members = if add {
+            group.members().saturating_add(file.members())
+        } else {
+            group.members().saturating_sub(file.members())
+        };
+        group.set_members(next_members);
         group.references = group.references.max(file.references);
         group.shared = group.shared.min(file.shared);
-        group.all_zero_private &= file.all_zero_private;
+        group.and_zero_private(file.all_zero_private());
         replace(
             &mut self.credit,
             &mut self.uncertain_groups,
@@ -236,16 +395,24 @@ impl Accumulator {
         // member twice when its names straddle selected directories.
         let other_links = std::mem::take(&mut other.links);
         for links in other_links.values().filter(|links| links.complete()) {
-            other.file(&links.allocation, false);
+            other.file(links, false);
         }
         self.base.lower = self.base.lower.saturating_add(other.base.lower);
         self.base.upper = self.base.upper.saturating_add(other.base.upper);
         self.base.partial |= other.base.partial;
         self.incomplete |= other.incomplete;
         self.extents_uncertain |= other.extents_uncertain;
+        self.duplicate_bytes =
+            self.duplicate_bytes.saturating_add(other.duplicate_bytes);
+        self.groups_truncated |= other.groups_truncated;
         for (key, group) in other.groups {
-            work();
-            self.join(key, group);
+            if group.has_acc() {
+                work();
+                self.join(key, group);
+            }
+            if group.has_dup() {
+                self.add_dup(key, group.dup_bytes, group.dup_count);
+            }
         }
         for (key, links) in other_links {
             work();
@@ -254,21 +421,21 @@ impl Accumulator {
     }
 
     fn join(&mut self, key: (u64, u64), group: Group) {
-        if !self.groups.contains_key(&key) && self.groups.len() >= self.limit {
+        let has_acc = self.groups.get(&key).is_some_and(Group::has_acc);
+        if !has_acc && self.acc_groups >= self.limit {
             self.base.partial = true;
             self.base.upper = self.base.upper.saturating_add(group.shared);
             return;
         }
-        let old = self.groups.entry(key).or_insert_with(|| Group {
-            shared: u64::MAX,
-            all_zero_private: true,
-            ..Group::default()
-        });
+        let old = self.groups.entry(key).or_insert_with(Group::empty);
+        if !old.has_acc() {
+            self.acc_groups += 1;
+        }
         let before = old.credit();
-        old.members += group.members;
+        old.set_members(old.members().saturating_add(group.members()));
         old.references = old.references.max(group.references);
         old.shared = old.shared.min(group.shared);
-        old.all_zero_private &= group.all_zero_private;
+        old.and_zero_private(group.all_zero_private());
         replace(
             &mut self.credit,
             &mut self.uncertain_groups,
@@ -282,37 +449,39 @@ impl Accumulator {
             // Disagreement is permanent evidence even if these names never
             // become complete. Otherwise `bounds` would retain it only when
             // an intermediate join happened to complete this file.
-            self.incomplete |= old.allocation != links.allocation;
+            self.incomplete |= old.bytes != links.bytes
+                || old.total != links.total
+                || old.clone != links.clone;
             if old.complete() {
-                self.file(&old.allocation, false);
+                self.file(&old, false);
             }
-            let mut allocation = old.allocation;
-            allocation.bytes = allocation.bytes.min(links.allocation.bytes);
-            allocation.links = allocation.links.max(links.allocation.links);
-            if allocation.clone != links.allocation.clone {
+            let clone = if old.clone == links.clone {
+                old.clone
+            } else {
                 // Inconsistent live observations cannot authorize saving.
-                allocation.clone = Some(CloneInfo::default());
-            }
+                Some(Box::new(CloneInfo::default()))
+            };
             let joined = Links {
-                allocation,
+                bytes: old.bytes.min(links.bytes),
+                total: old.total.max(links.total),
                 names: old.names + links.names,
+                clone,
             };
             // With matching facts, exceeding the link count cannot be
             // undone; a later larger count is itself a disagreement.
-            self.incomplete |= joined.names > joined.allocation.links;
+            self.incomplete |= joined.names > joined.total;
             if joined.complete() {
-                self.file(&joined.allocation, true);
+                self.file(&joined, true);
             }
             self.links.insert(key, joined);
         } else if self.links.len() < self.limit {
             if links.complete() {
-                self.file(&links.allocation, true);
+                self.file(&links, true);
             }
             self.links.insert(key, links);
         } else {
             self.base.partial = true;
-            self.base.upper =
-                self.base.upper.saturating_add(links.allocation.bytes);
+            self.base.upper = self.base.upper.saturating_add(links.bytes);
         }
     }
 }

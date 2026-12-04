@@ -212,7 +212,9 @@ fn place_children(
     }
 
     // Effective weights can change with the metric, filter or private sizes.
-    let mut ranked: Vec<(usize, f64)> = node
+    // Carry each decoded `Node` so drawing visible tiles never re-seeks into
+    // packed leaves under Private sizes or a search filter.
+    let mut ranked: Vec<(usize, f64, Node<'_>)> = node
         .children()
         .iter()
         .enumerate()
@@ -232,14 +234,15 @@ fn place_children(
                     }
                 }
             };
-            Some((index, value as f64))
+            Some((index, value as f64, child))
         })
-        .filter(|(_, value)| *value > 0.0)
+        .filter(|(_, value, _)| *value > 0.0)
         .collect();
     if ranked.is_empty() {
         return;
     }
-    let by_weight = |left: &(usize, f64), right: &(usize, f64)| {
+    let by_weight = |left: &(usize, f64, Node<'_>),
+                     right: &(usize, f64, Node<'_>)| {
         #[cfg(test)]
         RANK_COMPARISONS.set(RANK_COMPARISONS.get() + 1);
         right
@@ -258,14 +261,14 @@ fn place_children(
         ranked[..kept].sort_unstable_by(by_weight);
     }
     let mut values: Vec<f64> =
-        ranked[..kept].iter().map(|(_, value)| *value).collect();
-    let mut sources: Vec<Option<usize>> = ranked[..kept]
+        ranked[..kept].iter().map(|(_, value, _)| *value).collect();
+    let mut sources: Vec<Option<(usize, Node<'_>)>> = ranked[..kept]
         .iter()
-        .map(|(index, _)| Some(*index))
+        .map(|&(index, _, child)| Some((index, child)))
         .collect();
     let tail_count = ranked.len() - kept;
     if tail_count > 0 {
-        values.push(ranked[kept..].iter().map(|(_, value)| *value).sum());
+        values.push(ranked[kept..].iter().map(|(_, value, _)| *value).sum());
         sources.push(None);
     }
 
@@ -278,7 +281,7 @@ fn place_children(
         if rect.w < options.min_tile || rect.h < options.min_tile {
             continue;
         }
-        let Some(index) = sources[slot] else {
+        let Some((index, child)) = sources[slot] else {
             out.push(Tile {
                 kind: TileKind::Others {
                     crumbs: crumbs.clone(),
@@ -291,7 +294,6 @@ fn place_children(
             continue;
         };
 
-        let child = node.children().at(index);
         let subdividable = child.is_dir() && depth + 1 < options.max_depth;
         // A directory that is about to be subdivided claims a header band for
         // its own name. When there is no room for one it stays whole: a name

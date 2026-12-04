@@ -28,12 +28,12 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 
 use rayon::Scope;
-use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::scan_threads::{Admission, ControllerGuard, ScanThreads};
 use crate::tree::{
-    Builder, Built, Metric, NodeKind, Seen, Tree, aggregate, aggregate_deduped,
+    Builder, Built, Metric, NodeKind, PackedLeaves, Seen, Tree, aggregate,
+    aggregate_deduped,
 };
 
 /// Errors kept verbatim before the list is truncated; the count keeps rising.
@@ -1079,11 +1079,12 @@ struct PendingDir<'h> {
 }
 
 /// What a directory's node is made of before it is built: the name the
-/// listing gave it, and the files found directly in it plus the finished
+/// listing gave it, its already-packed direct leaves, and the finished
 /// subdirectories handed back up.
 #[derive(Debug, Default)]
 struct Partial<'h> {
     name: Box<str>,
+    packed_leaves: Option<PackedLeaves<'h>>,
     children: Vec<Built<'h>>,
 }
 
@@ -1100,6 +1101,7 @@ impl<'h> PendingDir<'h> {
             pending: AtomicUsize::new(1),
             partial: Mutex::new(Partial {
                 name,
+                packed_leaves: None,
                 children: Vec::new(),
             }),
             read_error: AtomicBool::new(false),
@@ -1130,7 +1132,22 @@ impl<'h> PendingDir<'h> {
             followed: true,
             clone: None,
         });
-        builder.directory(&partial.name, facts, allocation, partial.children)
+        if let Some(packed) = partial.packed_leaves {
+            builder.directory_packed(
+                &partial.name,
+                facts,
+                allocation,
+                packed,
+                partial.children,
+            )
+        } else {
+            builder.directory(
+                &partial.name,
+                facts,
+                allocation,
+                partial.children,
+            )
+        }
     }
 }
 
@@ -1283,6 +1300,10 @@ fn scan_on_pool(
                 root: Mutex::new(None),
             };
             walk_tree(root, context, pool, &sink)?;
+            // Free the APFS clone sample cache before `Tree::finish` runs
+            // `relayout`, `aggregate_deduped`, and `sharing::refresh`.
+            #[cfg(target_os = "macos")]
+            context.clone_cache.clear();
             let node = lock(&sink.root).take();
             node.ok_or_else(|| {
                 io::Error::other(format!("{} produced no tree", root.display()))
@@ -1454,7 +1475,11 @@ fn scan_entry(
         .ok_or_else(|| io::Error::other("Missing selected leaf listing"))?;
     let leaf = listings.leaf(path, context)?;
     let tree = Tree::build(|builder| {
-        builder.leaf(&leaf.name, leaf.facts, leaf.allocation)
+        builder.leaf(
+            &leaf.name,
+            leaf.facts,
+            leaf.allocation.as_deref().copied(),
+        )
     });
     finish_tree(tree, path, context, pool)
 }
@@ -1607,6 +1632,17 @@ impl Tally {
         self.bytes += node.bytes;
     }
 
+    fn add_built(&mut self, node: &Built<'_>, builder: &Builder) {
+        let (is_dir, bytes, files, dirs) = node.summary_facts(builder);
+        if is_dir {
+            self.files += files;
+            self.dirs += u64::from(dirs);
+        } else {
+            self.files += 1;
+        }
+        self.bytes += bytes;
+    }
+
     fn flush(&mut self, progress: &ScanProgress, path: &Path) {
         progress.preview_add(path, self.bytes, self.files);
         progress.add(self.files, self.dirs, self.bytes);
@@ -1722,7 +1758,7 @@ fn walk<'h>(
                                 let node = sink
                                     .builder
                                     .copy_named(known.tree.root(), &name);
-                                tally.add(&node);
+                                tally.add_built(&node, sink.builder);
                                 leaves.push(node);
                             }
                             Classified::Skipped => {}
@@ -1757,24 +1793,31 @@ fn walk<'h>(
         .options
         .max_depth
         .is_none_or(|max_depth| dir.depth < max_depth);
-    // Allocate exactly once before publishing any child tasks. Files are
-    // packed straight into this block, avoiding an intermediate vector
-    // while retaining only the space the pending directory actually needs.
+    // Sort direct leaves in place by `(Metric::Bytes desc, name asc)` and pack
+    // them straight into the tree's 4 MiB leaf chunks before publishing child
+    // tasks, so pending directories retain only an 8-byte handle and packing
+    // needs zero per-directory heap allocations.
+    let packed =
+        (!found.is_empty()).then(|| {
+            found.sort_unstable_by(|left, right| {
+                right
+                    .facts
+                    .bytes
+                    .cmp(&left.facts.bytes)
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            sink.builder.pack_leaves_sorted(found.iter().map(|leaf| {
+                (&*leaf.name, leaf.facts, leaf.allocation.as_deref())
+            }))
+        });
+    drop(found);
     let spawned = if descend { subdirs.len() } else { 0 };
     {
         let mut partial = lock(&dir.partial);
-        partial
-            .children
-            .reserve_exact(leaves.len() + found.len() + spawned);
+        partial.packed_leaves = packed;
+        partial.children.reserve_exact(leaves.len() + spawned);
         partial.children.extend(leaves);
-        sink.builder.extend_leaves(
-            found
-                .iter()
-                .map(|leaf| (&*leaf.name, leaf.facts, leaf.allocation)),
-            &mut partial.children,
-        );
     }
-    drop(found);
     let mut children = Vec::new();
     if descend {
         for mut subdir in subdirs {
@@ -1867,9 +1910,7 @@ fn finish_tree(
     context: &WalkContext,
     pool: &rayon::ThreadPool,
 ) -> io::Result<Tree> {
-    if context.require_complete
-        && pool.install(|| tree.par_nodes().any(|node| node.read_error()))
-    {
+    if context.require_complete && pool.install(|| tree.any_read_error()) {
         return Err(io::Error::other(
             "Cannot enforce removal limit: part of the selection is unreadable",
         ));
@@ -1913,12 +1954,14 @@ fn leaf_node(
         || facts.links > 1
         || facts.followed
         || (track && cfg!(unix)))
-    .then_some(crate::sharing::Allocation {
-        bytes: facts.size,
-        identity: facts.identity,
-        links: facts.links,
-        followed: facts.followed,
-        clone: facts.clone_info,
+    .then(|| {
+        Box::new(crate::sharing::Allocation {
+            bytes: facts.size,
+            identity: facts.identity,
+            links: facts.links,
+            followed: facts.followed,
+            clone: facts.clone_info,
+        })
     });
     Leaf {
         name,
@@ -1932,7 +1975,7 @@ fn leaf_node(
 struct Leaf {
     name: Box<str>,
     facts: crate::tree::Facts,
-    allocation: Option<crate::sharing::Allocation>,
+    allocation: Option<Box<crate::sharing::Allocation>>,
 }
 
 /// Last write time in Unix seconds, from the metadata the walk already has:
@@ -2093,12 +2136,14 @@ mod tests {
         let leaf = |kind, clone: bool| Leaf {
             name: "leaf".into(),
             facts: crate::tree::Facts::entry(kind, 4096),
-            allocation: clone.then(|| crate::sharing::Allocation {
-                bytes: 4096,
-                identity: None,
-                links: 1,
-                followed: false,
-                clone: Some(crate::sharing::CloneInfo::default()),
+            allocation: clone.then(|| {
+                Box::new(crate::sharing::Allocation {
+                    bytes: 4096,
+                    identity: None,
+                    links: 1,
+                    followed: false,
+                    clone: Some(crate::sharing::CloneInfo::default()),
+                })
             }),
         };
         let files = |clones: usize, plain: usize| {

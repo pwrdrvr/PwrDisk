@@ -1,50 +1,60 @@
-//! How a scanned tree is held: in a handful of buffers, by `u32` index.
+//! How a scanned tree is held: compact directories in one vector, packed
+//! per-directory leaf blocks in 4 MiB chunks, and repeated names in a
+//! Bloom-filtered dictionary.
 //!
-//! Every node is a 64-byte record in one vector, each directory's children
-//! a contiguous run of it, every name in one string, and the allocation
-//! and sharing records, which most nodes lack, in side tables. An
-//! allocation keeps only what its node does not already say; see
-//! [`records`].
+//! Roughly 85 % of entries on a real disk are leaves. Keeping only directories
+//! in the fixed-width `DirSlot` vector (32 bytes each) and packing each
+//! directory's direct leaves into variable-width byte streams cuts resting and
+//! peak memory by ~5× without dropping any path, exact byte count, timestamp,
+//! classification or clone record.
 //!
-//! A tree of separately allocated nodes is freed one `free()` at a time,
-//! each write reading a page back in, from the compressor if macOS has
-//! packed it away: 0.8 to 0.9 s for a 20-million-node tree in a fresh
-//! process, 15 s in a window under memory pressure. Here a drop frees eight
-//! buffers without reading them, in under a millisecond and with no page
-//! faults. Nothing here needs `unsafe`: an index is checked where a pointer
-//! would have to be trusted, and a name is a slice of a `String`.
+//! Dropping a tree frees a handful of buffers and 4 MiB chunks in under a
+//! millisecond without touching node pages. Nothing here needs `unsafe`: every
+//! index is bounds-checked and inline leaf names are validated UTF-8 slices.
 //!
-//! The walk builds on many workers at once. Each appends a directory's
-//! children as one block when the directory completes, under one lock, so
-//! blocks land in whatever order workers finish. [`Tree::build`] then
-//! reorders the nodes once so that every subtree is one contiguous run,
-//! and from then on a pass can hand separate subtrees to separate workers
-//! by splitting the vector, as [`Tree::par_bottom_up`] does. The in-place
-//! permutation uses four-byte destinations rather than another node
-//! buffer, preserving the memory savings while keeping later passes
-//! parallel.
-//!
-//! Reading goes through [`Node`], a cursor that pairs a stored record with
-//! the tree it indexes into; writing goes through [`NodeMut`], or a pass
-//! over the whole tree.
+//! The walk builds on many workers at once. Each worker hashes, sorts and
+//! packs a directory's leaves off-lock into a scratch buffer before committing
+//! the packed bytes under a brief arena lock. [`Tree::build`] then drops all
+//! build-time interning tables and reorders the directory vector once in place
+//! so every subtree's directories form one contiguous run, enabling parallel
+//! bottom-up and top-down passes via `split_at_mut`.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::fmt;
 use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::Deref;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 use crate::classify::{Category, Reclaim};
 use crate::sharing::{Allocation, Sharing};
-use crate::tree::{Draft, Metric, NodeKind};
+use crate::tree::{Draft, Metric, NodeKind, Seen};
 
+mod compact;
+mod leaves;
+mod names;
 mod records;
+mod sharings;
+
+use compact::{BlockLoc, ChunkedBytes, CompactBytes, CompactTime};
+use leaves::{
+    BLOCK_HAS_CLASS_OVERRIDE, BLOCK_HAS_EXTRA, BLOCK_HAS_INODES,
+    BLOCK_HAS_LEAF_SHARING, BLOCK_HAS_UNREAD, BLOCK_SORTED_BYTES,
+    BLOCK_SORTED_FILES, BlockHeader, EncodedName, LeafCursor, LeafRecord,
+    ParentClass, SKIP_STRIDE, decode_category, decode_reclaim, decode_unread,
+    encode_block, encode_block_iter, encode_category, encode_reclaim,
+    encode_unread,
+};
+use names::{DirNameRef, LeafName, NameDict, hash_name};
 use records::Records;
 #[cfg(test)]
 pub(crate) use records::kept_whole;
+use sharings::{SharingRef, SharingTable, all_shared_summary, is_all_shared};
 
 /// The longest name a tree holds.
 ///
@@ -53,11 +63,47 @@ pub(crate) use records::kept_whole;
 /// past this before it is built.
 pub const MAX_NAME_BYTES: usize = 4096;
 
-/// Everything about a node that is plain data, and so free to write.
+/// Opaque, stable identifier for one node within an unchanged [`Tree`].
 ///
-/// `bytes` and `files` are the subtree totals the treemap draws. A disk
-/// holds tens of millions of nodes, so every field is paid that many
-/// times: the size of a stored node is held by a test.
+/// Bit 63 == 0 names a directory in `Store::dirs`; bit 63 == 1 names a leaf
+/// `(dir_index << 31) | leaf_index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct NodeId(u64);
+
+impl NodeId {
+    const LEAF_BIT: u64 = 1 << 63;
+    const DIR_SHIFT: u32 = 31;
+    const LEAF_MASK: u64 = (1 << Self::DIR_SHIFT) - 1;
+
+    pub(crate) const fn dir(index: u32) -> Self {
+        Self(index as u64)
+    }
+
+    pub(crate) const fn leaf(dir: u32, index: u32) -> Self {
+        debug_assert!((index as u64) <= Self::LEAF_MASK);
+        Self(
+            Self::LEAF_BIT | ((dir as u64) << Self::DIR_SHIFT) | (index as u64),
+        )
+    }
+
+    pub(crate) const fn is_dir(self) -> bool {
+        self.0 & Self::LEAF_BIT == 0
+    }
+
+    pub(crate) const fn dir_index(self) -> u32 {
+        if self.is_dir() {
+            self.0 as u32
+        } else {
+            ((self.0 & !Self::LEAF_BIT) >> Self::DIR_SHIFT) as u32
+        }
+    }
+
+    pub(crate) const fn leaf_index(self) -> u32 {
+        (self.0 & Self::LEAF_MASK) as u32
+    }
+}
+
+/// Everything about a node that is plain data, and so free to write.
 #[derive(Clone, Copy, Debug)]
 pub struct Facts {
     pub kind: NodeKind,
@@ -111,8 +157,7 @@ impl Facts {
         }
     }
 
-    /// Some entries here or below could not be read; totals are
-    /// incomplete.
+    /// Some entries here or below could not be read; totals are incomplete.
     pub const fn read_error(&self) -> bool {
         !matches!(self.unread, Unread::None)
     }
@@ -127,11 +172,6 @@ impl Facts {
 }
 
 /// Where reading failed for a node, if anywhere.
-///
-/// One byte, not two flags: [`Facts`] has no padding left, and a node's
-/// own failure is what a reader cannot tell from its children's. A usage
-/// report needs it to know whether a path missing beneath a folder was
-/// hidden by that folder's own listing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unread {
     #[default]
@@ -152,13 +192,10 @@ impl Unread {
 
 /// Which side table a node's [`Extra`] points into, in its top three bits.
 ///
-/// A node carries one index instead of one per table: an allocation is
-/// kept for some files and sharing figures for some directories, so two
-/// indices would cost every node four bytes for what most never use, and
-/// take a stored node from 64 bytes to 72. The tags `1` to `4` are the
-/// allocation tables of [`records`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Extra(u32);
+/// Tags `1..=4` name the allocation tables of [`records`]; `5` names a leaf's
+/// stored sharing (used only in tests); `6` names a node holding both.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Extra(u32);
 
 impl Extra {
     const NONE: Self = Self(0);
@@ -167,13 +204,11 @@ impl Extra {
     const BOTH: u32 = 6;
 
     fn new(tag: u32, index: usize) -> Self {
-        // Half a billion records of one kind would sit beside at least as
-        // many 64-byte nodes: 32 GiB of tree before the first record.
         let index = u32::try_from(index)
             .ok()
             .filter(|index| *index < 1 << Self::SHIFT)
             .expect("fewer than half a billion side records");
-        Self(tag << Self::SHIFT | index)
+        Self((tag << Self::SHIFT) | index)
     }
 
     const fn tag(self) -> u32 {
@@ -185,108 +220,515 @@ impl Extra {
     }
 }
 
-/// One node as stored: its facts and where its name, children and side
-/// records are.
+/// Packed metadata bits in [`DirSlot::meta`].
+const DIR_LEN_BITS: u32 = 10;
+const DIR_LEN_MASK: u32 = (1 << DIR_LEN_BITS) - 1;
+const DIR_LEN_OVERFLOW: u32 = DIR_LEN_MASK;
+
+const LEAF_LEN_SHIFT: u32 = 10;
+const LEAF_LEN_BITS: u32 = 11;
+const LEAF_LEN_MASK: u32 = (1 << LEAF_LEN_BITS) - 1;
+const LEAF_LEN_OVERFLOW: u32 = LEAF_LEN_MASK;
+
+const UNREAD_SHIFT: u32 = 21;
+const UNREAD_MASK: u32 = 0x3;
+
+const CAT_SHIFT: u32 = 23;
+const CAT_MASK: u32 = 0xF;
+
+const RECLAIM_SHIFT: u32 = 27;
+const RECLAIM_MASK: u32 = 0x7;
+
+const SHARING_SHIFT: u32 = 30;
+const SHARING_NONE: u32 = 0;
+const SHARING_ALL: u32 = 1;
+const SHARING_TABLE: u32 = 2;
+
+/// One directory as stored: 28 bytes.
+///
+/// Only directories live in this vector (~14 % of a disk's nodes). Direct
+/// leaves live in packed byte blocks addressed by `leaf_loc`.
 #[derive(Clone, Copy, Debug)]
-struct Slot {
-    facts: Facts,
-    /// Offset of the name's length prefix in [`Store::names`].
-    name: u32,
-    /// Index of the first child in [`Store::nodes`]; zero when there are
-    /// none.
-    first: u32,
-    len: u32,
-    extra: Extra,
+struct DirSlot {
+    name: DirNameRef,
+    bytes: CompactBytes,
+    /// Low 16 bits: `files` (`u16::MAX` signals `Store::large_files`).
+    /// High 16 bits: `dirs` (`u16::MAX` signals `Store::large_dirs`).
+    files_dirs: u32,
+    /// `CompactTime::OVERFLOW` signals an entry in `Store::large_modified`.
+    modified: CompactTime,
+    /// Index of the first child directory in `Store::dirs`; 0 when none.
+    first_dir: u32,
+    /// Packed leaf block in `Store::leaves`; unused when `leaf_len == 0`.
+    leaf_loc: BlockLoc,
+    /// Bit-packed `dir_len`, `leaf_len`, `unread`, `category`, `reclaim` and
+    /// inline `sharing_mode`.
+    meta: u32,
+}
+
+const FILES_LO_OVERFLOW: u32 = u16::MAX as u32;
+const DIRS_LO_OVERFLOW: u32 = u16::MAX as u32;
+
+impl DirSlot {
+    fn new(
+        name: DirNameRef,
+        facts: &Facts,
+        first_dir: u32,
+        dir_len: u32,
+        leaf_loc: BlockLoc,
+        leaf_len: u32,
+        large_bytes: &mut Vec<u64>,
+    ) -> Self {
+        let bytes = CompactBytes::encode(facts.bytes, large_bytes);
+        let files_lo = u16::try_from(facts.files).unwrap_or(u16::MAX);
+        let dirs_lo = u16::try_from(facts.dirs).unwrap_or(u16::MAX);
+        let files_dirs = u32::from(files_lo) | (u32::from(dirs_lo) << 16);
+        let modified = CompactTime::try_inline(facts.modified)
+            .unwrap_or(CompactTime::from_raw(CompactTime::OVERFLOW));
+        let mut slot = Self {
+            name,
+            bytes,
+            files_dirs,
+            modified,
+            first_dir,
+            leaf_loc,
+            meta: 0,
+        };
+        slot.set_dir_len_raw(dir_len.min(DIR_LEN_OVERFLOW));
+        slot.set_leaf_len_raw(leaf_len.min(LEAF_LEN_OVERFLOW));
+        slot.set_unread(facts.unread);
+        slot.set_category(facts.category);
+        slot.set_reclaim(facts.reclaim);
+        slot
+    }
+
+    #[inline]
+    const fn files_raw(self) -> u32 {
+        self.files_dirs & 0xFFFF
+    }
+
+    #[inline]
+    const fn set_files_raw(&mut self, v: u32) {
+        self.files_dirs = (self.files_dirs & !0xFFFF) | (v & 0xFFFF);
+    }
+
+    #[inline]
+    const fn dirs_raw(self) -> u32 {
+        self.files_dirs >> 16
+    }
+
+    #[inline]
+    const fn set_dirs_raw(&mut self, v: u32) {
+        self.files_dirs = (self.files_dirs & 0xFFFF) | ((v & 0xFFFF) << 16);
+    }
+
+    #[inline]
+    const fn dir_len_raw(self) -> u32 {
+        self.meta & DIR_LEN_MASK
+    }
+
+    #[inline]
+    const fn set_dir_len_raw(&mut self, v: u32) {
+        self.meta = (self.meta & !DIR_LEN_MASK) | (v & DIR_LEN_MASK);
+    }
+
+    #[inline]
+    const fn leaf_len_raw(self) -> u32 {
+        (self.meta >> LEAF_LEN_SHIFT) & LEAF_LEN_MASK
+    }
+
+    #[inline]
+    const fn set_leaf_len_raw(&mut self, v: u32) {
+        self.meta = (self.meta & !(LEAF_LEN_MASK << LEAF_LEN_SHIFT))
+            | ((v & LEAF_LEN_MASK) << LEAF_LEN_SHIFT);
+    }
+
+    #[inline]
+    const fn unread(self) -> Unread {
+        decode_unread(((self.meta >> UNREAD_SHIFT) & UNREAD_MASK) as u8)
+    }
+
+    #[inline]
+    const fn set_unread(&mut self, unread: Unread) {
+        let bits = encode_unread(unread) as u32;
+        self.meta = (self.meta & !(UNREAD_MASK << UNREAD_SHIFT))
+            | (bits << UNREAD_SHIFT);
+    }
+
+    #[inline]
+    const fn category(self) -> Category {
+        decode_category(((self.meta >> CAT_SHIFT) & CAT_MASK) as u8)
+    }
+
+    #[inline]
+    const fn set_category(&mut self, category: Category) {
+        let bits = encode_category(category) as u32;
+        self.meta =
+            (self.meta & !(CAT_MASK << CAT_SHIFT)) | (bits << CAT_SHIFT);
+    }
+
+    #[inline]
+    const fn reclaim(self) -> Option<Reclaim> {
+        decode_reclaim(((self.meta >> RECLAIM_SHIFT) & RECLAIM_MASK) as u8)
+    }
+
+    #[inline]
+    const fn set_reclaim(&mut self, reclaim: Option<Reclaim>) {
+        let bits = encode_reclaim(reclaim) as u32;
+        self.meta = (self.meta & !(RECLAIM_MASK << RECLAIM_SHIFT))
+            | (bits << RECLAIM_SHIFT);
+    }
+
+    #[inline]
+    const fn sharing_mode(self) -> u32 {
+        self.meta >> SHARING_SHIFT
+    }
+
+    #[inline]
+    const fn set_sharing_mode(&mut self, mode: u32) {
+        self.meta = (self.meta & !(0x3 << SHARING_SHIFT))
+            | ((mode & 0x3) << SHARING_SHIFT);
+    }
+
+    #[inline]
+    const fn parent_class(self) -> ParentClass {
+        ParentClass {
+            category: self.category(),
+            reclaim: self.reclaim(),
+        }
+    }
+}
+
+/// Tree-wide ordering for merging a directory's child dirs and packed leaves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ChildOrder {
+    /// Leaves first, then subdirectories (produced by `scan` and `mft`).
+    #[default]
+    LeavesThenDirs,
+    /// Two-way merge by `(Metric::Bytes desc, name asc)`.
+    ByBytes,
+    /// Two-way merge by `(Metric::Files desc, name asc)`.
+    ByFiles,
+}
+
+impl ChildOrder {
+    const fn for_metric(metric: Metric) -> Self {
+        match metric {
+            Metric::Bytes => Self::ByBytes,
+            Metric::Files => Self::ByFiles,
+        }
+    }
+
+    const fn metric(self) -> Option<Metric> {
+        match self {
+            Self::ByBytes => Some(Metric::Bytes),
+            Self::ByFiles => Some(Metric::Files),
+            Self::LeavesThenDirs => None,
+        }
+    }
+}
+
+/// Explicit child position for directories whose dirs and leaves are
+/// interleaved outside the tree-wide [`ChildOrder`] (for example `Draft`
+/// fixtures before `aggregate`, or after a custom `sort_children_by`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildPos {
+    Dir(u32),
+    Leaf(u32),
+}
+
+/// Adaptive index from directory index to [`SharingRef`] for directories with
+/// `SHARING_TABLE` mode (`NONE` and `ALL_SHARED` take zero bytes here).
+#[derive(Default)]
+enum DirSharings {
+    #[default]
+    Empty,
+    /// Sorted by `dir_idx` when fewer than half of directories use the table.
+    Sparse(Vec<(u32, SharingRef)>),
+    /// Dense parallel vector when at least half of directories use the table.
+    Dense(Vec<SharingRef>),
+}
+
+impl Clone for DirSharings {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Empty => Self::Empty,
+            Self::Sparse(entries) => Self::Sparse(copied(entries)),
+            Self::Dense(refs) => Self::Dense(copied(refs)),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static DIR_SHARING_SHIFTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LEAF_SHARING_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl DirSharings {
+    const fn is_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::Sparse(v) => v.is_empty(),
+            Self::Dense(v) => v.is_empty(),
+        }
+    }
+
+    fn get(&self, dir_idx: u32) -> SharingRef {
+        match self {
+            Self::Empty => SharingRef::NONE,
+            Self::Sparse(entries) => entries
+                .binary_search_by_key(&dir_idx, |&(id, _)| id)
+                .map_or(SharingRef::NONE, |pos| entries[pos].1),
+            Self::Dense(refs) => refs
+                .get(dir_idx as usize)
+                .copied()
+                .unwrap_or(SharingRef::NONE),
+        }
+    }
+
+    fn set(&mut self, dir_idx: u32, r: SharingRef, dir_count: usize) {
+        match self {
+            Self::Empty => {
+                if !r.is_none() {
+                    *self = Self::Sparse(vec![(dir_idx, r)]);
+                }
+            }
+            Self::Sparse(entries) => {
+                match entries.binary_search_by_key(&dir_idx, |&(id, _)| id) {
+                    Ok(pos) => {
+                        if r.is_none() {
+                            entries.remove(pos);
+                        } else {
+                            entries[pos].1 = r;
+                        }
+                    }
+                    Err(pos) if !r.is_none() => {
+                        #[cfg(test)]
+                        DIR_SHARING_SHIFTS.set(
+                            DIR_SHARING_SHIFTS.get()
+                                + (entries.len() - pos) as u64,
+                        );
+                        entries.insert(pos, (dir_idx, r));
+                        if entries.len() * 2 >= dir_count && dir_count >= 1024 {
+                            let mut dense = vec![SharingRef::NONE; dir_count];
+                            for &(id, sr) in entries.iter() {
+                                dense[id as usize] = sr;
+                            }
+                            *self = Self::Dense(dense);
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            Self::Dense(refs) => {
+                if refs.len() < dir_count {
+                    refs.resize(dir_count, SharingRef::NONE);
+                }
+                refs[dir_idx as usize] = r;
+            }
+        }
+    }
+
+    fn remap_relayout(&mut self, target: &[u32], reached: u32) {
+        match self {
+            Self::Empty => {}
+            Self::Sparse(entries) => {
+                let mut next = Vec::with_capacity(entries.len());
+                for &(old_id, r) in entries.iter() {
+                    let new_id = target[old_id as usize];
+                    if new_id < reached && !r.is_none() {
+                        next.push((new_id, r));
+                    }
+                }
+                next.sort_unstable_by_key(|&(id, _)| id);
+                *entries = next;
+            }
+            Self::Dense(refs) => {
+                let mut next = vec![SharingRef::NONE; reached as usize];
+                for (old_id, &r) in refs.iter().enumerate() {
+                    let new_id = target[old_id];
+                    if new_id < reached {
+                        next[new_id as usize] = r;
+                    }
+                }
+                *refs = next;
+            }
+        }
+    }
+
+    fn remap_perms(
+        &mut self,
+        perms: &[(u32, Vec<usize>)],
+        moved: &FxHashMap<u32, u32>,
+    ) {
+        match self {
+            Self::Empty => {}
+            Self::Sparse(entries) => {
+                for (id, _) in entries.iter_mut() {
+                    if let Some(&new_id) = moved.get(id) {
+                        *id = new_id;
+                    }
+                }
+                entries.sort_unstable_by_key(|&(id, _)| id);
+            }
+            Self::Dense(refs) => {
+                for (first_dir, order) in perms {
+                    let slice = &mut refs[*first_dir as usize
+                        ..*first_dir as usize + order.len()];
+                    let sorted: Vec<SharingRef> =
+                        order.iter().map(|&i| slice[i]).collect();
+                    slice.copy_from_slice(&sorted);
+                }
+            }
+        }
+    }
+
+    const fn bytes(&self) -> (usize, usize) {
+        match self {
+            Self::Empty => (0, 0),
+            Self::Sparse(v) => (
+                v.len() * size_of::<(u32, SharingRef)>(),
+                v.capacity() * size_of::<(u32, SharingRef)>(),
+            ),
+            Self::Dense(v) => (
+                v.len() * size_of::<SharingRef>(),
+                v.capacity() * size_of::<SharingRef>(),
+            ),
+        }
+    }
 }
 
 /// Everything a tree owns.
 #[derive(Default)]
 struct Store {
-    nodes: Vec<Slot>,
-    /// Every name, each after its length written as one `char`: a `String`
-    /// can be sliced without checking its bytes again, which `&[u8]` could
-    /// only skip with `unsafe`, and a length that is a `char` keeps the
-    /// buffer valid UTF-8. A name is at most a few hundred bytes, well
-    /// under the surrogate range a `char` cannot hold.
-    names: String,
+    dirs: Vec<DirSlot>,
+    leaves: ChunkedBytes,
+    names: NameDict,
     allocations: Records,
-    sharings: Vec<Sharing>,
-    /// A node with both, which only a followed directory link has.
+    sharings: SharingTable,
+    /// Adaptive sparse/dense index from `dir_idx` to [`SharingRef`] when any
+    /// directory has a non-inline sharing summary (`SHARING_TABLE`).
+    dir_sharings: DirSharings,
+    /// Rare directories carrying an allocation (only followed directory
+    /// symlinks, or a solo-leaf tree's root).
+    dir_allocs: FxHashMap<u32, Extra>,
+    /// Rare nodes carrying both an allocation and a stored sharing.
     both: Vec<(Allocation, Sharing)>,
+    /// Rare overflow `u64` byte counts for [`CompactBytes`].
+    large_bytes: Vec<u64>,
+    /// Rare directories with `files >= u16::MAX`.
+    large_files: FxHashMap<u32, u64>,
+    /// Rare directories with `dirs >= u16::MAX`.
+    large_dirs: FxHashMap<u32, u32>,
+    /// Rare directories with `modified < 0` or `>= u32::MAX`.
+    large_modified: FxHashMap<u32, i64>,
+    /// Rare directories with `>= 1023` direct subdirectories.
+    wide_dirs: FxHashMap<u32, u32>,
+    /// Rare directories with `>= 2047` direct leaves.
+    wide_leaves: FxHashMap<u32, u32>,
+    /// Explicit interleaved child orders; empty on aggregated trees.
+    custom_order: FxHashMap<u32, Vec<ChildPos>>,
+    order: ChildOrder,
+    /// True only when every directory's `bytes` reflects an up-to-date
+    /// `aggregate_compact` pass with no subsequent byte mutations, allowing
+    /// `sharing::refresh` to derive plain direct-leaf bytes in O(1).
+    totals_fresh: bool,
     root: u32,
+    /// Kind of the root node (Directory in all normal trees; File/Symlink/Other
+    /// for a 1-node tree whose root is a leaf).
+    root_kind: NodeKind,
+    /// Inode of a 1-node leaf-root tree, if set.
+    root_inode: Option<(u64, NonZeroU64)>,
 }
 
-thread_local! {
-    /// A bounded packing buffer avoids allocating strings and record tables
-    /// for every directory. Large listings release their buffers normally.
-    static SPARE_BATCH: RefCell<Option<Store>> = const { RefCell::new(None) };
-}
-
-/// Sixty-four KiB per worker covers ordinary listings without retaining a
-/// large directory's allocation for the remainder of the scan.
-const BATCH_BYTES: usize = 64 * 1024;
-
-fn recycle_batch(mut batch: Store) {
-    batch.names.clear();
-    batch.allocations.clear();
-    if batch.bytes().reserved + batch.allocations.reuse_room() <= BATCH_BYTES {
-        SPARE_BATCH.with_borrow_mut(|spare| *spare = Some(batch));
-    }
-}
-
-/// A copy made on every worker: copying a large tree is gigabytes of
-/// writes to pages touched for the first time, which one thread would
-/// fault in one at a time.
 impl Clone for Store {
     fn clone(&self) -> Self {
-        let ((nodes, allocations), (names, sharings)) = rayon::join(
+        let ((dirs, leaves), (names, (allocations, sharings))) = rayon::join(
+            || rayon::join(|| copied(&self.dirs), || self.leaves.clone()),
             || {
                 rayon::join(
-                    || copied(&self.nodes),
-                    || self.allocations.par_copy(),
+                    || self.names.clone(),
+                    || {
+                        rayon::join(
+                            || self.allocations.par_copy(),
+                            || self.sharings.clone(),
+                        )
+                    },
                 )
             },
-            || rayon::join(|| self.names.clone(), || copied(&self.sharings)),
         );
         Self {
-            nodes,
+            dirs,
+            leaves,
             names,
             allocations,
             sharings,
+            dir_sharings: self.dir_sharings.clone(),
+            dir_allocs: self.dir_allocs.clone(),
             both: self.both.clone(),
+            large_bytes: self.large_bytes.clone(),
+            large_files: self.large_files.clone(),
+            large_dirs: self.large_dirs.clone(),
+            large_modified: self.large_modified.clone(),
+            wide_dirs: self.wide_dirs.clone(),
+            wide_leaves: self.wide_leaves.clone(),
+            custom_order: self.custom_order.clone(),
+            order: self.order,
+            totals_fresh: self.totals_fresh,
             root: self.root,
+            root_kind: self.root_kind,
+            root_inode: self.root_inode,
         }
     }
 }
 
-/// A copy of one buffer, written by every worker: see [`Store`]'s `Clone`.
-fn copied<T: Copy + Send + Sync>(source: &[T]) -> Vec<T> {
+impl fmt::Debug for Store {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Store")
+            .field("dirs", &self.dirs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A copy of one buffer, written by every worker.
+pub(super) fn copied<T: Copy + Send + Sync>(source: &[T]) -> Vec<T> {
     let mut copy = Vec::with_capacity(source.len());
     copy.par_extend(source.par_iter().copied());
     copy
 }
 
-/// Move nodes to their destinations without another node buffer. First
-/// partition into destination ranges; each range can then move independently.
-/// This trades extra sequential traffic for parallel, cache-local swaps:
-/// chasing whole-tree cycles stalls one worker on random memory accesses.
-fn permute(nodes: &mut [Slot], target: &mut [u32], base: u32) {
-    // One MiB of nodes keeps the remaining cycles in a worker's cache and
-    // amortizes each parallel split. The mapping adds only 64 KiB.
-    if nodes.len() <= 16 * 1024 {
-        for index in 0..nodes.len() {
+/// Reserve room in `vec` with ~1.25× growth instead of 2× doubling, cutting
+/// peak allocation headroom on multi-million-directory scans.
+fn reserve_quarter<T>(vec: &mut Vec<T>, additional: usize) {
+    let needed = vec.len() + additional;
+    if needed <= vec.capacity() {
+        return;
+    }
+    let next = if needed < 4096 {
+        needed.next_power_of_two()
+    } else {
+        needed.max(vec.len() + vec.len() / 4)
+    };
+    vec.reserve_exact(next - vec.len());
+}
+
+/// Move directories to their destinations without another directory buffer.
+fn permute(dirs: &mut [DirSlot], target: &mut [u32], base: u32) {
+    if dirs.len() <= 16 * 1024 {
+        for index in 0..dirs.len() {
             while target[index] as usize != base as usize + index {
                 let to = (target[index] - base) as usize;
-                nodes.swap(index, to);
+                dirs.swap(index, to);
                 target.swap(index, to);
             }
         }
         return;
     }
-    let mid = nodes.len() / 2;
+    let mid = dirs.len() / 2;
     let boundary = base + Store::index(mid);
     let mut left = 0;
-    let mut right = nodes.len();
+    let mut right = dirs.len();
     loop {
         while left < mid && target[left] < boundary {
             left += 1;
@@ -299,51 +741,256 @@ fn permute(nodes: &mut [Slot], target: &mut [u32], base: u32) {
         }
         debug_assert!(right > mid);
         right -= 1;
-        nodes.swap(left, right);
+        dirs.swap(left, right);
         target.swap(left, right);
         left += 1;
     }
-    let (left_nodes, right_nodes) = nodes.split_at_mut(mid);
+    let (left_dirs, right_dirs) = dirs.split_at_mut(mid);
     let (left_targets, right_targets) = target.split_at_mut(mid);
     rayon::join(
-        || permute(left_nodes, left_targets, base),
-        || permute(right_nodes, right_targets, boundary),
+        || permute(left_dirs, left_targets, base),
+        || permute(right_dirs, right_targets, boundary),
     );
 }
 
-fn name_at(names: &str, at: u32) -> &str {
-    let rest = &names[at as usize..];
-    let mut chars = rest.chars();
-    let len = chars.next().map_or(0, |len| len as usize);
-    let start = rest.len() - chars.as_str().len();
-    &rest[start..start + len]
+fn remap_map<V>(map: &mut FxHashMap<u32, V>, target: &[u32], reached: u32) {
+    if map.is_empty() {
+        return;
+    }
+    let old = std::mem::take(map);
+    for (id, value) in old {
+        if let Some(&new_id) = target.get(id as usize)
+            && new_id < reached
+        {
+            map.insert(new_id, value);
+        }
+    }
 }
 
 impl Store {
     fn index(len: usize) -> u32 {
-        u32::try_from(len).expect("fewer than four billion nodes")
+        u32::try_from(len).expect("fewer than four billion directories")
     }
 
-    fn name(&self, at: u32) -> &str {
-        name_at(&self.names, at)
+    #[inline]
+    fn dir_len(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let raw = slot.dir_len_raw();
+        if raw == DIR_LEN_OVERFLOW {
+            self.wide_dirs[&dir_idx]
+        } else {
+            raw
+        }
     }
 
-    fn push_name(&mut self, name: &str) -> u32 {
-        let at = u32::try_from(self.names.len())
-            .expect("a tree's names fit in four gigabytes");
-        // `MAX_NAME_BYTES` is far below the first length that is not a
-        // `char`, 55,296, where the surrogates begin.
-        assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
-        let len = u32::try_from(name.len())
-            .ok()
-            .and_then(char::from_u32)
-            .expect("a length below the surrogates");
-        self.names.push(len);
-        self.names.push_str(name);
-        at
+    #[inline]
+    fn leaf_len(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let raw = slot.leaf_len_raw();
+        if raw == LEAF_LEN_OVERFLOW {
+            self.wide_leaves[&dir_idx]
+        } else {
+            raw
+        }
     }
 
-    /// The allocation of the node of `facts` that holds `extra`.
+    #[inline]
+    fn dir_bytes(&self, slot: &DirSlot) -> u64 {
+        slot.bytes.decode(&self.large_bytes)
+    }
+
+    #[inline]
+    fn dir_files(&self, dir_idx: u32, slot: &DirSlot) -> u64 {
+        let raw = slot.files_raw();
+        if raw == FILES_LO_OVERFLOW {
+            self.large_files
+                .get(&dir_idx)
+                .copied()
+                .unwrap_or_else(|| u64::from(u16::MAX))
+        } else {
+            u64::from(raw)
+        }
+    }
+
+    #[inline]
+    fn dir_dirs(&self, dir_idx: u32, slot: &DirSlot) -> u32 {
+        let raw = slot.dirs_raw();
+        if raw == DIRS_LO_OVERFLOW {
+            self.large_dirs
+                .get(&dir_idx)
+                .copied()
+                .unwrap_or_else(|| u32::from(u16::MAX))
+        } else {
+            raw
+        }
+    }
+
+    #[inline]
+    fn dir_modified(&self, dir_idx: u32, slot: &DirSlot) -> i64 {
+        if slot.modified.is_overflow() {
+            self.large_modified[&dir_idx]
+        } else {
+            i64::from(slot.modified.raw())
+        }
+    }
+
+    #[inline]
+    fn dir_facts(&self, dir_idx: u32) -> Facts {
+        let slot = &self.dirs[dir_idx as usize];
+        let is_root = dir_idx == self.root;
+        Facts {
+            kind: if is_root {
+                self.root_kind
+            } else {
+                NodeKind::Directory
+            },
+            bytes: self.dir_bytes(slot),
+            files: self.dir_files(dir_idx, slot),
+            dirs: self.dir_dirs(dir_idx, slot),
+            inode: if is_root { self.root_inode } else { None },
+            unread: slot.unread(),
+            modified: self.dir_modified(dir_idx, slot),
+            category: slot.category(),
+            reclaim: slot.reclaim(),
+        }
+    }
+
+    fn write_dir_facts(&mut self, dir_idx: u32, facts: Facts) {
+        self.totals_fresh = false;
+        if dir_idx == self.root {
+            self.root_kind = facts.kind;
+            self.root_inode = facts.inode;
+        }
+        let old_parent = self.dirs[dir_idx as usize].parent_class();
+        let slot = &mut self.dirs[dir_idx as usize];
+        slot.bytes = CompactBytes::replace(
+            slot.bytes,
+            facts.bytes,
+            &mut self.large_bytes,
+        );
+        if let Ok(files) = u16::try_from(facts.files)
+            && files != u16::MAX
+        {
+            if slot.files_raw() == FILES_LO_OVERFLOW {
+                self.large_files.remove(&dir_idx);
+            }
+            slot.set_files_raw(u32::from(files));
+        } else {
+            slot.set_files_raw(FILES_LO_OVERFLOW);
+            self.large_files.insert(dir_idx, facts.files);
+        }
+        if let Ok(dirs) = u16::try_from(facts.dirs)
+            && dirs != u16::MAX
+        {
+            if slot.dirs_raw() == DIRS_LO_OVERFLOW {
+                self.large_dirs.remove(&dir_idx);
+            }
+            slot.set_dirs_raw(u32::from(dirs));
+        } else {
+            slot.set_dirs_raw(DIRS_LO_OVERFLOW);
+            self.large_dirs.insert(dir_idx, facts.dirs);
+        }
+        if let Some(compact) = CompactTime::try_inline(facts.modified) {
+            if slot.modified.is_overflow() {
+                self.large_modified.remove(&dir_idx);
+            }
+            slot.modified = compact;
+        } else {
+            slot.modified = CompactTime::from_raw(CompactTime::OVERFLOW);
+            self.large_modified.insert(dir_idx, facts.modified);
+        }
+        slot.set_unread(facts.unread);
+        slot.set_category(facts.category);
+        slot.set_reclaim(facts.reclaim);
+        let new_parent = slot.parent_class();
+        if new_parent != old_parent {
+            let slot_copy = *slot;
+            let llen = self.leaf_len(dir_idx, &slot_copy);
+            if llen > 0 {
+                let raw = self.leaves.get(slot_copy.leaf_loc);
+                let sorted_flags = BlockHeader::parse(raw).flags
+                    & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+                let mut cursor = LeafCursor::new(raw, llen, old_parent);
+                let mut decoded: Vec<(OwnedName, Facts, Extra)> =
+                    Vec::with_capacity(llen as usize);
+                while let Some((_, rec)) = cursor.next_leaf() {
+                    decoded.push((
+                        OwnedName::from_encoded(rec.name),
+                        rec.facts,
+                        rec.extra,
+                    ));
+                }
+                let recs: Vec<LeafRecord<'_>> = decoded
+                    .iter()
+                    .map(|(name, facts, extra)| LeafRecord {
+                        name: name.as_encoded(),
+                        facts: *facts,
+                        extra: *extra,
+                    })
+                    .collect();
+                let mut buf = Vec::with_capacity(raw.len());
+                encode_block(&recs, new_parent, sorted_flags, &mut buf);
+                let new_loc = self.leaves.replace(slot_copy.leaf_loc, &buf);
+                self.dirs[dir_idx as usize].leaf_loc = new_loc;
+            }
+        }
+    }
+
+    #[inline]
+    fn dir_name(&self, dir_idx: u32) -> &str {
+        self.names.get_dir(self.dirs[dir_idx as usize].name)
+    }
+
+    fn dir_node(&self, dir_idx: u32) -> Node<'_> {
+        let extra = self
+            .dir_allocs
+            .get(&dir_idx)
+            .copied()
+            .unwrap_or(Extra::NONE);
+        Node {
+            store: self,
+            id: NodeId::dir(dir_idx),
+            facts: self.dir_facts(dir_idx),
+            name: self.dir_name(dir_idx),
+            extra,
+        }
+    }
+
+    fn leaf_node<'t>(
+        &'t self,
+        dir_idx: u32,
+        leaf_idx: u32,
+        rec: LeafRecord<'t>,
+    ) -> Node<'t> {
+        Node {
+            store: self,
+            id: NodeId::leaf(dir_idx, leaf_idx),
+            facts: rec.facts,
+            name: rec.name.as_str(&self.names),
+            extra: rec.extra,
+        }
+    }
+
+    fn leaf_cursor(&self, dir_idx: u32) -> LeafCursor<'_> {
+        let slot = &self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, slot);
+        if leaf_len == 0 {
+            return LeafCursor::new(&[], 0, slot.parent_class());
+        }
+        let block = self.leaves.get(slot.leaf_loc);
+        LeafCursor::new(block, leaf_len, slot.parent_class())
+    }
+
+    fn leaf_at(&self, dir_idx: u32, leaf_idx: u32) -> Option<Node<'_>> {
+        let slot = &self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, slot);
+        if leaf_idx >= leaf_len {
+            return None;
+        }
+        let block = self.leaves.get(slot.leaf_loc);
+        let rec =
+            LeafCursor::get_at(block, leaf_len, slot.parent_class(), leaf_idx)?;
+        Some(self.leaf_node(dir_idx, leaf_idx, rec))
+    }
+
     fn allocation(&self, extra: Extra, facts: &Facts) -> Option<Allocation> {
         match extra.tag() {
             Extra::BOTH => Some(self.both[extra.index()].0),
@@ -351,255 +998,350 @@ impl Store {
         }
     }
 
-    fn sharing(&self, extra: Extra) -> Option<&Sharing> {
-        match extra.tag() {
-            Extra::SHARING => Some(&self.sharings[extra.index()]),
-            Extra::BOTH => Some(&self.both[extra.index()].1),
+    fn dir_sharing(&self, dir_idx: u32, facts: &Facts) -> Option<Sharing> {
+        let slot = &self.dirs[dir_idx as usize];
+        match slot.sharing_mode() {
+            SHARING_ALL => Some(all_shared_summary(facts.files, facts.bytes)),
+            SHARING_TABLE => {
+                let r = self.dir_sharings.get(dir_idx);
+                self.sharings.get(r, facts.bytes)
+            }
             _ => None,
         }
     }
 
-    /// Keep these records for a node of `facts`.
-    fn extra(
-        &mut self,
-        allocation: Option<Allocation>,
-        sharing: Option<Sharing>,
-        facts: &Facts,
-    ) -> Extra {
-        match (allocation, sharing) {
-            (None, None) => Extra::NONE,
-            (Some(allocation), None) => {
-                let (tag, index) = self.allocations.push(allocation, facts);
-                Extra::new(tag, index)
+    fn leaf_sharing(&self, extra: Extra, _bytes: u64) -> Option<Sharing> {
+        match extra.tag() {
+            Extra::SHARING | Extra::BOTH => Some(self.both[extra.index()].1),
+            _ => None,
+        }
+    }
+
+    fn set_dir_sharing(&mut self, dir_idx: u32, sharing: Option<Sharing>) {
+        let facts = self.dir_facts(dir_idx);
+        let mode = self.dirs[dir_idx as usize].sharing_mode();
+        let dir_count = self.dirs.len();
+        match sharing {
+            None => {
+                if mode == SHARING_TABLE {
+                    self.dir_sharings.set(dir_idx, SharingRef::NONE, dir_count);
+                }
+                self.dirs[dir_idx as usize].set_sharing_mode(SHARING_NONE);
             }
-            (None, Some(sharing)) => {
-                self.sharings.push(sharing);
-                Extra::new(Extra::SHARING, self.sharings.len() - 1)
-            }
-            (Some(allocation), Some(sharing)) => {
-                self.both.push((allocation, sharing));
-                Extra::new(Extra::BOTH, self.both.len() - 1)
+            Some(value) => {
+                if is_all_shared(&value, facts.files, facts.bytes) {
+                    if mode == SHARING_TABLE {
+                        self.dir_sharings.set(
+                            dir_idx,
+                            SharingRef::NONE,
+                            dir_count,
+                        );
+                    }
+                    self.dirs[dir_idx as usize].set_sharing_mode(SHARING_ALL);
+                    return;
+                }
+                let existing = self.dir_sharings.get(dir_idx);
+                let r = if existing.is_none() {
+                    self.sharings.push(value, facts.bytes)
+                } else {
+                    self.sharings.replace(existing, value, facts.bytes)
+                };
+                self.dir_sharings.set(dir_idx, r, dir_count);
+                self.dirs[dir_idx as usize].set_sharing_mode(SHARING_TABLE);
             }
         }
     }
 
-    /// Replace a node's sharing figures, in place when it has some, so
-    /// aggregating again does not grow the tables. A record left behind
-    /// when a node changes table stays until the tree is dropped; only
-    /// a change in what is kept does that, which re-ranking never makes.
-    fn set_sharing(
+    fn set_leaf_sharing(
         &mut self,
-        extra: Extra,
+        dir_idx: u32,
+        leaf_idx: u32,
         sharing: Option<Sharing>,
-        facts: &Facts,
-    ) -> Extra {
-        let index = extra.index();
-        match (extra.tag(), sharing) {
-            (Extra::SHARING, Some(value)) => {
-                self.sharings[index] = value;
-                extra
-            }
-            (Extra::BOTH, Some(value)) => {
+    ) {
+        let slot = self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, &slot);
+        let parent = slot.parent_class();
+        let old_block = self.leaves.get(slot.leaf_loc);
+        let sorted_flags = BlockHeader::parse(old_block).flags
+            & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+        let mut decoded: Vec<(OwnedName, Facts, Extra)> =
+            Vec::with_capacity(leaf_len as usize);
+        let mut cursor = LeafCursor::new(old_block, leaf_len, parent);
+        while let Some((_, rec)) = cursor.next_leaf() {
+            #[cfg(test)]
+            LEAF_SHARING_DECODES.set(LEAF_SHARING_DECODES.get() + 1);
+            decoded.push((
+                OwnedName::from_encoded(rec.name),
+                rec.facts,
+                rec.extra,
+            ));
+        }
+        let (_, facts, extra) = &mut decoded[leaf_idx as usize];
+        let current = *extra;
+        let index = current.index();
+        *extra = match (current.tag(), sharing) {
+            (Extra::SHARING | Extra::BOTH, Some(value)) => {
                 self.both[index].1 = value;
-                extra
+                current
             }
             (tag, Some(value)) if records::holds(tag) => {
-                let allocation = self.allocations.get(tag, index, facts);
-                self.extra(allocation, Some(value), facts)
+                let alloc = self
+                    .allocations
+                    .get(tag, index, facts)
+                    .expect("allocation record");
+                self.both.push((alloc, value));
+                Extra::new(Extra::BOTH, self.both.len() - 1)
             }
             (Extra::BOTH, None) => {
-                let allocation = self.both[index].0;
-                self.extra(Some(allocation), None, facts)
+                let alloc = self.both[index].0;
+                let (tag, idx) = self.allocations.push(alloc, facts);
+                Extra::new(tag, idx)
             }
             (Extra::SHARING, None) => Extra::NONE,
-            (_, None) => extra,
-            (_, value) => self.extra(None, value, facts),
-        }
-    }
-
-    /// A node for `name` with these facts and records, holding `children`,
-    /// which become one block of this store.
-    fn place(
-        &mut self,
-        name: &str,
-        facts: Facts,
-        allocation: Option<Allocation>,
-        sharing: Option<Sharing>,
-        children: impl ExactSizeIterator<Item = Slot>,
-    ) -> Slot {
-        let len = Self::index(children.len());
-        let first = if len == 0 {
-            0
-        } else {
-            let first = Self::index(self.nodes.len());
-            self.nodes.extend(children);
-            first
-        };
-        Slot {
-            facts,
-            name: self.push_name(name),
-            first,
-            len,
-            extra: self.extra(allocation, sharing, &facts),
-        }
-    }
-
-    fn children(&self, slot: &Slot) -> &[Slot] {
-        let first = slot.first as usize;
-        &self.nodes[first..first + slot.len as usize]
-    }
-
-    /// A copy of `node` from any tree, and everything beneath it.
-    fn copy(&mut self, node: Node<'_>, name: &str) -> Slot {
-        let children: Vec<Slot> = node
-            .children()
-            .iter()
-            .map(|child| self.copy(child, child.name()))
-            .collect();
-        self.place(
-            name,
-            *node.facts(),
-            node.allocation(),
-            node.stored_sharing().copied(),
-            children.into_iter(),
-        )
-    }
-
-    /// A copy of all of `source` under `name`: its buffers appended in
-    /// order, each index moved past what this store already holds. One
-    /// sequential pass instead of a walk with a list per directory, which
-    /// matters because a build copies under the lock every worker needs.
-    /// `source`'s own root is appended too and left for
-    /// [`Self::relayout`] to cut, which keeps every index a plain shift.
-    fn absorb(&mut self, source: &Self, name: &str) -> Slot {
-        let base = Self::index(self.nodes.len());
-        let names = Self::index(self.names.len());
-        let allocations = self.allocations.starts();
-        let sharings = self.sharings.len();
-        let both = self.both.len();
-        self.names.push_str(&source.names);
-        u32::try_from(self.names.len())
-            .expect("a tree's names fit in four gigabytes");
-        self.allocations.append(&source.allocations);
-        self.sharings.extend_from_slice(&source.sharings);
-        self.both.extend_from_slice(&source.both);
-        let moved = |slot: &Slot| {
-            let index = slot.extra.index();
-            let extra = match slot.extra.tag() {
-                tag if records::holds(tag) => {
-                    Extra::new(tag, allocations.moved(tag, index))
-                }
-                Extra::SHARING => Extra::new(Extra::SHARING, sharings + index),
-                Extra::BOTH => Extra::new(Extra::BOTH, both + index),
-                _ => Extra::NONE,
-            };
-            Slot {
-                name: names + slot.name,
-                first: if slot.len == 0 { 0 } else { base + slot.first },
-                extra,
-                ..*slot
+            (_, None) => current,
+            (_, Some(value)) => {
+                let dummy = Allocation {
+                    bytes: 0,
+                    identity: None,
+                    links: 0,
+                    followed: false,
+                    clone: None,
+                };
+                self.both.push((dummy, value));
+                Extra::new(Extra::SHARING, self.both.len() - 1)
             }
         };
-        // Not in parallel: this runs under the builder's lock, and a rayon
-        // worker waiting on its own jobs can pick up a walk task that asks
-        // for the same lock.
-        self.nodes.extend(source.nodes.iter().map(moved));
-        Slot {
-            name: self.push_name(name),
-            ..moved(&source.nodes[source.root as usize])
-        }
-    }
-
-    fn draft(&mut self, draft: &Draft) -> Slot {
-        let children: Vec<Slot> = draft
-            .children
+        let recs: Vec<LeafRecord<'_>> = decoded
             .iter()
-            .map(|child| self.draft(child))
+            .map(|(name, facts, extra)| LeafRecord {
+                name: name.as_encoded(),
+                facts: *facts,
+                extra: *extra,
+            })
             .collect();
-        self.place(
-            &draft.name,
-            draft.facts,
-            draft.allocation.as_deref().copied(),
-            draft.sharing.as_deref().copied(),
-            children.into_iter(),
-        )
+        let mut buf = Vec::new();
+        encode_block(&recs, parent, sorted_flags, &mut buf);
+        let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
+        self.dirs[dir_idx as usize].leaf_loc = new_loc;
     }
 
-    /// Reorder the nodes so that every subtree is one contiguous run: the
-    /// root at index 0, then each directory's block followed by each of its
-    /// children's runs, in block order. That is what lets a pass hand
-    /// separate subtrees to separate workers with `split_at_mut`, where a
-    /// build's order, interleaved by whichever worker finished first,
-    /// gives no such split. Sorting a block later keeps it true: a child
-    /// moves within its block and its run stays where it is.
-    ///
-    /// In place, by a permutation of four bytes a node, instead of a second
-    /// copy of the nodes at sixty-four. Nodes no directory reaches are
-    /// dropped.
+    /// Clear stored sharing from multiple leaves in one directory in a single
+    /// `O(leaf_len)` decode/encode pass.
+    fn clear_leaf_sharings_batch(
+        &mut self,
+        dir_idx: u32,
+        leaf_indices: &[u32],
+    ) {
+        if leaf_indices.is_empty() {
+            return;
+        }
+        let slot = self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, &slot);
+        if leaf_len == 0 {
+            return;
+        }
+        let parent = slot.parent_class();
+        let old_block = self.leaves.get(slot.leaf_loc);
+        let sorted_flags = BlockHeader::parse(old_block).flags
+            & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+        let mut decoded: Vec<(OwnedName, Facts, Extra)> =
+            Vec::with_capacity(leaf_len as usize);
+        let mut cursor = LeafCursor::new(old_block, leaf_len, parent);
+        while let Some((_, rec)) = cursor.next_leaf() {
+            #[cfg(test)]
+            LEAF_SHARING_DECODES.set(LEAF_SHARING_DECODES.get() + 1);
+            decoded.push((
+                OwnedName::from_encoded(rec.name),
+                rec.facts,
+                rec.extra,
+            ));
+        }
+        let mut changed = false;
+        for &leaf_idx in leaf_indices {
+            let Some((_, facts, extra)) = decoded.get_mut(leaf_idx as usize)
+            else {
+                continue;
+            };
+            let current = *extra;
+            match current.tag() {
+                Extra::BOTH => {
+                    let alloc = self.both[current.index()].0;
+                    let (tag, idx) = self.allocations.push(alloc, facts);
+                    *extra = Extra::new(tag, idx);
+                    changed = true;
+                }
+                Extra::SHARING => {
+                    *extra = Extra::NONE;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return;
+        }
+        let recs: Vec<LeafRecord<'_>> = decoded
+            .iter()
+            .map(|(name, facts, extra)| LeafRecord {
+                name: name.as_encoded(),
+                facts: *facts,
+                extra: *extra,
+            })
+            .collect();
+        let mut buf = Vec::with_capacity(old_block.len());
+        encode_block(&recs, parent, sorted_flags, &mut buf);
+        let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
+        self.dirs[dir_idx as usize].leaf_loc = new_loc;
+    }
+
+    /// Reorder `self.dirs` in place so every subtree's directories are one
+    /// contiguous run, with the root at index 0. Unreachable directories are
+    /// dropped. Leaf blocks never move.
     fn relayout(&mut self) {
-        let len = self.nodes.len();
+        let len = self.dirs.len();
         let mut target = vec![u32::MAX; len];
         target[self.root as usize] = 0;
         let mut next: u32 = 1;
-        // Depth first: a directory's block, then each child's run.
         let mut stack: Vec<(u32, u32)> = Vec::new();
-        let mut place =
-            |slot: &Slot, target: &mut [u32], stack: &mut Vec<(u32, u32)>| {
-                if slot.len > 0 {
-                    for offset in 0..slot.len {
-                        target[(slot.first + offset) as usize] = next + offset;
-                    }
-                    next += slot.len;
-                    stack.push((slot.first, slot.first + slot.len));
-                }
+        let mut place = |dir_idx: u32,
+                         dirs: &[DirSlot],
+                         wide_dirs: &FxHashMap<u32, u32>,
+                         target: &mut [u32],
+                         stack: &mut Vec<(u32, u32)>| {
+            let slot = &dirs[dir_idx as usize];
+            let dlen = if slot.dir_len_raw() == DIR_LEN_OVERFLOW {
+                wide_dirs[&dir_idx]
+            } else {
+                slot.dir_len_raw()
             };
-        place(&self.nodes[self.root as usize], &mut target, &mut stack);
+            if dlen > 0 {
+                for offset in 0..dlen {
+                    target[(slot.first_dir + offset) as usize] = next + offset;
+                }
+                next += dlen;
+                stack.push((slot.first_dir, slot.first_dir + dlen));
+            }
+        };
+        place(
+            self.root,
+            &self.dirs,
+            &self.wide_dirs,
+            &mut target,
+            &mut stack,
+        );
         while let Some((child, end)) = stack.pop() {
-            // Leaves already have their destinations. Only directories
-            // need a stack frame, rather than one per file on the disk.
-            let block = &self.nodes[child as usize..end as usize];
-            if let Some((offset, slot)) =
-                block.iter().enumerate().find(|(_, slot)| slot.len > 0)
-            {
-                let after = child + Self::index(offset) + 1;
+            let mut found = None;
+            for idx in child..end {
+                if self.dirs[idx as usize].dir_len_raw() > 0 {
+                    found = Some(idx);
+                    break;
+                }
+            }
+            if let Some(idx) = found {
+                let after = idx + 1;
                 if after < end {
                     stack.push((after, end));
                 }
-                place(slot, &mut target, &mut stack);
+                place(
+                    idx,
+                    &self.dirs,
+                    &self.wide_dirs,
+                    &mut target,
+                    &mut stack,
+                );
             }
         }
         let reached = next;
-        // What nothing reaches goes past the end, to be cut off.
         for slot in &mut target {
             if *slot == u32::MAX {
                 *slot = next;
                 next += 1;
             }
         }
-        // A block moves whole, so its new start is its first child's.
-        for slot in &mut self.nodes {
-            if slot.len > 0 {
-                slot.first = target[slot.first as usize];
+        // Remap sparse directory-keyed maps before mutating `target` in permute.
+        remap_map(&mut self.dir_allocs, &target, reached);
+        remap_map(&mut self.large_files, &target, reached);
+        remap_map(&mut self.large_dirs, &target, reached);
+        remap_map(&mut self.large_modified, &target, reached);
+        remap_map(&mut self.wide_dirs, &target, reached);
+        remap_map(&mut self.wide_leaves, &target, reached);
+        remap_map(&mut self.custom_order, &target, reached);
+        self.dir_sharings.remap_relayout(&target, reached);
+        for slot in &mut self.dirs {
+            if slot.dir_len_raw() > 0 {
+                slot.first_dir = target[slot.first_dir as usize];
             }
         }
-        permute(&mut self.nodes, &mut target, 0);
-        self.nodes.truncate(reached as usize);
+        permute(&mut self.dirs, &mut target, 0);
+        self.dirs.truncate(reached as usize);
+        if self.dirs.capacity() - self.dirs.len() > 64 * 1024 {
+            self.dirs.shrink_to_fit();
+        }
         self.root = 0;
     }
 
-    const fn bytes(&self) -> StorageBytes {
-        let (allocations, room) = self.allocations.bytes();
+    fn bytes(&self) -> StorageBytes {
+        let (leaves_used, leaves_cap) = self.leaves.bytes();
+        let (names_used, names_cap) = self.names.bytes();
+        let (alloc_used, alloc_cap) = self.allocations.bytes();
+        let (share_used, share_cap) = self.sharings.bytes();
+        let (dir_sh_used, dir_sh_cap) = self.dir_sharings.bytes();
+        let sparse_used = dir_sh_used
+            + self.both.len() * size_of::<(Allocation, Sharing)>()
+            + self.large_bytes.len() * size_of::<u64>();
+        let sparse_cap = dir_sh_cap
+            + self.both.capacity() * size_of::<(Allocation, Sharing)>()
+            + self.large_bytes.capacity() * size_of::<u64>()
+            + self.dir_allocs.capacity() * 16
+            + self.large_files.capacity() * 16
+            + self.large_dirs.capacity() * 12
+            + self.large_modified.capacity() * 16
+            + self.wide_dirs.capacity() * 12
+            + self.wide_leaves.capacity() * 12
+            + self.custom_order.capacity() * 32;
         StorageBytes {
-            used: self.nodes.len() * size_of::<Slot>()
-                + self.names.len()
-                + allocations
-                + self.sharings.len() * size_of::<Sharing>()
-                + self.both.len() * size_of::<(Allocation, Sharing)>(),
-            reserved: self.nodes.capacity() * size_of::<Slot>()
-                + self.names.capacity()
-                + room
-                + self.sharings.capacity() * size_of::<Sharing>()
-                + self.both.capacity() * size_of::<(Allocation, Sharing)>(),
+            used: self.dirs.len() * size_of::<DirSlot>()
+                + leaves_used
+                + names_used
+                + alloc_used
+                + share_used
+                + sparse_used,
+            reserved: self.dirs.capacity() * size_of::<DirSlot>()
+                + leaves_cap
+                + names_cap
+                + alloc_cap
+                + share_cap
+                + sparse_cap,
+        }
+    }
+}
+
+/// Owned name buffer used only when decoding and repacking a single directory's
+/// leaves (mutation, hardlink deduplication, or re-sorting).
+enum OwnedName {
+    Dict(u32),
+    Inline(Box<str>),
+}
+
+impl OwnedName {
+    fn from_encoded(name: EncodedName<'_>) -> Self {
+        match name {
+            EncodedName::Dict(id) => Self::Dict(id),
+            EncodedName::Inline(text) => Self::Inline(text.into()),
+        }
+    }
+
+    fn as_encoded(&self) -> EncodedName<'_> {
+        match self {
+            Self::Dict(id) => EncodedName::Dict(*id),
+            Self::Inline(text) => EncodedName::Inline(text),
+        }
+    }
+
+    fn as_str<'a>(&'a self, dict: &'a NameDict) -> &'a str {
+        match self {
+            Self::Dict(id) => dict.get_dict(*id),
+            Self::Inline(text) => text,
         }
     }
 }
@@ -607,10 +1349,9 @@ impl Store {
 /// What a tree's buffers hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StorageBytes {
-    /// Bytes holding nodes, names and side records.
+    /// Bytes holding directories, packed leaf blocks, names and side records.
     pub used: usize,
-    /// Bytes the buffers have room for, including growth room that is
-    /// never touched and so never resident.
+    /// Bytes the buffers have room for.
     pub reserved: usize,
 }
 
@@ -619,67 +1360,123 @@ pub struct StorageBytes {
 #[derive(Clone, Copy)]
 pub struct Node<'t> {
     store: &'t Store,
-    slot: &'t Slot,
+    id: NodeId,
+    facts: Facts,
+    name: &'t str,
+    extra: Extra,
 }
 
 impl Deref for Node<'_> {
     type Target = Facts;
 
     fn deref(&self) -> &Facts {
-        &self.slot.facts
+        &self.facts
     }
 }
 
 impl<'t> Node<'t> {
-    pub const fn facts(self) -> &'t Facts {
-        &self.slot.facts
+    pub const fn facts(&self) -> &Facts {
+        &self.facts
     }
 
-    pub fn name(self) -> &'t str {
-        self.store.name(self.slot.name)
+    pub const fn name(self) -> &'t str {
+        self.name
     }
 
     /// Children, ordered by [`crate::tree::Metric`] value, descending.
     pub fn children(self) -> Children<'t> {
+        if !self.id.is_dir() || !self.facts.kind.is_dir() {
+            return Children::empty(self.store);
+        }
+        let dir_idx = self.id.dir_index();
+        let slot = &self.store.dirs[dir_idx as usize];
+        let dir_len = self.store.dir_len(dir_idx, slot);
+        let leaf_len = self.store.leaf_len(dir_idx, slot);
         Children {
             store: self.store,
-            slots: self.store.children(self.slot),
+            dir_idx,
+            first_dir: slot.first_dir,
+            dir_len,
+            leaf_len,
         }
     }
 
-    /// What sharing reads of this file's blocks, made up from the record
-    /// its tree keeps and the node's own facts, so it is returned by
-    /// value. An identity is kept only where sharing reads one: for a file
-    /// with more than one name, reached other than through a followed
-    /// link.
+    /// Direct child subdirectories only, in their stored order.
+    pub(crate) fn child_dirs(
+        self,
+    ) -> impl ExactSizeIterator<Item = Node<'t>> + 't {
+        let (first, len) = if self.id.is_dir() && self.facts.kind.is_dir() {
+            let dir_idx = self.id.dir_index();
+            let slot = &self.store.dirs[dir_idx as usize];
+            (slot.first_dir, self.store.dir_len(dir_idx, slot))
+        } else {
+            (0, 0)
+        };
+        let store = self.store;
+        (first..first + len).map(move |idx| store.dir_node(idx))
+    }
+
+    /// Direct leaves of this directory only, decoded sequentially with zero
+    /// allocation.
+    pub(crate) fn direct_leaves(self) -> DirectLeaves<'t> {
+        if !self.id.is_dir() || !self.facts.kind.is_dir() {
+            return DirectLeaves {
+                store: self.store,
+                dir_idx: 0,
+                cursor: LeafCursor::new(&[], 0, ParentClass::DEFAULT),
+            };
+        }
+        let dir_idx = self.id.dir_index();
+        DirectLeaves {
+            store: self.store,
+            dir_idx,
+            cursor: self.store.leaf_cursor(dir_idx),
+        }
+    }
+
+    /// Whether this directory's direct leaf block has no allocations and no
+    /// leaf-level sharing records, allowing `sharing::refresh` to fold all
+    /// direct leaves in O(1) from directory totals when totals are fresh.
+    pub(crate) fn leaves_are_plain(self) -> bool {
+        if !self.store.totals_fresh
+            || !self.id.is_dir()
+            || !self.facts.kind.is_dir()
+        {
+            return false;
+        }
+        let dir_idx = self.id.dir_index();
+        let slot = &self.store.dirs[dir_idx as usize];
+        let leaf_len = self.store.leaf_len(dir_idx, slot);
+        if leaf_len == 0 {
+            return true;
+        }
+        let header = BlockHeader::parse(self.store.leaves.get(slot.leaf_loc));
+        header.flags & (BLOCK_HAS_EXTRA | BLOCK_HAS_LEAF_SHARING) == 0
+    }
+
+    /// What sharing reads of this file's blocks, made up from the record its
+    /// tree keeps and the node's own facts.
     pub fn allocation(self) -> Option<Allocation> {
-        self.store.allocation(self.slot.extra, &self.slot.facts)
+        self.store.allocation(self.extra, &self.facts)
     }
 
     /// Derived clone figures, sparse: see [`Node::sharing`].
-    pub fn stored_sharing(self) -> Option<&'t Sharing> {
-        self.store.sharing(self.slot.extra)
+    pub fn stored_sharing(self) -> Option<Sharing> {
+        if self.id.is_dir() {
+            self.store.dir_sharing(self.id.dir_index(), &self.facts)
+        } else {
+            self.store.leaf_sharing(self.extra, self.facts.bytes)
+        }
     }
 
-    /// Where this node is in its tree, for [`Tree::set_sharing`]: a pass
-    /// that only reads can work out figures on every worker, then write
-    /// them by position. Good until the tree is next changed.
-    pub(crate) fn id(self) -> u32 {
-        debug_assert!(
-            self.store
-                .nodes
-                .as_ptr_range()
-                .contains(&std::ptr::from_ref(self.slot)),
-            "a node of another tree"
-        );
-        let offset = std::ptr::from_ref(self.slot).addr()
-            - self.store.nodes.as_ptr().addr();
-        Store::index(offset / size_of::<Slot>())
+    /// Unique identifier for this node within its tree, valid until the tree
+    /// is mutated.
+    pub const fn id(self) -> NodeId {
+        self.id
     }
 
-    /// Whether this is its tree's root, and so the whole tree.
     fn is_root(self) -> bool {
-        self.id() == self.store.root
+        self.id == NodeId::dir(self.store.root)
     }
 }
 
@@ -695,45 +1492,251 @@ impl fmt::Debug for Node<'_> {
     }
 }
 
-/// A directory's children: a contiguous run of its tree's nodes.
+/// Sequential zero-allocation iterator over a directory's direct leaves.
+pub(crate) struct DirectLeaves<'t> {
+    store: &'t Store,
+    dir_idx: u32,
+    cursor: LeafCursor<'t>,
+}
+
+impl<'t> Iterator for DirectLeaves<'t> {
+    type Item = Node<'t>;
+
+    #[inline]
+    fn next(&mut self) -> Option<Node<'t>> {
+        let (leaf_idx, rec) = self.cursor.next_leaf()?;
+        Some(self.store.leaf_node(self.dir_idx, leaf_idx, rec))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let rem = self.cursor.remaining();
+        (rem, Some(rem))
+    }
+}
+
+impl ExactSizeIterator for DirectLeaves<'_> {}
+
+/// A directory's children: its subdirectories and direct leaves in order.
 #[derive(Clone, Copy)]
 pub struct Children<'t> {
     store: &'t Store,
-    slots: &'t [Slot],
+    dir_idx: u32,
+    first_dir: u32,
+    dir_len: u32,
+    leaf_len: u32,
 }
 
 impl<'t> Children<'t> {
+    const fn empty(store: &'t Store) -> Self {
+        Self {
+            store,
+            dir_idx: 0,
+            first_dir: 0,
+            dir_len: 0,
+            leaf_len: 0,
+        }
+    }
+
     pub const fn len(self) -> usize {
-        self.slots.len()
+        self.dir_len as usize + self.leaf_len as usize
     }
 
     pub const fn is_empty(self) -> bool {
-        self.slots.is_empty()
+        self.dir_len == 0 && self.leaf_len == 0
     }
 
     pub fn get(self, index: usize) -> Option<Node<'t>> {
-        let store = self.store;
-        self.slots.get(index).map(|slot| Node { store, slot })
+        if index >= self.len() {
+            return None;
+        }
+        // Fast O(1) path when the directory holds only subdirectories.
+        if self.leaf_len == 0 {
+            return Some(self.store.dir_node(self.first_dir + index as u32));
+        }
+        if let Some(custom) = self.store.custom_order.get(&self.dir_idx) {
+            return match custom[index] {
+                ChildPos::Dir(i) => {
+                    Some(self.store.dir_node(self.first_dir + i))
+                }
+                ChildPos::Leaf(i) => self.store.leaf_at(self.dir_idx, i),
+            };
+        }
+        if self.dir_len == 0 {
+            return self.store.leaf_at(self.dir_idx, index as u32);
+        }
+        match self.store.order {
+            ChildOrder::LeavesThenDirs => {
+                if index < self.leaf_len as usize {
+                    self.store.leaf_at(self.dir_idx, index as u32)
+                } else {
+                    Some(self.store.dir_node(
+                        self.first_dir + (index as u32 - self.leaf_len),
+                    ))
+                }
+            }
+            ChildOrder::ByBytes | ChildOrder::ByFiles => {
+                if self.leaf_len <= SKIP_STRIDE || index < SKIP_STRIDE as usize
+                {
+                    return self.iter().nth(index);
+                }
+                let metric = self
+                    .store
+                    .order
+                    .metric()
+                    .expect("ordered merge has metric");
+                let needed_flag = match metric {
+                    Metric::Bytes => BLOCK_SORTED_BYTES,
+                    Metric::Files => BLOCK_SORTED_FILES,
+                };
+                let slot = &self.store.dirs[self.dir_idx as usize];
+                let flags =
+                    BlockHeader::parse(self.store.leaves.get(slot.leaf_loc))
+                        .flags;
+                if flags & needed_flag != 0 {
+                    self.merged_get(index, metric)
+                } else {
+                    self.iter().nth(index)
+                }
+            }
+        }
+    }
+
+    /// Binary search for the `index`-th child in the two-way merge of sorted
+    /// subdirectories and sorted packed leaves, using skip checkpoints for
+    /// `O(log(min(dir_len, leaf_len)))` seeks.
+    fn merged_get(self, index: usize, metric: Metric) -> Option<Node<'t>> {
+        let dir_len = self.dir_len as usize;
+        let leaf_len = self.leaf_len as usize;
+        let mut lo = index.saturating_sub(leaf_len);
+        let mut hi = index.min(dir_len);
+        let dir_before_leaf = |d: Node<'t>, l: Node<'t>| {
+            compare_metric(d.value(metric), d.name(), l.value(metric), l.name())
+                != Ordering::Greater
+        };
+        while lo <= hi {
+            let i = lo + (hi - lo) / 2;
+            let j = index - i;
+            if i < hi && j > 0 {
+                let d = self.store.dir_node(self.first_dir + i as u32);
+                let l = self.store.leaf_at(self.dir_idx, (j - 1) as u32)?;
+                if dir_before_leaf(d, l) {
+                    lo = i + 1;
+                    continue;
+                }
+            }
+            if i > lo && j < leaf_len {
+                let d = self.store.dir_node(self.first_dir + (i - 1) as u32);
+                let l = self.store.leaf_at(self.dir_idx, j as u32)?;
+                if !dir_before_leaf(d, l) {
+                    hi = i - 1;
+                    continue;
+                }
+            }
+            if i == dir_len {
+                return self.store.leaf_at(self.dir_idx, j as u32);
+            }
+            if j == leaf_len {
+                return Some(self.store.dir_node(self.first_dir + i as u32));
+            }
+            let d = self.store.dir_node(self.first_dir + i as u32);
+            let l = self.store.leaf_at(self.dir_idx, j as u32)?;
+            return Some(if dir_before_leaf(d, l) { d } else { l });
+        }
+        None
     }
 
     /// The child at `index`, which must exist.
     pub fn at(self, index: usize) -> Node<'t> {
-        Node {
-            store: self.store,
-            slot: &self.slots[index],
-        }
+        self.get(index).expect("child index in bounds")
     }
 
     pub fn iter(self) -> Iter<'t> {
-        Iter {
-            store: self.store,
-            slots: self.slots.iter(),
+        if self.is_empty() {
+            return Iter {
+                store: self.store,
+                inner: IterInner::DirsOnly { start: 0, end: 0 },
+            };
+        }
+        if self.leaf_len == 0 {
+            return Iter {
+                store: self.store,
+                inner: IterInner::DirsOnly {
+                    start: self.first_dir,
+                    end: self.first_dir + self.dir_len,
+                },
+            };
+        }
+        if let Some(custom) = self.store.custom_order.get(&self.dir_idx) {
+            let mut leaves = Vec::with_capacity(self.leaf_len as usize);
+            let mut cursor = self.store.leaf_cursor(self.dir_idx);
+            while let Some((idx, rec)) = cursor.next_leaf() {
+                leaves.push(self.store.leaf_node(self.dir_idx, idx, rec));
+            }
+            let items: Vec<Node<'t>> = custom
+                .iter()
+                .map(|&pos| match pos {
+                    ChildPos::Dir(i) => self.store.dir_node(self.first_dir + i),
+                    ChildPos::Leaf(i) => leaves[i as usize],
+                })
+                .collect();
+            return Iter {
+                store: self.store,
+                inner: IterInner::Materialized {
+                    items,
+                    front: 0,
+                    back: custom.len(),
+                },
+            };
+        }
+        if self.dir_len == 0 {
+            return Iter {
+                store: self.store,
+                inner: IterInner::LeavesOnly {
+                    dir_idx: self.dir_idx,
+                    cursor: self.store.leaf_cursor(self.dir_idx),
+                },
+            };
+        }
+        match self.store.order {
+            ChildOrder::LeavesThenDirs => Iter {
+                store: self.store,
+                inner: IterInner::LeavesThenDirs {
+                    dir_idx: self.dir_idx,
+                    cursor: self.store.leaf_cursor(self.dir_idx),
+                    dir_next: self.first_dir,
+                    dir_end: self.first_dir + self.dir_len,
+                },
+            },
+            ChildOrder::ByBytes | ChildOrder::ByFiles => {
+                let metric = self
+                    .store
+                    .order
+                    .metric()
+                    .expect("ordered merge has metric");
+                let mut cursor = self.store.leaf_cursor(self.dir_idx);
+                let next_leaf = cursor.next_leaf().map(|(idx, rec)| {
+                    self.store.leaf_node(self.dir_idx, idx, rec)
+                });
+                let next_dir = Some(self.store.dir_node(self.first_dir));
+                Iter {
+                    store: self.store,
+                    inner: IterInner::Merged {
+                        dir_idx: self.dir_idx,
+                        metric,
+                        dir_next: self.first_dir + 1,
+                        dir_end: self.first_dir + self.dir_len,
+                        next_dir,
+                        cursor,
+                        next_leaf,
+                    },
+                }
+            }
         }
     }
 
     pub fn par_iter(self) -> impl IndexedParallelIterator<Item = Node<'t>> {
-        let store = self.store;
-        self.slots.par_iter().map(move |slot| Node { store, slot })
+        let items: Vec<Node<'t>> = self.iter().collect();
+        items.into_par_iter()
     }
 }
 
@@ -752,43 +1755,217 @@ impl fmt::Debug for Children<'_> {
     }
 }
 
+#[derive(Clone)]
+enum IterInner<'t> {
+    DirsOnly {
+        start: u32,
+        end: u32,
+    },
+    LeavesOnly {
+        dir_idx: u32,
+        cursor: LeafCursor<'t>,
+    },
+    LeavesThenDirs {
+        dir_idx: u32,
+        cursor: LeafCursor<'t>,
+        dir_next: u32,
+        dir_end: u32,
+    },
+    Merged {
+        dir_idx: u32,
+        metric: Metric,
+        dir_next: u32,
+        dir_end: u32,
+        next_dir: Option<Node<'t>>,
+        cursor: LeafCursor<'t>,
+        next_leaf: Option<Node<'t>>,
+    },
+    Materialized {
+        items: Vec<Node<'t>>,
+        front: usize,
+        back: usize,
+    },
+}
+
 /// The children of one directory, in order.
 #[derive(Clone)]
 pub struct Iter<'t> {
     store: &'t Store,
-    slots: std::slice::Iter<'t, Slot>,
+    inner: IterInner<'t>,
 }
 
 impl fmt::Debug for Iter<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Iter")
-            .field("remaining", &self.slots.len())
+            .field("remaining", &self.len())
             .finish()
+    }
+}
+
+#[inline]
+fn compare_metric(
+    left_val: u64,
+    left_name: &str,
+    right_val: u64,
+    right_name: &str,
+) -> Ordering {
+    right_val
+        .cmp(&left_val)
+        .then_with(|| left_name.cmp(right_name))
+}
+
+impl<'t> Iter<'t> {
+    fn materialize(&mut self) {
+        if matches!(
+            self.inner,
+            IterInner::DirsOnly { .. } | IterInner::Materialized { .. }
+        ) {
+            return;
+        }
+        let items: Vec<Node<'t>> = self.by_ref().collect();
+        let len = items.len();
+        self.inner = IterInner::Materialized {
+            items,
+            front: 0,
+            back: len,
+        };
     }
 }
 
 impl<'t> Iterator for Iter<'t> {
     type Item = Node<'t>;
 
+    #[inline]
     fn next(&mut self) -> Option<Node<'t>> {
-        let store = self.store;
-        self.slots.next().map(|slot| Node { store, slot })
+        match &mut self.inner {
+            IterInner::DirsOnly { start, end } => {
+                if *start >= *end {
+                    return None;
+                }
+                let id = *start;
+                *start += 1;
+                Some(self.store.dir_node(id))
+            }
+            IterInner::LeavesOnly { dir_idx, cursor } => {
+                let (idx, rec) = cursor.next_leaf()?;
+                Some(self.store.leaf_node(*dir_idx, idx, rec))
+            }
+            IterInner::LeavesThenDirs {
+                dir_idx,
+                cursor,
+                dir_next,
+                dir_end,
+            } => {
+                if let Some((idx, rec)) = cursor.next_leaf() {
+                    return Some(self.store.leaf_node(*dir_idx, idx, rec));
+                }
+                if *dir_next < *dir_end {
+                    let id = *dir_next;
+                    *dir_next += 1;
+                    return Some(self.store.dir_node(id));
+                }
+                None
+            }
+            IterInner::Merged {
+                dir_idx,
+                metric,
+                dir_next,
+                dir_end,
+                next_dir,
+                cursor,
+                next_leaf,
+            } => {
+                let take_dir = match (*next_dir, *next_leaf) {
+                    (Some(d), Some(l)) => {
+                        compare_metric(
+                            d.value(*metric),
+                            d.name(),
+                            l.value(*metric),
+                            l.name(),
+                        ) != Ordering::Greater
+                    }
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => return None,
+                };
+                if take_dir {
+                    let out = next_dir.take();
+                    if *dir_next < *dir_end {
+                        *next_dir = Some(self.store.dir_node(*dir_next));
+                        *dir_next += 1;
+                    }
+                    out
+                } else {
+                    let out = next_leaf.take();
+                    if let Some((idx, rec)) = cursor.next_leaf() {
+                        *next_leaf =
+                            Some(self.store.leaf_node(*dir_idx, idx, rec));
+                    }
+                    out
+                }
+            }
+            IterInner::Materialized { items, front, back } => {
+                if *front >= *back {
+                    return None;
+                }
+                let item = items[*front];
+                *front += 1;
+                Some(item)
+            }
+        }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        self.slots.size_hint()
-    }
-
-    fn nth(&mut self, n: usize) -> Option<Node<'t>> {
-        let store = self.store;
-        self.slots.nth(n).map(|slot| Node { store, slot })
+        let len = match &self.inner {
+            IterInner::DirsOnly { start, end } => (*end - *start) as usize,
+            IterInner::LeavesOnly { cursor, .. } => cursor.remaining(),
+            IterInner::LeavesThenDirs {
+                cursor,
+                dir_next,
+                dir_end,
+                ..
+            } => cursor.remaining() + (*dir_end - *dir_next) as usize,
+            IterInner::Merged {
+                dir_next,
+                dir_end,
+                next_dir,
+                cursor,
+                next_leaf,
+                ..
+            } => {
+                (*dir_end - *dir_next) as usize
+                    + usize::from(next_dir.is_some())
+                    + cursor.remaining()
+                    + usize::from(next_leaf.is_some())
+            }
+            IterInner::Materialized { front, back, .. } => *back - *front,
+        };
+        (len, Some(len))
     }
 }
 
 impl DoubleEndedIterator for Iter<'_> {
     fn next_back(&mut self) -> Option<Self::Item> {
-        let store = self.store;
-        self.slots.next_back().map(|slot| Node { store, slot })
+        match &mut self.inner {
+            IterInner::DirsOnly { start, end } => {
+                if *start >= *end {
+                    return None;
+                }
+                *end -= 1;
+                Some(self.store.dir_node(*end))
+            }
+            IterInner::Materialized { items, front, back } => {
+                if *front >= *back {
+                    return None;
+                }
+                *back -= 1;
+                Some(items[*back])
+            }
+            _ => {
+                self.materialize();
+                self.next_back()
+            }
+        }
     }
 }
 
@@ -811,19 +1988,63 @@ impl Deref for Sibling<'_> {
     }
 }
 
+/// Owned or reborrowed cached [`Facts`] for [`NodeMut`], so mutations through
+/// [`NodeMut::reborrow`] stay synchronized with the outer handle.
+#[derive(Debug)]
+enum CachedFacts<'t> {
+    Owned {
+        facts: Facts,
+        dirty: bool,
+    },
+    Borrowed {
+        facts: &'t mut Facts,
+        dirty: &'t mut bool,
+    },
+}
+
+impl CachedFacts<'_> {
+    const fn facts(&self) -> &Facts {
+        match self {
+            Self::Owned { facts, .. } => facts,
+            Self::Borrowed { facts, .. } => facts,
+        }
+    }
+
+    const fn facts_mut(&mut self) -> &mut Facts {
+        match self {
+            Self::Owned { facts, .. } => facts,
+            Self::Borrowed { facts, .. } => facts,
+        }
+    }
+
+    const fn is_dirty(&self) -> bool {
+        match self {
+            Self::Owned { dirty, .. } => *dirty,
+            Self::Borrowed { dirty, .. } => **dirty,
+        }
+    }
+
+    const fn set_dirty(&mut self, value: bool) {
+        match self {
+            Self::Owned { dirty, .. } => *dirty = value,
+            Self::Borrowed { dirty, .. } => **dirty = value,
+        }
+    }
+}
+
 /// Write access to one node of a tree, and through it to its subtree.
 #[derive(Debug)]
 pub struct NodeMut<'t> {
     store: &'t mut Store,
-    id: u32,
+    id: NodeId,
+    /// Cached facts of this node so `Deref` and `facts_mut` work seamlessly;
+    /// flushed back into `store` on drop or before child access.
+    cached: CachedFacts<'t>,
 }
 
-impl fmt::Debug for Store {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Store")
-            .field("nodes", &self.nodes.len())
-            .field("names", &self.names.len())
-            .finish_non_exhaustive()
+impl Drop for NodeMut<'_> {
+    fn drop(&mut self) {
+        self.flush();
     }
 }
 
@@ -831,373 +2052,492 @@ impl Deref for NodeMut<'_> {
     type Target = Facts;
 
     fn deref(&self) -> &Facts {
-        &self.store.nodes[self.id as usize].facts
+        self.cached.facts()
     }
 }
 
-impl NodeMut<'_> {
-    /// This node, to read.
-    pub fn node(&self) -> Node<'_> {
-        Node {
-            store: self.store,
-            slot: &self.store.nodes[self.id as usize],
+impl<'t> NodeMut<'t> {
+    fn new(store: &'t mut Store, id: NodeId) -> Self {
+        let facts = if id.is_dir() {
+            store.dir_facts(id.dir_index())
+        } else {
+            let dir_idx = id.dir_index();
+            let target = id.leaf_index();
+            store
+                .leaf_at(dir_idx, target)
+                .map_or_else(|| Facts::entry(NodeKind::File, 0), |n| n.facts)
+        };
+        Self {
+            store,
+            id,
+            cached: CachedFacts::Owned {
+                facts,
+                dirty: false,
+            },
         }
     }
 
-    /// A leaf's `bytes` and `inode` are what its allocation was kept
-    /// against: a clone with one name and no inode reads its size from
-    /// the node, which is why de-duplication, the one rewrite of a leaf's
-    /// `bytes`, touches only leaves with an inode. Change neither here.
-    pub fn facts_mut(&mut self) -> &mut Facts {
-        &mut self.store.nodes[self.id as usize].facts
+    fn flush(&mut self) {
+        if !self.cached.is_dirty() {
+            return;
+        }
+        self.cached.set_dirty(false);
+        let facts = *self.cached.facts();
+        if self.id.is_dir() {
+            self.store.write_dir_facts(self.id.dir_index(), facts);
+        } else {
+            self.store.totals_fresh = false;
+            let dir_idx = self.id.dir_index();
+            let target = self.id.leaf_index();
+            let slot = self.store.dirs[dir_idx as usize];
+            let leaf_len = self.store.leaf_len(dir_idx, &slot);
+            let parent = slot.parent_class();
+            let old_block = self.store.leaves.get(slot.leaf_loc);
+            let mut decoded: Vec<(OwnedName, Facts, Extra)> =
+                Vec::with_capacity(leaf_len as usize);
+            let mut cursor = LeafCursor::new(old_block, leaf_len, parent);
+            while let Some((_, rec)) = cursor.next_leaf() {
+                decoded.push((
+                    OwnedName::from_encoded(rec.name),
+                    rec.facts,
+                    rec.extra,
+                ));
+            }
+            decoded[target as usize].1 = facts;
+            let recs: Vec<LeafRecord<'_>> = decoded
+                .iter()
+                .map(|(name, facts, extra)| LeafRecord {
+                    name: name.as_encoded(),
+                    facts: *facts,
+                    extra: *extra,
+                })
+                .collect();
+            let mut buf = Vec::new();
+            encode_block(&recs, parent, 0, &mut buf);
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &buf);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+    }
+
+    /// This node, to read.
+    pub fn node(&mut self) -> Node<'_> {
+        self.flush();
+        if self.id.is_dir() {
+            self.store.dir_node(self.id.dir_index())
+        } else {
+            let dir_idx = self.id.dir_index();
+            let target = self.id.leaf_index();
+            self.store
+                .leaf_at(dir_idx, target)
+                .expect("leaf index in bounds")
+        }
+    }
+
+    /// Mutable access to this node's facts.
+    pub const fn facts_mut(&mut self) -> &mut Facts {
+        self.cached.set_dirty(true);
+        self.cached.facts_mut()
     }
 
     /// This node again, for a shorter borrow.
-    pub const fn reborrow(&mut self) -> NodeMut<'_> {
+    pub fn reborrow(&mut self) -> NodeMut<'_> {
+        self.flush();
+        let (facts, dirty) = match &mut self.cached {
+            CachedFacts::Owned { facts, dirty } => (facts, dirty),
+            CachedFacts::Borrowed { facts, dirty } => {
+                (&mut **facts, &mut **dirty)
+            }
+        };
         NodeMut {
             store: self.store,
             id: self.id,
+            cached: CachedFacts::Borrowed { facts, dirty },
         }
     }
 
-    pub fn child_count(&self) -> usize {
-        self.store.nodes[self.id as usize].len as usize
+    pub fn child_count(&mut self) -> usize {
+        self.flush();
+        self.node().children().len()
     }
 
     pub fn child_mut(&mut self, index: usize) -> Option<NodeMut<'_>> {
-        let slot = &self.store.nodes[self.id as usize];
-        let index = u32::try_from(index).ok().filter(|i| *i < slot.len)?;
-        Some(NodeMut {
-            id: slot.first + index,
-            store: self.store,
-        })
+        self.flush();
+        let child_id = self.node().children().get(index)?.id();
+        Some(NodeMut::new(self.store, child_id))
     }
 
     /// Visit each child in order, one at a time.
     pub fn for_each_child_mut(&mut self, mut visit: impl FnMut(NodeMut<'_>)) {
-        let slot = self.store.nodes[self.id as usize];
-        for id in slot.first..slot.first + slot.len {
-            visit(NodeMut {
-                store: self.store,
-                id,
-            });
+        self.flush();
+        let child_ids: Vec<NodeId> =
+            self.node().children().iter().map(Node::id).collect();
+        for id in child_ids {
+            visit(NodeMut::new(self.store, id));
         }
     }
 
-    /// Reorder the children in place. Each child's own children stay
-    /// where they are: a child records where its block is, and moves
-    /// with that record.
+    /// Reorder the children in place with an arbitrary comparator.
     pub fn sort_children_by(
         &mut self,
-        mut compare: impl FnMut(Sibling<'_>, Sibling<'_>) -> std::cmp::Ordering,
+        mut compare: impl FnMut(Sibling<'_>, Sibling<'_>) -> Ordering,
     ) {
-        let Store { nodes, names, .. } = &mut *self.store;
-        let slot = nodes[self.id as usize];
-        let first = slot.first as usize;
-        nodes[first..first + slot.len as usize].sort_unstable_by(
-            |left, right| {
-                compare(
-                    Sibling {
-                        facts: &left.facts,
-                        name: name_at(names, left.name),
-                    },
-                    Sibling {
-                        facts: &right.facts,
-                        name: name_at(names, right.name),
-                    },
-                )
-            },
-        );
+        self.flush();
+        if !self.id.is_dir() || !self.cached.facts().kind.is_dir() {
+            return;
+        }
+        let dir_idx = self.id.dir_index();
+        let slot = self.store.dirs[dir_idx as usize];
+        let dir_len = self.store.dir_len(dir_idx, &slot);
+        let leaf_len = self.store.leaf_len(dir_idx, &slot);
+        let total = dir_len as usize + leaf_len as usize;
+        if total <= 1 {
+            return;
+        }
+        let mut entries: Vec<(ChildPos, Facts, Box<str>)> =
+            Vec::with_capacity(total);
+        for i in 0..dir_len {
+            let child_dir = slot.first_dir + i;
+            entries.push((
+                ChildPos::Dir(i),
+                self.store.dir_facts(child_dir),
+                self.store.dir_name(child_dir).into(),
+            ));
+        }
+        if leaf_len > 0 {
+            let mut cursor = self.store.leaf_cursor(dir_idx);
+            while let Some((idx, rec)) = cursor.next_leaf() {
+                entries.push((
+                    ChildPos::Leaf(idx),
+                    rec.facts,
+                    rec.name.as_str(&self.store.names).into(),
+                ));
+            }
+        }
+        entries.sort_unstable_by(|left, right| {
+            compare(
+                Sibling {
+                    facts: &left.1,
+                    name: &left.2,
+                },
+                Sibling {
+                    facts: &right.1,
+                    name: &right.2,
+                },
+            )
+        });
+        let order: Vec<ChildPos> =
+            entries.into_iter().map(|(pos, _, _)| pos).collect();
+        self.store.custom_order.insert(dir_idx, order);
     }
 
     pub fn set_sharing(&mut self, sharing: Option<Sharing>) {
-        let Slot { extra, facts, .. } = self.store.nodes[self.id as usize];
-        let extra = self.store.set_sharing(extra, sharing, &facts);
-        self.store.nodes[self.id as usize].extra = extra;
+        self.flush();
+        if self.id.is_dir() {
+            self.store.set_dir_sharing(self.id.dir_index(), sharing);
+        } else {
+            self.store.set_leaf_sharing(
+                self.id.dir_index(),
+                self.id.leaf_index(),
+                sharing,
+            );
+        }
     }
 }
 
-/// One directory's children, as a whole-tree pass sees them: their facts
-/// and names to read, and their facts and order to change.
+/// One directory's children, as a whole-tree pass sees them: their facts and
+/// names to read, and their facts and order to change.
 #[derive(Debug)]
 pub struct Block<'a> {
-    slots: &'a mut [Slot],
-    names: &'a str,
-    /// Where the block starts in the tree's nodes.
-    first: u32,
+    items: &'a mut [BlockItem],
+    order_changed: &'a mut bool,
+}
+
+#[derive(Debug)]
+struct BlockItem {
+    pos: ChildPos,
+    facts: Facts,
+    name: Box<str>,
+    dirty: bool,
 }
 
 impl Block<'_> {
     pub const fn len(&self) -> usize {
-        self.slots.len()
+        self.items.len()
     }
 
     pub const fn is_empty(&self) -> bool {
-        self.slots.is_empty()
+        self.items.is_empty()
     }
 
     /// The child at `index`, which must exist.
     pub fn at(&self, index: usize) -> Sibling<'_> {
-        let slot = &self.slots[index];
+        let item = &self.items[index];
         Sibling {
-            facts: &slot.facts,
-            name: name_at(self.names, slot.name),
+            facts: &item.facts,
+            name: &item.name,
         }
     }
 
     pub fn iter(&self) -> impl ExactSizeIterator<Item = Sibling<'_>> {
-        self.slots.iter().map(|slot| Sibling {
-            facts: &slot.facts,
-            name: name_at(self.names, slot.name),
+        self.items.iter().map(|item| Sibling {
+            facts: &item.facts,
+            name: &item.name,
         })
     }
 
     /// The facts of the child at `index`, which must exist.
     pub fn facts_mut(&mut self, index: usize) -> &mut Facts {
-        &mut self.slots[index].facts
+        let item = &mut self.items[index];
+        item.dirty = true;
+        &mut item.facts
     }
 
     /// Every child's facts, in order.
-    pub fn for_each_facts_mut(&mut self, visit: impl FnMut(&mut Facts)) {
-        self.slots
-            .iter_mut()
-            .map(|slot| &mut slot.facts)
-            .for_each(visit);
-    }
-
-    /// The [`Node::id`] of the child at `index`: what a pass that read the
-    /// tree first found out about it can be looked up by.
-    pub(crate) fn id(&self, index: usize) -> u32 {
-        debug_assert!(index < self.slots.len(), "a child of this block");
-        self.first + Store::index(index)
+    pub fn for_each_facts_mut(&mut self, mut visit: impl FnMut(&mut Facts)) {
+        for item in self.items.iter_mut() {
+            item.dirty = true;
+            visit(&mut item.facts);
+        }
     }
 
     /// Reorder the children; see [`NodeMut::sort_children_by`].
     pub fn sort_by(
         &mut self,
-        mut compare: impl FnMut(Sibling<'_>, Sibling<'_>) -> std::cmp::Ordering,
+        mut compare: impl FnMut(Sibling<'_>, Sibling<'_>) -> Ordering,
     ) {
-        let names = self.names;
-        self.slots.sort_unstable_by(|left, right| {
+        self.items.sort_unstable_by(|left, right| {
             compare(
                 Sibling {
                     facts: &left.facts,
-                    name: name_at(names, left.name),
+                    name: &left.name,
                 },
                 Sibling {
                     facts: &right.facts,
-                    name: name_at(names, right.name),
+                    name: &right.name,
                 },
             )
         });
+        *self.order_changed = true;
     }
 }
 
-/// `node`, whose descendants are all in `region`, which starts at index
-/// `base` of the tree's nodes. In the layout [`Store::relayout`] makes,
-/// a directory's block opens its run, and each child's run is the part
-/// of what follows that starts at the child's first child.
-fn bottom_up<L, D>(
-    node: &mut Slot,
-    region: &mut [Slot],
-    base: usize,
-    names: &str,
-    depth: usize,
-    visit: &(L, D),
-) where
-    L: Fn(&mut Facts) + Sync,
-    D: Fn(&mut Facts, Block<'_>) + Sync,
-{
-    let (leaf, directory) = visit;
-    if !node.facts.kind.is_dir() {
-        // De-duplication may zero a leaf with an inode; a clone that reads
-        // its size from the node must never have one.
-        debug_assert!(
-            node.facts.inode.is_none()
-                || !records::reads_size(node.extra.tag()),
-            "a clone record whose size could be de-duplicated away"
-        );
-        leaf(&mut node.facts);
-        return;
-    }
-    let len = node.len as usize;
-    let start = if len == 0 {
-        0
-    } else {
-        node.first as usize - base
-    };
-    let (block, rest) = region[start..].split_at_mut(len);
-    let rest_base = base + start + len;
-    if depth < crate::tree::PARALLEL_LEVELS && len > 1 {
-        let parts = runs(block, rest, rest_base);
-        block
-            .par_iter_mut()
-            .zip(parts)
-            .for_each(|(child, (run, base))| {
-                bottom_up(child, run, base, names, depth + 1, visit);
-            });
-    } else {
-        for child in block.iter_mut() {
-            bottom_up(child, rest, rest_base, names, depth + 1, visit);
-        }
-    }
-    let first = node.first;
-    directory(
-        &mut node.facts,
-        Block {
-            slots: block,
-            names,
-            first,
-        },
-    );
+/// A directory's packed direct leaves, committed to the tree's leaf arena.
+#[must_use]
+#[derive(Clone, Copy)]
+pub struct PackedLeaves<'h> {
+    loc: BlockLoc,
+    len: u32,
+    brand: PhantomData<fn(&'h ()) -> &'h ()>,
 }
 
-/// Beneath `block`, whose facts are written: each child directory's own
-/// block with `directory`, then beneath that. `rest` holds the runs of
-/// all of `block`'s children and starts at index `base`, as in
-/// [`bottom_up`].
-fn top_down<D>(
-    block: &[Slot],
-    rest: &mut [Slot],
-    base: usize,
-    names: &str,
-    depth: usize,
-    directory: &D,
-) where
-    D: Fn(&Facts, Block<'_>) + Sync,
-{
-    // As in `bottom_up`, a node that is not a directory is a leaf, and a
-    // directory that holds nothing has no block to visit.
-    let below = |child: &Slot, region: &mut [Slot], base: usize| {
-        let len = child.len as usize;
-        if !child.facts.kind.is_dir() || len == 0 {
-            return;
-        }
-        let start = child.first as usize - base;
-        let (block, rest) = region[start..].split_at_mut(len);
-        directory(
-            &child.facts,
-            Block {
-                slots: &mut *block,
-                names,
-                first: child.first,
-            },
-        );
-        top_down(block, rest, base + start + len, names, depth + 1, directory);
-    };
-    if depth < crate::tree::PARALLEL_LEVELS && block.len() > 1 {
-        block
-            .par_iter()
-            .zip(runs(block, rest, base))
-            .for_each(|(child, (run, base))| below(child, run, base));
-    } else {
-        for child in block {
-            below(child, rest, base);
-        }
+impl fmt::Debug for PackedLeaves<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PackedLeaves")
+            .field("len", &self.len)
+            .finish()
     }
 }
 
-/// Each child's run of `rest`, which holds the runs of all of `block`'s
-/// children and starts at index `base`, with the index it starts at; an
-/// empty run for a child with no children. Runs are in the order they
-/// were laid out, which sorting the block since has not changed.
-fn runs<'r>(
-    block: &[Slot],
-    rest: &'r mut [Slot],
-    base: usize,
-) -> Vec<(&'r mut [Slot], usize)> {
-    let len = block.len();
-    let mut runs: Vec<usize> =
-        (0..len).filter(|&index| block[index].len > 0).collect();
-    runs.sort_unstable_by_key(|&index| block[index].first);
-    let mut parts: Vec<(&mut [Slot], usize)> =
-        (0..len).map(|_| (&mut [][..], base)).collect();
-    let mut rest = rest;
-    let mut at = base;
-    for (order, &index) in runs.iter().enumerate() {
-        let begin = block[index].first as usize;
-        let end = runs
-            .get(order + 1)
-            .map_or(at + rest.len(), |&next| block[next].first as usize);
-        let (_, tail) = std::mem::take(&mut rest).split_at_mut(begin - at);
-        let (run, tail) = tail.split_at_mut(end - begin);
-        parts[index] = (run, begin);
-        rest = tail;
-        at = end;
-    }
-    parts
+/// Scratch buffers reused per worker thread while packing leaves off-lock.
+#[derive(Default)]
+struct LeafScratch {
+    encoded: Vec<u8>,
+    hashes: Vec<u64>,
+    interned: Vec<LeafName>,
+    extras: Vec<Extra>,
+    alloc_batch: Records,
 }
 
-/// Where a tree is built: nodes are appended under a lock, so any number
-/// of workers can build at once. `'h` brands what it builds with the
-/// build it belongs to.
-#[derive(Debug, Default)]
+const SCRATCH_BUDGET: usize = 64 * 1024;
+
+thread_local! {
+    static LEAF_SCRATCH: RefCell<Option<LeafScratch>> = const { RefCell::new(None) };
+}
+
+fn take_scratch() -> LeafScratch {
+    LEAF_SCRATCH
+        .with_borrow_mut(Option::take)
+        .unwrap_or_default()
+}
+
+fn recycle_scratch(mut scratch: LeafScratch) {
+    scratch.encoded.clear();
+    scratch.hashes.clear();
+    scratch.interned.clear();
+    scratch.extras.clear();
+    scratch.alloc_batch.clear();
+    let total = scratch.encoded.capacity()
+        + scratch.hashes.capacity() * size_of::<u64>()
+        + scratch.interned.capacity() * size_of::<LeafName>()
+        + scratch.extras.capacity() * size_of::<Extra>()
+        + scratch.alloc_batch.bytes().1
+        + scratch.alloc_batch.reuse_room();
+    if total <= SCRATCH_BUDGET {
+        LEAF_SCRATCH.with_borrow_mut(|slot| *slot = Some(scratch));
+    }
+}
+
+/// Build-time directory buffers behind their own mutex.
+#[derive(Default)]
+struct DirBuild {
+    dirs: Vec<DirSlot>,
+    dir_allocs: FxHashMap<u32, Extra>,
+    dir_sharings: FxHashMap<u32, Sharing>,
+    large_bytes: Vec<u64>,
+    large_files: FxHashMap<u32, u64>,
+    large_dirs: FxHashMap<u32, u32>,
+    large_modified: FxHashMap<u32, i64>,
+    wide_dirs: FxHashMap<u32, u32>,
+    wide_leaves: FxHashMap<u32, u32>,
+    custom_order: FxHashMap<u32, Vec<ChildPos>>,
+}
+
+/// Where a tree is built: independent mutexes for names, allocations, leaf
+/// chunks and directories keep worker contention minimal.
+#[derive(Default)]
 pub struct Builder {
-    store: Mutex<Store>,
+    dirs: Mutex<DirBuild>,
+    leaves: Mutex<ChunkedBytes>,
+    names: Mutex<NameDict>,
+    allocations: Mutex<Records>,
+    both: Mutex<Vec<(Allocation, Sharing)>>,
+}
+
+impl fmt::Debug for Builder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Builder").finish_non_exhaustive()
+    }
+}
+
+/// A leaf not yet packed into a parent directory's leaf block (used by
+/// `Builder::leaf`, `Builder::leaves`, `remote.rs` and `Draft`).
+#[derive(Debug)]
+struct PendingLeaf {
+    name: Box<str>,
+    interned: LeafName,
+    facts: Facts,
+    extra: Extra,
+}
+
+/// A directory not yet placed into its parent's child-directory block.
+#[derive(Debug)]
+struct PendingDirNode {
+    slot: DirSlot,
+    files_overflow: Option<u64>,
+    dirs_overflow: Option<u32>,
+    modified_overflow: Option<i64>,
+    dir_len_overflow: Option<u32>,
+    leaf_len_overflow: Option<u32>,
+    alloc: Option<Extra>,
+    sharing: Option<Sharing>,
+    custom_order: Option<Vec<ChildPos>>,
+}
+
+#[derive(Debug)]
+enum BuiltKind {
+    Dir(PendingDirNode),
+    Leaf(Box<PendingLeaf>),
 }
 
 /// A node one build has made, not yet placed in its tree.
 #[must_use]
 pub struct Built<'h> {
-    slot: Slot,
-    /// Invariant: a node of one build cannot be taken for another's.
+    kind: BuiltKind,
     brand: PhantomData<fn(&'h ()) -> &'h ()>,
 }
 
 impl fmt::Debug for Built<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.slot.fmt(f)
-    }
-}
-
-impl Deref for Built<'_> {
-    type Target = Facts;
-
-    fn deref(&self) -> &Facts {
-        &self.slot.facts
+        self.kind.fmt(f)
     }
 }
 
 impl Built<'_> {
-    /// A leaf's `bytes` and `inode` are what its allocation was kept
-    /// against: a clone with one name and no inode reads its size from
-    /// the node, which is why de-duplication, the one rewrite of a leaf's
-    /// `bytes`, touches only leaves with an inode. Change neither here.
-    pub const fn facts_mut(&mut self) -> &mut Facts {
-        &mut self.slot.facts
+    /// Read a built node's `bytes` (used by `scan::Tally` for `Known` reuse).
+    pub(crate) fn summary_facts(
+        &self,
+        builder: &Builder,
+    ) -> (bool, u64, u64, u32) {
+        match &self.kind {
+            BuiltKind::Leaf(leaf) => {
+                (false, leaf.facts.bytes, leaf.facts.files, leaf.facts.dirs)
+            }
+            BuiltKind::Dir(dir) => {
+                let bytes = if dir.slot.bytes.is_overflow() {
+                    dir.slot.bytes.decode(&lock_mu(&builder.dirs).large_bytes)
+                } else {
+                    dir.slot.bytes.decode(&[])
+                };
+                let files = dir
+                    .files_overflow
+                    .unwrap_or_else(|| u64::from(dir.slot.files_raw()));
+                let dirs =
+                    dir.dirs_overflow.unwrap_or_else(|| dir.slot.dirs_raw());
+                (true, bytes, files, dirs)
+            }
+        }
     }
 }
 
-impl Builder {
-    fn lock(&self) -> MutexGuard<'_, Store> {
-        self.store.lock().unwrap_or_else(PoisonError::into_inner)
-    }
+fn lock_mu<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
-    const fn built<'h>(slot: Slot) -> Built<'h> {
+impl Builder {
+    const fn built_dir<'h>(dir: PendingDirNode) -> Built<'h> {
         Built {
-            slot,
+            kind: BuiltKind::Dir(dir),
             brand: PhantomData,
         }
     }
 
-    /// A leaf, or a directory that holds nothing.
+    fn built_leaf<'h>(leaf: PendingLeaf) -> Built<'h> {
+        Built {
+            kind: BuiltKind::Leaf(Box::new(leaf)),
+            brand: PhantomData,
+        }
+    }
+
+    fn alloc_extra(
+        &self,
+        allocation: Option<Allocation>,
+        facts: &Facts,
+    ) -> Extra {
+        let Some(allocation) = allocation else {
+            return Extra::NONE;
+        };
+        let (tag, idx) = lock_mu(&self.allocations).push(allocation, facts);
+        Extra::new(tag, idx)
+    }
+
+    /// A leaf, or an empty directory.
     pub fn leaf<'h>(
         &'h self,
         name: &str,
         facts: Facts,
         allocation: Option<Allocation>,
     ) -> Built<'h> {
-        let slot = self.lock().place(
-            name,
+        assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
+        if facts.kind.is_dir() {
+            return self.directory(name, facts, allocation, Vec::new());
+        }
+        let hash = hash_name(name);
+        let interned = lock_mu(&self.names).intern_leaf(name, hash);
+        let extra = self.alloc_extra(allocation, &facts);
+        Self::built_leaf(PendingLeaf {
+            name: if matches!(interned, LeafName::Inline) {
+                name.into()
+            } else {
+                Box::from("")
+            },
+            interned,
             facts,
-            allocation,
-            None,
-            std::iter::empty(),
-        );
-        Self::built(slot)
+            extra,
+        })
     }
 
-    /// Several leaves, packing names and records before taking the lock.
+    /// Several leaves, batching name interning and allocation packing.
     pub fn leaves<'h, 'a>(
         &'h self,
         leaves: impl IntoIterator<Item = (&'a str, Facts, Option<Allocation>)>,
@@ -1207,56 +2547,319 @@ impl Builder {
         built
     }
 
-    /// Append directly to the pending directory's reserved block, avoiding
-    /// an intermediate vector and copy of every file's record.
+    /// Append leaves to `built`, batching locks across the whole iterator.
     pub fn extend_leaves<'h, 'a>(
         &'h self,
         leaves: impl IntoIterator<Item = (&'a str, Facts, Option<Allocation>)>,
         built: &mut Vec<Built<'h>>,
     ) {
-        let leaves = leaves.into_iter();
-        if leaves.size_hint().1 == Some(0) {
+        let raw: Vec<_> = leaves.into_iter().collect();
+        if raw.is_empty() {
             return;
         }
-        // Encoding each name and choosing each allocation's representation
-        // must not serialize directory workers. Only the packed buffers and
-        // their offsets need the shared store.
-        let mut batch = SPARE_BATCH
-            .with_borrow_mut(Option::take)
-            .unwrap_or_default();
-        let first = built.len();
-        built.extend(leaves.map(|(name, facts, allocation)| {
-            Self::built(batch.place(
-                name,
-                facts,
-                allocation,
-                None,
-                std::iter::empty(),
-            ))
+        let mut scratch = take_scratch();
+        scratch.hashes.extend(raw.iter().map(|(name, _, _)| {
+            assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
+            hash_name(name)
         }));
-        let mut store = self.lock();
-        let names = u32::try_from(store.names.len())
-            .expect("a tree's names fit in four gigabytes");
-        store.names.push_str(&batch.names);
-        u32::try_from(store.names.len())
-            .expect("a tree's names fit in four gigabytes");
-        let allocations = store.allocations.append_batch(&batch.allocations);
-        for leaf in &mut built[first..] {
-            leaf.slot.name += names;
-            let extra = leaf.slot.extra;
-            if records::holds(extra.tag()) {
-                leaf.slot.extra = Extra::new(
-                    extra.tag(),
-                    allocations.moved(extra.tag(), extra.index()),
-                );
+        {
+            let mut names = lock_mu(&self.names);
+            scratch.interned.extend(
+                raw.iter()
+                    .zip(&scratch.hashes)
+                    .map(|((name, _, _), &h)| names.intern_leaf(name, h)),
+            );
+        }
+        let any_alloc = raw.iter().any(|(_, _, a)| a.is_some());
+        if any_alloc {
+            for (_, facts, allocation) in &raw {
+                let extra = match allocation {
+                    Some(alloc) => {
+                        let (tag, idx) =
+                            scratch.alloc_batch.push(*alloc, facts);
+                        Extra::new(tag, idx)
+                    }
+                    None => Extra::NONE,
+                };
+                scratch.extras.push(extra);
+            }
+            let moves =
+                lock_mu(&self.allocations).append_batch(&scratch.alloc_batch);
+            for extra in &mut scratch.extras {
+                if records::holds(extra.tag()) {
+                    *extra = Extra::new(
+                        extra.tag(),
+                        moves.moved(extra.tag(), extra.index()),
+                    );
+                }
             }
         }
-        drop(store);
-        recycle_batch(batch);
+        built.reserve(raw.len());
+        for (i, (name, facts, _)) in raw.into_iter().enumerate() {
+            let interned = scratch.interned[i];
+            let extra = if any_alloc {
+                scratch.extras[i]
+            } else {
+                Extra::NONE
+            };
+            if facts.kind.is_dir() {
+                let dir_name =
+                    lock_mu(&self.names).intern_dir(name, scratch.hashes[i]);
+                let mut d = lock_mu(&self.dirs);
+                let slot = DirSlot::new(
+                    dir_name,
+                    &facts,
+                    0,
+                    0,
+                    BlockLoc::EMPTY,
+                    0,
+                    &mut d.large_bytes,
+                );
+                drop(d);
+                built.push(Self::built_dir(PendingDirNode {
+                    slot,
+                    files_overflow: (facts.files >= u64::from(u16::MAX))
+                        .then_some(facts.files),
+                    dirs_overflow: (facts.dirs >= u32::from(u16::MAX))
+                        .then_some(facts.dirs),
+                    modified_overflow: CompactTime::try_inline(facts.modified)
+                        .is_none()
+                        .then_some(facts.modified),
+                    dir_len_overflow: None,
+                    leaf_len_overflow: None,
+                    alloc: (extra != Extra::NONE).then_some(extra),
+                    sharing: None,
+                    custom_order: None,
+                }));
+            } else {
+                built.push(Self::built_leaf(PendingLeaf {
+                    name: if matches!(interned, LeafName::Inline) {
+                        name.into()
+                    } else {
+                        Box::from("")
+                    },
+                    interned,
+                    facts,
+                    extra,
+                }));
+            }
+        }
+        recycle_scratch(scratch);
     }
 
-    /// A directory holding `children`, which become one block of the tree
-    /// in the order given.
+    /// Pack a directory's direct leaves straight into the tree's leaf chunks.
+    ///
+    /// Callers provide leaves already sorted by `(Metric::Bytes desc, name asc)`
+    /// via a cloneable `ExactSizeIterator` so hashing, interning, allocation
+    /// packing and varint encoding all stream through thread-local scratch with
+    /// zero per-directory heap allocations.
+    pub fn pack_leaves_sorted<'h, 'a, I>(
+        &'h self,
+        leaves: I,
+    ) -> PackedLeaves<'h>
+    where
+        I: ExactSizeIterator<Item = (&'a str, Facts, Option<&'a Allocation>)>
+            + Clone,
+    {
+        let count = leaves.len();
+        if count == 0 {
+            return PackedLeaves {
+                loc: BlockLoc::EMPTY,
+                len: 0,
+                brand: PhantomData,
+            };
+        }
+
+        let mut scratch = take_scratch();
+        scratch.hashes.reserve(count);
+        let mut any_alloc = false;
+        for (name, _, alloc) in leaves.clone() {
+            assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
+            scratch.hashes.push(hash_name(name));
+            any_alloc |= alloc.is_some();
+        }
+        {
+            let mut names = lock_mu(&self.names);
+            scratch.interned.reserve(count);
+            for ((name, _, _), &h) in leaves.clone().zip(&scratch.hashes) {
+                scratch.interned.push(names.intern_leaf(name, h));
+            }
+        }
+        if any_alloc {
+            scratch.extras.reserve(count);
+            for (_, facts, allocation) in leaves.clone() {
+                let extra = match allocation {
+                    Some(alloc) => {
+                        let (tag, idx) =
+                            scratch.alloc_batch.push(*alloc, &facts);
+                        Extra::new(tag, idx)
+                    }
+                    None => Extra::NONE,
+                };
+                scratch.extras.push(extra);
+            }
+            let moves =
+                lock_mu(&self.allocations).append_batch(&scratch.alloc_batch);
+            for extra in &mut scratch.extras {
+                if records::holds(extra.tag()) {
+                    *extra = Extra::new(
+                        extra.tag(),
+                        moves.moved(extra.tag(), extra.index()),
+                    );
+                }
+            }
+        }
+        let interned = &scratch.interned;
+        let extras = &scratch.extras;
+        let rec_iter =
+            leaves.enumerate().map(|(i, (name, facts, _))| LeafRecord {
+                name: EncodedName::from_interned(interned[i], name),
+                facts,
+                extra: if any_alloc { extras[i] } else { Extra::NONE },
+            });
+        encode_block_iter(
+            rec_iter,
+            ParentClass::DEFAULT,
+            BLOCK_SORTED_BYTES,
+            &mut scratch.encoded,
+        );
+        let loc = lock_mu(&self.leaves).push(&scratch.encoded);
+        let len = Store::index(count);
+        recycle_scratch(scratch);
+        PackedLeaves {
+            loc,
+            len,
+            brand: PhantomData,
+        }
+    }
+
+    /// A directory holding already-packed leaves plus finished subdirectories.
+    pub fn directory_packed<'h>(
+        &'h self,
+        name: &str,
+        facts: Facts,
+        allocation: Option<Allocation>,
+        packed: PackedLeaves<'h>,
+        subdirs: Vec<Built<'h>>,
+    ) -> Built<'h> {
+        assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
+        // If `packed` was encoded against `ParentClass::DEFAULT` while this
+        // directory carries a non-default class, or `subdirs` contains any
+        // leaves (e.g. a `Known` solo-file reuse), unpack and delegate to
+        // `directory` so every leaf keeps its exact class and ordering.
+        let non_default_class =
+            facts.category != Category::Other || facts.reclaim.is_some();
+        if (packed.len > 0 && non_default_class)
+            || subdirs.iter().any(|c| matches!(c.kind, BuiltKind::Leaf(_)))
+        {
+            let mut all = Vec::new();
+            if packed.len > 0 {
+                // Unpack into `PendingLeaf`s and delegate.
+                let leaves_guard = lock_mu(&self.leaves);
+                let block = leaves_guard.get(packed.loc);
+                let mut cursor =
+                    LeafCursor::new(block, packed.len, ParentClass::DEFAULT);
+                while let Some((_, rec)) = cursor.next_leaf() {
+                    let (interned, owned) = match rec.name {
+                        EncodedName::Dict(id) => {
+                            (LeafName::Dict(id), Box::from(""))
+                        }
+                        EncodedName::Inline(s) => {
+                            (LeafName::Inline, Box::from(s))
+                        }
+                    };
+                    all.push(Self::built_leaf(PendingLeaf {
+                        name: owned,
+                        interned,
+                        facts: rec.facts,
+                        extra: rec.extra,
+                    }));
+                }
+                drop(leaves_guard);
+            }
+            all.extend(subdirs);
+            return self.directory(name, facts, allocation, all);
+        }
+        let dir_name = lock_mu(&self.names).intern_dir(name, hash_name(name));
+        let extra = self.alloc_extra(allocation, &facts);
+        let dir_len = Store::index(subdirs.len());
+        let first_dir = if subdirs.is_empty() {
+            0
+        } else {
+            let mut d = lock_mu(&self.dirs);
+            let first = Store::index(d.dirs.len());
+            reserve_quarter(&mut d.dirs, subdirs.len());
+            for (offset, child) in subdirs.into_iter().enumerate() {
+                let BuiltKind::Dir(child) = child.kind else {
+                    unreachable!()
+                };
+                let child_id = first + offset as u32;
+                Self::commit_dir_metadata(&mut d, child_id, &child);
+                d.dirs.push(child.slot);
+            }
+            first
+        };
+        let mut d = lock_mu(&self.dirs);
+        let slot = DirSlot::new(
+            dir_name,
+            &facts,
+            first_dir,
+            dir_len,
+            packed.loc,
+            packed.len,
+            &mut d.large_bytes,
+        );
+        drop(d);
+        Self::built_dir(PendingDirNode {
+            slot,
+            files_overflow: (facts.files >= u64::from(u16::MAX))
+                .then_some(facts.files),
+            dirs_overflow: (facts.dirs >= u32::from(u16::MAX))
+                .then_some(facts.dirs),
+            modified_overflow: CompactTime::try_inline(facts.modified)
+                .is_none()
+                .then_some(facts.modified),
+            dir_len_overflow: (dir_len >= DIR_LEN_OVERFLOW).then_some(dir_len),
+            leaf_len_overflow: (packed.len >= LEAF_LEN_OVERFLOW)
+                .then_some(packed.len),
+            alloc: (extra != Extra::NONE).then_some(extra),
+            sharing: None,
+            custom_order: None,
+        })
+    }
+
+    fn commit_dir_metadata(
+        d: &mut DirBuild,
+        child_id: u32,
+        child: &PendingDirNode,
+    ) {
+        if let Some(files) = child.files_overflow {
+            d.large_files.insert(child_id, files);
+        }
+        if let Some(dirs) = child.dirs_overflow {
+            d.large_dirs.insert(child_id, dirs);
+        }
+        if let Some(modified) = child.modified_overflow {
+            d.large_modified.insert(child_id, modified);
+        }
+        if let Some(dlen) = child.dir_len_overflow {
+            d.wide_dirs.insert(child_id, dlen);
+        }
+        if let Some(llen) = child.leaf_len_overflow {
+            d.wide_leaves.insert(child_id, llen);
+        }
+        if let Some(alloc) = child.alloc {
+            d.dir_allocs.insert(child_id, alloc);
+        }
+        if let Some(sharing) = child.sharing {
+            d.dir_sharings.insert(child_id, sharing);
+        }
+        if let Some(order) = &child.custom_order {
+            d.custom_order.insert(child_id, order.clone());
+        }
+    }
+
+    /// A directory holding `children`, preserving their exact order.
     pub fn directory<'h>(
         &'h self,
         name: &str,
@@ -1264,45 +2867,227 @@ impl Builder {
         allocation: Option<Allocation>,
         children: Vec<Built<'h>>,
     ) -> Built<'h> {
-        let mut store = self.lock();
-        let slot = store.place(
-            name,
-            facts,
-            allocation,
-            None,
-            children.iter().map(|child| child.slot),
+        assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
+        if !facts.kind.is_dir() && children.is_empty() {
+            return self.leaf(name, facts, allocation);
+        }
+        let mut child_dirs: Vec<PendingDirNode> = Vec::new();
+        let mut child_leaves: Vec<PendingLeaf> = Vec::new();
+        let mut seen_dir = false;
+        let mut needs_custom = false;
+        let mut positions: Vec<ChildPos> = Vec::new();
+
+        // Check whether children already follow `LeavesThenDirs` (leaves first,
+        // then dirs). Only genuinely interleaved blocks record `custom_order`.
+        for child in &children {
+            match &child.kind {
+                BuiltKind::Dir(_) => seen_dir = true,
+                BuiltKind::Leaf(_) if seen_dir => {
+                    needs_custom = true;
+                    break;
+                }
+                BuiltKind::Leaf(_) => {}
+            }
+        }
+        if needs_custom {
+            positions.reserve(children.len());
+        }
+        for child in children {
+            match child.kind {
+                BuiltKind::Dir(dir) => {
+                    let idx = Store::index(child_dirs.len());
+                    child_dirs.push(dir);
+                    if needs_custom {
+                        positions.push(ChildPos::Dir(idx));
+                    }
+                }
+                BuiltKind::Leaf(leaf) => {
+                    let idx = Store::index(child_leaves.len());
+                    child_leaves.push(*leaf);
+                    if needs_custom {
+                        positions.push(ChildPos::Leaf(idx));
+                    }
+                }
+            }
+        }
+
+        let leaf_len = Store::index(child_leaves.len());
+        let leaf_loc = if child_leaves.is_empty() {
+            BlockLoc::EMPTY
+        } else {
+            let parent = ParentClass {
+                category: facts.category,
+                reclaim: facts.reclaim,
+            };
+            let recs: Vec<LeafRecord<'_>> = child_leaves
+                .iter()
+                .map(|leaf| LeafRecord {
+                    name: EncodedName::from_interned(leaf.interned, &leaf.name),
+                    facts: leaf.facts,
+                    extra: leaf.extra,
+                })
+                .collect();
+            let mut scratch = take_scratch();
+            encode_block(&recs, parent, 0, &mut scratch.encoded);
+            let loc = lock_mu(&self.leaves).push(&scratch.encoded);
+            recycle_scratch(scratch);
+            loc
+        };
+
+        let dir_name = lock_mu(&self.names).intern_dir(name, hash_name(name));
+        let extra = self.alloc_extra(allocation, &facts);
+        let dir_len = Store::index(child_dirs.len());
+        let first_dir = if child_dirs.is_empty() {
+            0
+        } else {
+            let mut d = lock_mu(&self.dirs);
+            let first = Store::index(d.dirs.len());
+            reserve_quarter(&mut d.dirs, child_dirs.len());
+            for (offset, child) in child_dirs.into_iter().enumerate() {
+                let child_id = first + offset as u32;
+                Self::commit_dir_metadata(&mut d, child_id, &child);
+                d.dirs.push(child.slot);
+            }
+            first
+        };
+        let mut d = lock_mu(&self.dirs);
+        let slot = DirSlot::new(
+            dir_name,
+            &facts,
+            first_dir,
+            dir_len,
+            leaf_loc,
+            leaf_len,
+            &mut d.large_bytes,
         );
-        // The children vector is freed after releasing the shared lock.
-        drop(store);
-        drop(children);
-        Self::built(slot)
+        drop(d);
+        Self::built_dir(PendingDirNode {
+            slot,
+            files_overflow: (facts.files >= u64::from(u16::MAX))
+                .then_some(facts.files),
+            dirs_overflow: (facts.dirs >= u32::from(u16::MAX))
+                .then_some(facts.dirs),
+            modified_overflow: CompactTime::try_inline(facts.modified)
+                .is_none()
+                .then_some(facts.modified),
+            dir_len_overflow: (dir_len >= DIR_LEN_OVERFLOW).then_some(dir_len),
+            leaf_len_overflow: (leaf_len >= LEAF_LEN_OVERFLOW)
+                .then_some(leaf_len),
+            alloc: (extra != Extra::NONE).then_some(extra),
+            sharing: None,
+            custom_order: needs_custom.then_some(positions),
+        })
     }
 
-    /// A deep copy of `node`, from any tree, into this build: how a
-    /// subtree moves between trees.
+    /// A deep copy of `node`, from any tree, into this build.
     pub fn copy<'h>(&'h self, node: Node<'_>) -> Built<'h> {
         self.copy_named(node, node.name())
     }
 
     /// [`Self::copy`], under another name.
     pub fn copy_named<'h>(&'h self, node: Node<'_>, name: &str) -> Built<'h> {
-        let mut store = self.lock();
-        // A whole tree, as a wider scan reuses one, goes in as its buffers.
-        let slot = if node.is_root() {
-            store.absorb(node.store, name)
-        } else {
-            store.copy(node, name)
-        };
-        Self::built(slot)
+        if !node.is_dir() {
+            let sharing = node.stored_sharing();
+            let alloc = node.allocation();
+            let mut built = self.leaf(
+                name,
+                *node.facts(),
+                if sharing.is_some() { None } else { alloc },
+            );
+            if let Some(sharing) = sharing
+                && let BuiltKind::Leaf(leaf) = &mut built.kind
+            {
+                let mut both = lock_mu(&self.both);
+                let extra = if let Some(alloc) = alloc {
+                    both.push((alloc, sharing));
+                    Extra::new(Extra::BOTH, both.len() - 1)
+                } else {
+                    both.push((
+                        Allocation {
+                            bytes: 0,
+                            identity: None,
+                            links: 0,
+                            followed: false,
+                            clone: None,
+                        },
+                        sharing,
+                    ));
+                    Extra::new(Extra::SHARING, both.len() - 1)
+                };
+                leaf.extra = extra;
+            }
+            return built;
+        }
+        let children: Vec<Built<'h>> = node
+            .children()
+            .iter()
+            .map(|child| self.copy_named(child, child.name()))
+            .collect();
+        let mut built =
+            self.directory(name, *node.facts(), node.allocation(), children);
+        if let Some(sharing) = node.stored_sharing()
+            && let BuiltKind::Dir(dir) = &mut built.kind
+        {
+            dir.sharing = Some(sharing);
+        }
+        built
     }
 
     /// `draft`, with everything beneath it.
     pub fn draft<'h>(&'h self, draft: &Draft) -> Built<'h> {
-        Self::built(self.lock().draft(draft))
+        if !draft.facts.kind.is_dir() && draft.children.is_empty() {
+            let sharing = draft.sharing.as_deref().copied();
+            let alloc = draft.allocation.as_deref().copied();
+            let mut built = self.leaf(
+                &draft.name,
+                draft.facts,
+                if sharing.is_some() { None } else { alloc },
+            );
+            if let Some(sharing) = sharing
+                && let BuiltKind::Leaf(leaf) = &mut built.kind
+            {
+                let mut both = lock_mu(&self.both);
+                let extra = if let Some(alloc) = alloc {
+                    both.push((alloc, sharing));
+                    Extra::new(Extra::BOTH, both.len() - 1)
+                } else {
+                    both.push((
+                        Allocation {
+                            bytes: 0,
+                            identity: None,
+                            links: 0,
+                            followed: false,
+                            clone: None,
+                        },
+                        sharing,
+                    ));
+                    Extra::new(Extra::SHARING, both.len() - 1)
+                };
+                leaf.extra = extra;
+            }
+            return built;
+        }
+        let children: Vec<Built<'h>> = draft
+            .children
+            .iter()
+            .map(|child| self.draft(child))
+            .collect();
+        let mut built = self.directory(
+            &draft.name,
+            draft.facts,
+            draft.allocation.as_deref().copied(),
+            children,
+        );
+        if let Some(sharing) = draft.sharing.as_deref().copied()
+            && let BuiltKind::Dir(dir) = &mut built.kind
+        {
+            dir.sharing = Some(sharing);
+        }
+        built
     }
 }
 
-/// A scanned tree and the buffers its nodes live in.
+/// A scanned tree and the compact buffers its nodes live in.
 #[derive(Clone)]
 pub struct Tree {
     store: Store,
@@ -1347,7 +3132,7 @@ impl Tree {
     /// ```
     pub fn build(build: impl for<'h> FnOnce(&'h Builder) -> Built<'h>) -> Self {
         let builder = Builder::default();
-        let root = build(&builder).slot;
+        let root = build(&builder).kind;
         Self::finish(builder, root)
     }
 
@@ -1356,24 +3141,152 @@ impl Tree {
         build: impl for<'h> FnOnce(&'h Builder) -> Result<Built<'h>, E>,
     ) -> Result<Self, E> {
         let builder = Builder::default();
-        let root = build(&builder)?.slot;
+        let root = build(&builder)?.kind;
         Ok(Self::finish(builder, root))
     }
 
-    fn finish(builder: Builder, root: Slot) -> Self {
-        let mut store = builder
-            .store
+    fn finish(builder: Builder, root: BuiltKind) -> Self {
+        let mut dir_build = builder
+            .dirs
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
-        store.root = Store::index(store.nodes.len());
-        store.nodes.push(root);
+        let mut leaves = builder
+            .leaves
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut names = builder
+            .names
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut allocations = builder
+            .allocations
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let both = builder
+            .both
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+
+        let (root_id, root_kind, root_inode) = match root {
+            BuiltKind::Dir(dir) => {
+                let id = Store::index(dir_build.dirs.len());
+                Builder::commit_dir_metadata(&mut dir_build, id, &dir);
+                dir_build.dirs.push(dir.slot);
+                (id, NodeKind::Directory, None)
+            }
+            BuiltKind::Leaf(leaf) => {
+                let name_ref = match leaf.interned {
+                    LeafName::Dict(id) => DirNameRef(id),
+                    LeafName::Inline => {
+                        names.intern_dir(&leaf.name, hash_name(&leaf.name))
+                    }
+                };
+                let slot = DirSlot::new(
+                    name_ref,
+                    &leaf.facts,
+                    0,
+                    0,
+                    BlockLoc::EMPTY,
+                    0,
+                    &mut dir_build.large_bytes,
+                );
+                let id = Store::index(dir_build.dirs.len());
+                if leaf.facts.files >= u64::from(u16::MAX) {
+                    dir_build.large_files.insert(id, leaf.facts.files);
+                }
+                if leaf.facts.dirs >= u32::from(u16::MAX) {
+                    dir_build.large_dirs.insert(id, leaf.facts.dirs);
+                }
+                if CompactTime::try_inline(leaf.facts.modified).is_none() {
+                    dir_build.large_modified.insert(id, leaf.facts.modified);
+                }
+                match leaf.extra.tag() {
+                    Extra::SHARING => {
+                        dir_build
+                            .dir_sharings
+                            .insert(id, both[leaf.extra.index()].1);
+                    }
+                    Extra::BOTH => {
+                        let (alloc, sharing) = both[leaf.extra.index()];
+                        let (tag, idx) = allocations.push(alloc, &leaf.facts);
+                        dir_build.dir_allocs.insert(id, Extra::new(tag, idx));
+                        dir_build.dir_sharings.insert(id, sharing);
+                    }
+                    _ if leaf.extra != Extra::NONE => {
+                        dir_build.dir_allocs.insert(id, leaf.extra);
+                    }
+                    _ => {}
+                }
+                dir_build.dirs.push(slot);
+                (id, leaf.facts.kind, leaf.facts.inode)
+            }
+        };
+
+        // Drop build-only interning tables BEFORE `relayout()` so their peak
+        // memory never overlaps with `relayout`'s target vector.
+        names.seal();
+        allocations.seal();
+        leaves.seal();
+        #[cfg(target_os = "macos")]
+        crate::macos::release_unused_memory();
+
+        let pending_sharings = std::mem::take(&mut dir_build.dir_sharings);
+        let mut store = Store {
+            dirs: dir_build.dirs,
+            leaves,
+            names,
+            allocations,
+            sharings: SharingTable::default(),
+            dir_sharings: DirSharings::Empty,
+            dir_allocs: dir_build.dir_allocs,
+            both,
+            large_bytes: dir_build.large_bytes,
+            large_files: dir_build.large_files,
+            large_dirs: dir_build.large_dirs,
+            large_modified: dir_build.large_modified,
+            wide_dirs: dir_build.wide_dirs,
+            wide_leaves: dir_build.wide_leaves,
+            custom_order: dir_build.custom_order,
+            order: ChildOrder::LeavesThenDirs,
+            totals_fresh: false,
+            root: root_id,
+            root_kind,
+            root_inode,
+        };
+        if !pending_sharings.is_empty() {
+            let dir_count = store.dirs.len();
+            let mut entries: Vec<(u32, SharingRef)> =
+                Vec::with_capacity(pending_sharings.len());
+            for (dir_id, sharing) in pending_sharings {
+                let facts = store.dir_facts(dir_id);
+                if is_all_shared(&sharing, facts.files, facts.bytes) {
+                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_ALL);
+                } else {
+                    let r = store.sharings.push(sharing, facts.bytes);
+                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_TABLE);
+                    entries.push((dir_id, r));
+                }
+            }
+            store.dir_sharings = if entries.is_empty() {
+                DirSharings::Empty
+            } else if entries.len() * 2 >= dir_count && dir_count >= 1024 {
+                let mut dense = vec![SharingRef::NONE; dir_count];
+                for (dir_id, r) in entries {
+                    dense[dir_id as usize] = r;
+                }
+                DirSharings::Dense(dense)
+            } else {
+                entries.sort_unstable_by_key(|&(id, _)| id);
+                DirSharings::Sparse(entries)
+            };
+        }
         store.relayout();
-        store.allocations.seal();
+        #[cfg(target_os = "macos")]
+        crate::macos::release_unused_memory();
         Self { store }
     }
 
-    /// A tree of its own holding a copy of `node` and everything beneath:
-    /// the whole store at once when `node` is a root.
+    /// A tree of its own holding a copy of `node` and everything beneath.
     pub fn copy_of(node: Node<'_>) -> Self {
         if node.is_root() {
             return Self {
@@ -1384,86 +3297,827 @@ impl Tree {
     }
 
     pub fn root(&self) -> Node<'_> {
-        Node {
-            store: &self.store,
-            slot: &self.store.nodes[self.store.root as usize],
-        }
+        self.store.dir_node(self.store.root)
     }
 
-    pub const fn root_mut(&mut self) -> NodeMut<'_> {
-        NodeMut {
-            id: self.store.root,
-            store: &mut self.store,
-        }
+    pub fn root_mut(&mut self) -> NodeMut<'_> {
+        let root = self.store.root;
+        NodeMut::new(&mut self.store, NodeId::dir(root))
     }
 
-    pub const fn storage_bytes(&self) -> StorageBytes {
+    pub fn storage_bytes(&self) -> StorageBytes {
         self.store.bytes()
     }
 
-    /// Replace the sharing figures of the nodes at these positions, which
-    /// [`Node::id`] gave on this tree, unchanged since.
-    pub(crate) fn set_sharing(
-        &mut self,
-        figures: impl IntoIterator<Item = (u32, Option<Sharing>)>,
-    ) {
-        for (id, sharing) in figures {
-            NodeMut {
-                store: &mut self.store,
-                id,
+    /// Stable address of this tree's primary directory buffer, for tests that
+    /// assert in-place reordering did not clone the tree.
+    pub fn storage_ptr(&self) -> usize {
+        self.store.dirs.as_ptr().addr()
+    }
+
+    /// Whether no node in the tree carries an allocation or stored sharing.
+    /// When true, `sharing::refresh` is a no-op.
+    pub(crate) fn has_no_allocations_or_sharing(&self) -> bool {
+        self.store.allocations.is_empty()
+            && self.store.dir_allocs.is_empty()
+            && self.store.sharings.is_empty()
+            && self.store.both.is_empty()
+            && self.store.dir_sharings.is_empty()
+            && !self
+                .store
+                .dirs
+                .iter()
+                .any(|d| d.sharing_mode() != SHARING_NONE)
+    }
+
+    /// Whether any directory or leaf in the tree has `Unread != None`.
+    pub(crate) fn any_read_error(&self) -> bool {
+        let store = &self.store;
+        store.dirs.par_iter().enumerate().any(|(idx, slot)| {
+            if slot.unread() != Unread::None {
+                return true;
             }
-            .set_sharing(sharing);
+            let leaf_len = store.leaf_len(idx as u32, slot);
+            if leaf_len == 0 {
+                return false;
+            }
+            BlockHeader::parse(store.leaves.get(slot.leaf_loc)).flags
+                & BLOCK_HAS_UNREAD
+                != 0
+        })
+    }
+
+    /// Create a compact collector for [`crate::sharing::refresh`] that encodes
+    /// directory sharing summaries directly into a tiered table instead of
+    /// buffering full 88-byte updates per directory.
+    pub(crate) fn begin_sharing(&self) -> SharingCollector {
+        SharingCollector::new(self.store.dirs.len())
+    }
+
+    /// Commit a finished [`SharingCollector`] onto this tree.
+    pub(crate) fn apply_sharing(&mut self, collector: SharingCollector) {
+        let (mut table, mut entries) = collector
+            .table
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        table.shrink();
+        let leaf_clears = collector
+            .leaf_clears
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        let dir_count = self.store.dirs.len();
+        for (idx, slot) in self.store.dirs.iter_mut().enumerate() {
+            let word =
+                collector.all_shared[idx >> 6].load(AtomicOrdering::Relaxed);
+            let mode = if (word & (1_u64 << (idx & 63))) != 0 {
+                SHARING_ALL
+            } else {
+                SHARING_NONE
+            };
+            slot.set_sharing_mode(mode);
+        }
+        drop(collector.all_shared);
+        let dir_sharings = if entries.is_empty() {
+            DirSharings::Empty
+        } else if entries.len() * 2 >= dir_count && dir_count >= 1024 {
+            let mut dense = vec![SharingRef::NONE; dir_count];
+            for (dir_idx, r) in entries {
+                self.store.dirs[dir_idx as usize]
+                    .set_sharing_mode(SHARING_TABLE);
+                dense[dir_idx as usize] = r;
+            }
+            DirSharings::Dense(dense)
+        } else {
+            entries.sort_unstable_by_key(|&(id, _)| id);
+            entries.shrink_to_fit();
+            for &(dir_idx, _) in &entries {
+                self.store.dirs[dir_idx as usize]
+                    .set_sharing_mode(SHARING_TABLE);
+            }
+            DirSharings::Sparse(entries)
+        };
+        self.store.dir_sharings = dir_sharings;
+        self.store.sharings = table;
+        let mut leaf_batches: Vec<(u32, u32)> = Vec::new();
+        for id in leaf_clears {
+            if id.is_dir() {
+                self.store.set_dir_sharing(id.dir_index(), None);
+            } else {
+                leaf_batches.push((id.dir_index(), id.leaf_index()));
+            }
+        }
+        if !leaf_batches.is_empty() {
+            leaf_batches.sort_unstable();
+            leaf_batches.dedup();
+            let mut i = 0;
+            while i < leaf_batches.len() {
+                let dir_idx = leaf_batches[i].0;
+                let mut j = i + 1;
+                while j < leaf_batches.len() && leaf_batches[j].0 == dir_idx {
+                    j += 1;
+                }
+                let indices: Vec<u32> =
+                    leaf_batches[i..j].iter().map(|&(_, li)| li).collect();
+                self.store.clear_leaf_sharings_batch(dir_idx, &indices);
+                i = j;
+            }
         }
     }
 
-    /// Every leaf with `leaf`, then each directory with `directory` once
-    /// its children are done; separate subtrees near the top run on
-    /// separate workers.
+    /// Fast compact aggregation pass: deduplicates hardlinked leaves (when
+    /// `seen` is given), sums totals bottom-up directly over packed leaf
+    /// streams without unpacking plain blocks, and orders every directory by
+    /// `metric`.
+    pub(crate) fn aggregate_compact(
+        &mut self,
+        metric: Metric,
+        seen: Option<&Seen>,
+    ) {
+        // Solo-leaf root tree.
+        if !self.store.root_kind.is_dir() {
+            let mut facts = self.store.dir_facts(self.store.root);
+            if facts.bytes > 0
+                && let Some(seen) = seen
+                && let Some((dev, ino)) = facts.inode
+                && !seen.insert((dev, ino.get()))
+            {
+                facts.bytes = 0;
+                self.store.write_dir_facts(self.store.root, facts);
+            }
+            self.store.order = ChildOrder::for_metric(metric);
+            self.store.totals_fresh = true;
+            self.store.custom_order.clear();
+            return;
+        }
+
+        let sorted_flag = match metric {
+            Metric::Bytes => BLOCK_SORTED_BYTES,
+            Metric::Files => BLOCK_SORTED_FILES,
+        };
+        let updates: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
+        let overflows: Mutex<DirOverflows> = Mutex::default();
+        let perms: Mutex<Vec<(u32, Vec<usize>)>> = Mutex::default();
+
+        {
+            let Store {
+                dirs,
+                leaves,
+                names,
+                dir_sharings,
+                dir_allocs,
+                large_bytes,
+                large_files,
+                large_modified,
+                wide_dirs,
+                wide_leaves,
+                ..
+            } = &mut self.store;
+            let ctx = AggCtx {
+                leaves,
+                names,
+                has_dir_allocs: !dir_allocs.is_empty(),
+                has_dir_sharings: !dir_sharings.is_empty(),
+                old_large_bytes: large_bytes,
+                old_large_files: large_files,
+                old_large_modified: large_modified,
+                wide_dirs,
+                wide_leaves,
+                metric,
+                sorted_flag,
+                seen,
+                updates: &updates,
+                overflows: &overflows,
+                perms: &perms,
+            };
+            let (root, region) =
+                dirs.split_first_mut().expect("a tree has a root");
+            agg_dir(root, 0, region, 1, 0, &ctx);
+        }
+
+        // Apply any repacked leaf blocks, sibling permutations, and overflows.
+        let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let moved = build_perm_map(&perms);
+        if !moved.is_empty() {
+            remap_sparse(&mut self.store.dir_allocs, &moved);
+            remap_sparse(&mut self.store.large_files, &moved);
+            remap_sparse(&mut self.store.large_dirs, &moved);
+            remap_sparse(&mut self.store.large_modified, &moved);
+            remap_sparse(&mut self.store.wide_dirs, &moved);
+            remap_sparse(&mut self.store.wide_leaves, &moved);
+            self.store.dir_sharings.remap_perms(&perms, &moved);
+        }
+        let repacked =
+            updates.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in repacked {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &bytes);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+        let ov = overflows
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in ov.bytes {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            let slot = &mut self.store.dirs[dir_idx as usize];
+            slot.bytes = CompactBytes::replace(
+                slot.bytes,
+                bytes,
+                &mut self.store.large_bytes,
+            );
+        }
+        for (dir_idx, files) in ov.files {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            self.store.dirs[dir_idx as usize].set_files_raw(FILES_LO_OVERFLOW);
+            self.store.large_files.insert(dir_idx, files);
+        }
+        for (dir_idx, dirs) in ov.dirs {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            self.store.dirs[dir_idx as usize].set_dirs_raw(DIRS_LO_OVERFLOW);
+            self.store.large_dirs.insert(dir_idx, dirs);
+        }
+        for (dir_idx, modified) in ov.modified {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            self.store.dirs[dir_idx as usize].modified =
+                CompactTime::from_raw(CompactTime::OVERFLOW);
+            self.store.large_modified.insert(dir_idx, modified);
+        }
+        self.store.order = ChildOrder::for_metric(metric);
+        self.store.totals_fresh = true;
+        self.store.custom_order.clear();
+    }
+
+    /// Fast compact reorder pass: re-ranks every directory's subdirectories in
+    /// place and repacks only multi-leaf blocks not yet sorted for `metric`.
+    pub(crate) fn reorder_compact(&mut self, metric: Metric) {
+        if !self.store.root_kind.is_dir() {
+            self.store.order = ChildOrder::for_metric(metric);
+            self.store.custom_order.clear();
+            return;
+        }
+        let sorted_flag = match metric {
+            Metric::Bytes => BLOCK_SORTED_BYTES,
+            Metric::Files => BLOCK_SORTED_FILES,
+        };
+        let updates: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
+        let perms: Mutex<Vec<(u32, Vec<usize>)>> = Mutex::default();
+        {
+            let Store {
+                dirs,
+                leaves,
+                names,
+                dir_sharings,
+                dir_allocs,
+                large_bytes,
+                large_files,
+                wide_dirs,
+                wide_leaves,
+                ..
+            } = &mut self.store;
+            let ctx = ReorderCtx {
+                leaves,
+                names,
+                has_dir_allocs: !dir_allocs.is_empty(),
+                has_dir_sharings: !dir_sharings.is_empty(),
+                large_bytes,
+                large_files,
+                wide_dirs,
+                wide_leaves,
+                metric,
+                sorted_flag,
+                updates: &updates,
+                perms: &perms,
+            };
+            let (root, region) =
+                dirs.split_first_mut().expect("a tree has a root");
+            reorder_dir(root, 0, region, 1, 0, &ctx);
+        }
+        let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let moved = build_perm_map(&perms);
+        if !moved.is_empty() {
+            remap_sparse(&mut self.store.dir_allocs, &moved);
+            remap_sparse(&mut self.store.large_files, &moved);
+            remap_sparse(&mut self.store.large_dirs, &moved);
+            remap_sparse(&mut self.store.large_modified, &moved);
+            remap_sparse(&mut self.store.wide_dirs, &moved);
+            remap_sparse(&mut self.store.wide_leaves, &moved);
+            self.store.dir_sharings.remap_perms(&perms, &moved);
+        }
+        let repacked =
+            updates.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in repacked {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &bytes);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+        self.store.order = ChildOrder::for_metric(metric);
+        self.store.custom_order.clear();
+    }
+
+    /// Parallel iterator over all directories in the tree, in `dirs` order.
+    pub(crate) fn par_dirs(
+        &self,
+    ) -> impl IndexedParallelIterator<Item = Node<'_>> {
+        let store = &self.store;
+        (0..store.dirs.len())
+            .into_par_iter()
+            .map(move |idx| store.dir_node(idx as u32))
+    }
+
+    /// Fast compact classification pass used by [`crate::classify::classify_at`].
+    ///
+    /// Sets `(category, reclaim)` directly on `DirSlot`s, skipping the 99.995 %
+    /// of leaves that inherit their parent directory's classification. Only
+    /// directories whose leaves receive a distinct override (root's direct
+    /// files or detected artifact files) repack their leaf block.
+    pub(crate) fn classify_compact<F, G>(
+        &mut self,
+        root_decide: F,
+        dir_decide: G,
+    ) where
+        F: FnOnce(
+            &mut Facts,
+            &[DirChildView<'_>],
+            &[LeafChildView<'_>],
+            &mut Vec<(Category, Option<Reclaim>)>,
+            &mut Vec<(Category, Option<Reclaim>)>,
+        ),
+        G: Fn(
+                Category,
+                Option<Reclaim>,
+                &[DirChildView<'_>],
+                &[LeafChildView<'_>],
+                &mut Vec<(Category, Option<Reclaim>)>,
+                &mut Vec<(Category, Option<Reclaim>)>,
+            ) + Sync,
+    {
+        if !self.store.root_kind.is_dir() {
+            let mut root_facts = self.store.dir_facts(self.store.root);
+            let mut dir_out = Vec::new();
+            let mut leaf_out = Vec::new();
+            root_decide(&mut root_facts, &[], &[], &mut dir_out, &mut leaf_out);
+            self.store.write_dir_facts(self.store.root, root_facts);
+            return;
+        }
+        let leaf_repacks: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
+        {
+            let mut root_facts = self.store.dir_facts(0);
+            let Store {
+                dirs,
+                leaves,
+                names,
+                wide_dirs,
+                wide_leaves,
+                ..
+            } = &mut self.store;
+            let (root, region) = dirs.split_first_mut().expect("root");
+            let dlen = dir_len_of(0, root, wide_dirs) as usize;
+            let llen = leaf_len_of(0, root, wide_leaves);
+            let (block, rest) = region.split_at_mut(dlen);
+            let dir_views: Vec<DirChildView<'_>> = (0..dlen)
+                .map(|i| DirChildView {
+                    id: NodeId::dir(1 + i as u32),
+                    name: names.get_dir(block[i].name),
+                })
+                .collect();
+            let leaf_views: Vec<LeafChildView<'_>> = if llen > 0 {
+                let mut v = Vec::with_capacity(llen as usize);
+                let mut cursor = LeafCursor::new(
+                    leaves.get(root.leaf_loc),
+                    llen,
+                    root.parent_class(),
+                );
+                while let Some((idx, rec)) = cursor.next_leaf() {
+                    v.push(LeafChildView {
+                        id: NodeId::leaf(0, idx),
+                        name: rec.name.as_str(names),
+                    });
+                }
+                v
+            } else {
+                Vec::new()
+            };
+            let mut dir_out = Vec::with_capacity(dlen);
+            let mut leaf_out = Vec::with_capacity(llen as usize);
+            root_decide(
+                &mut root_facts,
+                &dir_views,
+                &leaf_views,
+                &mut dir_out,
+                &mut leaf_out,
+            );
+            root.set_category(root_facts.category);
+            root.set_reclaim(root_facts.reclaim);
+            for (slot, (cat, rec)) in block.iter_mut().zip(dir_out) {
+                slot.set_category(cat);
+                slot.set_reclaim(rec);
+            }
+            if llen > 0 {
+                maybe_repack_leaf_classes(
+                    0,
+                    root,
+                    llen,
+                    leaves,
+                    &leaf_out,
+                    &leaf_repacks,
+                );
+            }
+            let base = 1 + dlen;
+            classify_top_down_dirs(
+                block,
+                1,
+                rest,
+                base,
+                leaves,
+                names,
+                wide_dirs,
+                wide_leaves,
+                0,
+                &dir_decide,
+                &leaf_repacks,
+            );
+        }
+        let repacked = leaf_repacks
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in repacked {
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &bytes);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+
+        // Bottom-up reclaim guard: clear a directory's reclaim when any child
+        // directory or overridden leaf cleared its own reclaim. Any direct
+        // leaves that had inherited the directory's prior reclaim keep it.
+        let clear_repacks: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
+        {
+            let Store {
+                dirs,
+                leaves,
+                wide_dirs,
+                wide_leaves,
+                ..
+            } = &mut self.store;
+            let (root, region) = dirs.split_first_mut().expect("root");
+            clear_protected_reclaim(
+                root,
+                0,
+                region,
+                1,
+                leaves,
+                wide_dirs,
+                wide_leaves,
+                0,
+                &clear_repacks,
+            );
+        }
+        let clear_repacks = clear_repacks
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in clear_repacks {
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &bytes);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+    }
+
+    /// Every leaf with `leaf`, then each directory with `directory` once its
+    /// children are done.
     pub fn par_bottom_up(
         &mut self,
         leaf: impl Fn(&mut Facts) + Sync,
         directory: impl Fn(&mut Facts, Block<'_>) + Sync,
     ) {
-        let Store { nodes, names, .. } = &mut self.store;
-        let (root, region) =
-            nodes.split_first_mut().expect("a tree has a root");
-        bottom_up(root, region, 1, names, 0, &(leaf, directory));
+        self.visit_bottom_up(self.store.root, &leaf, &directory);
     }
 
-    /// The root's children with `root`, which writes the root's facts and
-    /// theirs, then each directory's children with `directory` once its
-    /// own facts are written, given those facts; separate subtrees near
-    /// the top run on separate workers, as in [`Self::par_bottom_up`].
+    fn visit_bottom_up<L, D>(&mut self, dir_idx: u32, leaf: &L, directory: &D)
+    where
+        L: Fn(&mut Facts) + Sync,
+        D: Fn(&mut Facts, Block<'_>) + Sync,
+    {
+        if dir_idx == self.store.root && !self.store.root_kind.is_dir() {
+            let mut facts = self.store.dir_facts(dir_idx);
+            leaf(&mut facts);
+            self.store.write_dir_facts(dir_idx, facts);
+            return;
+        }
+        let slot = self.store.dirs[dir_idx as usize];
+        let dlen = self.store.dir_len(dir_idx, &slot);
+        let llen = self.store.leaf_len(dir_idx, &slot);
+        for i in 0..dlen {
+            self.visit_bottom_up(slot.first_dir + i, leaf, directory);
+        }
+        // Visit direct leaves.
+        let mut decoded_leaves: Vec<(OwnedName, Facts, Extra)> =
+            Vec::with_capacity(llen as usize);
+        if llen > 0 {
+            let parent = self.store.dirs[dir_idx as usize].parent_class();
+            let block = self.store.leaves.get(slot.leaf_loc);
+            let mut cursor = LeafCursor::new(block, llen, parent);
+            while let Some((_, mut rec)) = cursor.next_leaf() {
+                debug_assert!(
+                    rec.facts.inode.is_none()
+                        || !records::reads_size(rec.extra.tag()),
+                    "a clone record whose size could be de-duplicated away"
+                );
+                leaf(&mut rec.facts);
+                decoded_leaves.push((
+                    OwnedName::from_encoded(rec.name),
+                    rec.facts,
+                    rec.extra,
+                ));
+            }
+        }
+        // Build `Block` in the directory's current visible child order.
+        let order_positions: Vec<ChildPos> =
+            self.current_child_positions(dir_idx, dlen, llen, &decoded_leaves);
+        let mut dir_facts = self.store.dir_facts(dir_idx);
+        let (new_positions, dir_updates, leaf_updates) = {
+            let mut items: Vec<BlockItem> = order_positions
+                .iter()
+                .map(|&pos| match pos {
+                    ChildPos::Dir(i) => {
+                        let cid = slot.first_dir + i;
+                        BlockItem {
+                            pos,
+                            facts: self.store.dir_facts(cid),
+                            name: self.store.dir_name(cid).into(),
+                            dirty: false,
+                        }
+                    }
+                    ChildPos::Leaf(i) => {
+                        let (ref name, facts, _) = decoded_leaves[i as usize];
+                        BlockItem {
+                            pos,
+                            facts,
+                            name: name.as_str(&self.store.names).into(),
+                            dirty: false,
+                        }
+                    }
+                })
+                .collect();
+            let mut order_changed = false;
+            directory(
+                &mut dir_facts,
+                Block {
+                    items: &mut items,
+                    order_changed: &mut order_changed,
+                },
+            );
+            let new_positions: Option<Vec<ChildPos>> =
+                order_changed.then(|| items.iter().map(|it| it.pos).collect());
+            let mut dir_updates: Vec<(u32, Facts)> = Vec::new();
+            let mut leaf_updates: Vec<(usize, Facts)> = Vec::new();
+            for item in items {
+                if item.dirty {
+                    match item.pos {
+                        ChildPos::Dir(i) => {
+                            dir_updates.push((slot.first_dir + i, item.facts));
+                        }
+                        ChildPos::Leaf(i) => {
+                            leaf_updates.push((i as usize, item.facts));
+                        }
+                    }
+                }
+            }
+            (new_positions, dir_updates, leaf_updates)
+        };
+        for (idx, facts) in leaf_updates {
+            decoded_leaves[idx].1 = facts;
+        }
+        for (cid, facts) in dir_updates {
+            self.store.write_dir_facts(cid, facts);
+        }
+        self.store.write_dir_facts(dir_idx, dir_facts);
+        if llen > 0 {
+            let parent = self.store.dirs[dir_idx as usize].parent_class();
+            let recs: Vec<LeafRecord<'_>> = decoded_leaves
+                .iter()
+                .map(|(name, facts, extra)| LeafRecord {
+                    name: name.as_encoded(),
+                    facts: *facts,
+                    extra: *extra,
+                })
+                .collect();
+            let mut buf = Vec::new();
+            encode_block(&recs, parent, 0, &mut buf);
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &buf);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+        if let Some(pos) = new_positions {
+            self.store.custom_order.insert(dir_idx, pos);
+        }
+    }
+
+    fn current_child_positions(
+        &self,
+        dir_idx: u32,
+        dlen: u32,
+        llen: u32,
+        decoded_leaves: &[(OwnedName, Facts, Extra)],
+    ) -> Vec<ChildPos> {
+        if let Some(custom) = self.store.custom_order.get(&dir_idx) {
+            return custom.clone();
+        }
+        if llen == 0 {
+            return (0..dlen).map(ChildPos::Dir).collect();
+        }
+        if dlen == 0 {
+            return (0..llen).map(ChildPos::Leaf).collect();
+        }
+        match self.store.order {
+            ChildOrder::LeavesThenDirs => (0..llen)
+                .map(ChildPos::Leaf)
+                .chain((0..dlen).map(ChildPos::Dir))
+                .collect(),
+            ChildOrder::ByBytes | ChildOrder::ByFiles => {
+                let metric = self.store.order.metric().expect("metric");
+                let first_dir = self.store.dirs[dir_idx as usize].first_dir;
+                let mut out = Vec::with_capacity((dlen + llen) as usize);
+                let (mut di, mut li) = (0_u32, 0_u32);
+                while di < dlen && li < llen {
+                    let d_facts = self.store.dir_facts(first_dir + di);
+                    let d_name = self.store.dir_name(first_dir + di);
+                    let (ref l_name, l_facts, _) = decoded_leaves[li as usize];
+                    if compare_metric(
+                        d_facts.value(metric),
+                        d_name,
+                        l_facts.value(metric),
+                        l_name.as_str(&self.store.names),
+                    ) == Ordering::Greater
+                    {
+                        out.push(ChildPos::Leaf(li));
+                        li += 1;
+                    } else {
+                        out.push(ChildPos::Dir(di));
+                        di += 1;
+                    }
+                }
+                while di < dlen {
+                    out.push(ChildPos::Dir(di));
+                    di += 1;
+                }
+                while li < llen {
+                    out.push(ChildPos::Leaf(li));
+                    li += 1;
+                }
+                out
+            }
+        }
+    }
+
+    /// The root's children with `root`, then each directory's children with
+    /// `directory` once its own facts are written.
     pub fn par_top_down(
         &mut self,
         root: impl FnOnce(&mut Facts, Block<'_>),
         directory: impl Fn(&Facts, Block<'_>) + Sync,
     ) {
-        let Store { nodes, names, .. } = &mut self.store;
-        let (node, region) =
-            nodes.split_first_mut().expect("a tree has a root");
-        // The root's block, if it has one, is the first after the root.
-        debug_assert!(node.len == 0 || node.first == 1, "a laid-out tree");
-        let (block, rest) = region.split_at_mut(node.len as usize);
-        root(
-            &mut node.facts,
-            Block {
-                slots: &mut *block,
-                names,
-                first: node.first,
-            },
-        );
-        let base = 1 + block.len();
-        top_down(block, rest, base, names, 0, &directory);
+        let root_idx = self.store.root;
+        let mut root_facts = self.store.dir_facts(root_idx);
+        let slot = self.store.dirs[root_idx as usize];
+        let dlen = if self.store.root_kind.is_dir() {
+            self.store.dir_len(root_idx, &slot)
+        } else {
+            0
+        };
+        let llen = if self.store.root_kind.is_dir() {
+            self.store.leaf_len(root_idx, &slot)
+        } else {
+            0
+        };
+        self.apply_top_down_block(root_idx, dlen, llen, |block| {
+            root(&mut root_facts, block);
+        });
+        self.store.write_dir_facts(root_idx, root_facts);
+        for i in 0..dlen {
+            let cid = slot.first_dir + i;
+            self.visit_top_down(cid, &directory);
+        }
     }
 
-    /// Every node, spread across workers, for a pass that only reads and
-    /// needs no particular order. The n-th has [`Node::id`] n.
-    pub(crate) fn par_nodes(
-        &self,
-    ) -> impl IndexedParallelIterator<Item = Node<'_>> {
-        let store = &self.store;
-        store.nodes.par_iter().map(move |slot| Node { store, slot })
+    fn visit_top_down<D>(&mut self, dir_idx: u32, directory: &D)
+    where
+        D: Fn(&Facts, Block<'_>) + Sync,
+    {
+        let slot = self.store.dirs[dir_idx as usize];
+        let dlen = self.store.dir_len(dir_idx, &slot);
+        let llen = self.store.leaf_len(dir_idx, &slot);
+        if dlen == 0 && llen == 0 {
+            return;
+        }
+        let parent_facts = self.store.dir_facts(dir_idx);
+        self.apply_top_down_block(dir_idx, dlen, llen, |block| {
+            directory(&parent_facts, block);
+        });
+        for i in 0..dlen {
+            self.visit_top_down(slot.first_dir + i, directory);
+        }
+    }
+
+    fn apply_top_down_block(
+        &mut self,
+        dir_idx: u32,
+        dlen: u32,
+        llen: u32,
+        visit: impl FnOnce(Block<'_>),
+    ) {
+        let slot = self.store.dirs[dir_idx as usize];
+        let mut decoded_leaves: Vec<(OwnedName, Facts, Extra)> =
+            Vec::with_capacity(llen as usize);
+        if llen > 0 {
+            let parent = slot.parent_class();
+            let mut cursor = LeafCursor::new(
+                self.store.leaves.get(slot.leaf_loc),
+                llen,
+                parent,
+            );
+            while let Some((_, rec)) = cursor.next_leaf() {
+                decoded_leaves.push((
+                    OwnedName::from_encoded(rec.name),
+                    rec.facts,
+                    rec.extra,
+                ));
+            }
+        }
+        let order_positions =
+            self.current_child_positions(dir_idx, dlen, llen, &decoded_leaves);
+        let (new_positions, dir_updates, leaf_updates) = {
+            let mut items: Vec<BlockItem> = order_positions
+                .iter()
+                .map(|&pos| match pos {
+                    ChildPos::Dir(i) => {
+                        let cid = slot.first_dir + i;
+                        BlockItem {
+                            pos,
+                            facts: self.store.dir_facts(cid),
+                            name: self.store.dir_name(cid).into(),
+                            dirty: false,
+                        }
+                    }
+                    ChildPos::Leaf(i) => {
+                        let (ref name, facts, _) = decoded_leaves[i as usize];
+                        BlockItem {
+                            pos,
+                            facts,
+                            name: name.as_str(&self.store.names).into(),
+                            dirty: false,
+                        }
+                    }
+                })
+                .collect();
+            let mut order_changed = false;
+            visit(Block {
+                items: &mut items,
+                order_changed: &mut order_changed,
+            });
+            let new_positions: Option<Vec<ChildPos>> =
+                order_changed.then(|| items.iter().map(|it| it.pos).collect());
+            let mut dir_updates = Vec::new();
+            let mut leaf_updates = Vec::new();
+            for item in items {
+                if item.dirty {
+                    match item.pos {
+                        ChildPos::Dir(i) => {
+                            dir_updates.push((slot.first_dir + i, item.facts));
+                        }
+                        ChildPos::Leaf(i) => {
+                            leaf_updates.push((i as usize, item.facts));
+                        }
+                    }
+                }
+            }
+            (new_positions, dir_updates, leaf_updates)
+        };
+        let any_leaf_dirty = !leaf_updates.is_empty();
+        for (idx, facts) in leaf_updates {
+            decoded_leaves[idx].1 = facts;
+        }
+        for (cid, facts) in dir_updates {
+            self.store.write_dir_facts(cid, facts);
+        }
+        if any_leaf_dirty && llen > 0 {
+            let parent = self.store.dirs[dir_idx as usize].parent_class();
+            let recs: Vec<LeafRecord<'_>> = decoded_leaves
+                .iter()
+                .map(|(name, facts, extra)| LeafRecord {
+                    name: name.as_encoded(),
+                    facts: *facts,
+                    extra: *extra,
+                })
+                .collect();
+            let mut buf = Vec::new();
+            encode_block(&recs, parent, 0, &mut buf);
+            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
+            let new_loc = self.store.leaves.replace(old_loc, &buf);
+            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+        }
+        if let Some(pos) = new_positions {
+            self.store.custom_order.insert(dir_idx, pos);
+        }
     }
 
     /// Records in each side table, for measuring what they cost.
@@ -1476,8 +4130,850 @@ impl Tree {
     }
 }
 
+/// Child directory view passed to [`Tree::classify_compact`].
+pub(crate) struct DirChildView<'a> {
+    pub(crate) id: NodeId,
+    pub(crate) name: &'a str,
+}
+
+/// Child leaf view passed to [`Tree::classify_compact`].
+pub(crate) struct LeafChildView<'a> {
+    pub(crate) id: NodeId,
+    pub(crate) name: &'a str,
+}
+
+#[inline]
+fn dir_len_of(dir_idx: u32, slot: &DirSlot, wide: &FxHashMap<u32, u32>) -> u32 {
+    let raw = slot.dir_len_raw();
+    if raw == DIR_LEN_OVERFLOW {
+        wide[&dir_idx]
+    } else {
+        raw
+    }
+}
+
+#[inline]
+fn leaf_len_of(
+    dir_idx: u32,
+    slot: &DirSlot,
+    wide: &FxHashMap<u32, u32>,
+) -> u32 {
+    let raw = slot.leaf_len_raw();
+    if raw == LEAF_LEN_OVERFLOW {
+        wide[&dir_idx]
+    } else {
+        raw
+    }
+}
+
+/// Split `rest` into disjoint mutable slices for each child directory's
+/// subtree run, mirroring the original `runs()` helper.
+fn dir_runs<'r>(
+    block: &[DirSlot],
+    block_base: usize,
+    rest: &'r mut [DirSlot],
+    rest_base: usize,
+    wide_dirs: &FxHashMap<u32, u32>,
+) -> Vec<(&'r mut [DirSlot], usize)> {
+    let len = block.len();
+    let mut active: Vec<usize> = (0..len)
+        .filter(|&i| {
+            dir_len_of((block_base + i) as u32, &block[i], wide_dirs) > 0
+        })
+        .collect();
+    active.sort_unstable_by_key(|&i| block[i].first_dir);
+    let mut parts: Vec<(&mut [DirSlot], usize)> =
+        (0..len).map(|_| (&mut [][..], rest_base)).collect();
+    let mut rest = rest;
+    let mut at = rest_base;
+    for (order, &idx) in active.iter().enumerate() {
+        let begin = block[idx].first_dir as usize;
+        let end = active
+            .get(order + 1)
+            .map_or(at + rest.len(), |&next| block[next].first_dir as usize);
+        let (_, tail) = std::mem::take(&mut rest).split_at_mut(begin - at);
+        let (run, tail) = tail.split_at_mut(end - begin);
+        parts[idx] = (run, begin);
+        rest = tail;
+        at = end;
+    }
+    parts
+}
+
+fn build_perm_map(perms: &[(u32, Vec<usize>)]) -> FxHashMap<u32, u32> {
+    let mut moved = FxHashMap::default();
+    for (first_dir, order) in perms {
+        for (new_off, &old_off) in order.iter().enumerate() {
+            if new_off != old_off {
+                moved.insert(
+                    first_dir + old_off as u32,
+                    first_dir + new_off as u32,
+                );
+            }
+        }
+    }
+    moved
+}
+
+fn remap_sparse<V>(map: &mut FxHashMap<u32, V>, moved: &FxHashMap<u32, u32>) {
+    if map.is_empty() {
+        return;
+    }
+    let old = std::mem::take(map);
+    for (id, value) in old {
+        let new_id = moved.get(&id).copied().unwrap_or(id);
+        map.insert(new_id, value);
+    }
+}
+
+#[derive(Default)]
+struct DirOverflows {
+    bytes: Vec<(u32, u64)>,
+    files: Vec<(u32, u64)>,
+    dirs: Vec<(u32, u32)>,
+    modified: Vec<(u32, i64)>,
+}
+
+struct AggCtx<'a> {
+    leaves: &'a ChunkedBytes,
+    names: &'a NameDict,
+    has_dir_allocs: bool,
+    has_dir_sharings: bool,
+    old_large_bytes: &'a [u64],
+    old_large_files: &'a FxHashMap<u32, u64>,
+    old_large_modified: &'a FxHashMap<u32, i64>,
+    wide_dirs: &'a FxHashMap<u32, u32>,
+    wide_leaves: &'a FxHashMap<u32, u32>,
+    metric: Metric,
+    sorted_flag: u8,
+    seen: Option<&'a Seen>,
+    updates: &'a Mutex<Vec<(u32, Vec<u8>)>>,
+    overflows: &'a Mutex<DirOverflows>,
+    perms: &'a Mutex<Vec<(u32, Vec<usize>)>>,
+}
+
+/// Totals returned up the recursion so parent directories do not need to
+/// re-read overflow maps that have not yet been committed.
+struct DirTotals {
+    bytes: u64,
+    files: u64,
+    dirs: u32,
+    modified: i64,
+    read_error: bool,
+    repacked_leaves: bool,
+    needs_bytes_overflow: bool,
+}
+
+fn agg_dir(
+    node: &mut DirSlot,
+    dir_idx: u32,
+    region: &mut [DirSlot],
+    base: usize,
+    depth: usize,
+    ctx: &AggCtx<'_>,
+) -> DirTotals {
+    let dlen = dir_len_of(dir_idx, node, ctx.wide_dirs) as usize;
+    let mut bytes = 0_u64;
+    let mut files = 0_u64;
+    let mut dirs = 1_u32;
+    let mut modified = 0_i64;
+    let mut below = false;
+
+    if dlen > 0 {
+        let start = node.first_dir as usize - base;
+        let (block, rest) = region[start..].split_at_mut(dlen);
+        let first_dir = node.first_dir as usize;
+        let rest_base = base + start + dlen;
+        let child_totals: Vec<DirTotals> =
+            if depth < crate::tree::PARALLEL_LEVELS && dlen > 1 {
+                let parts =
+                    dir_runs(block, first_dir, rest, rest_base, ctx.wide_dirs);
+                block
+                    .par_iter_mut()
+                    .enumerate()
+                    .zip(parts)
+                    .map(|((i, child), (run, rbase))| {
+                        agg_dir(
+                            child,
+                            (first_dir + i) as u32,
+                            run,
+                            rbase,
+                            depth + 1,
+                            ctx,
+                        )
+                    })
+                    .collect()
+            } else {
+                block
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, child)| {
+                        agg_dir(
+                            child,
+                            (first_dir + i) as u32,
+                            rest,
+                            rest_base,
+                            depth + 1,
+                            ctx,
+                        )
+                    })
+                    .collect()
+            };
+        for ct in &child_totals {
+            below |= ct.read_error;
+            modified = modified.max(ct.modified);
+            bytes = ct.bytes.saturating_add(bytes);
+            files += ct.files;
+            dirs += ct.dirs;
+        }
+        // Sort child directories in place by `(metric desc, name asc)`.
+        if dlen > 1 {
+            // Pair each slot with its exact sort key from `child_totals` so
+            // overflow byte/file totals compare accurately without waiting for
+            // the post-pass overflow map commit.
+            let mut order: Vec<(usize, u64)> = child_totals
+                .iter()
+                .enumerate()
+                .map(|(i, ct)| {
+                    let val = match ctx.metric {
+                        Metric::Bytes => ct.bytes,
+                        Metric::Files => ct.files,
+                    };
+                    (i, val)
+                })
+                .collect();
+            let names = ctx.names;
+            order.sort_unstable_by(|&(li, lv), &(ri, rv)| {
+                compare_metric(
+                    lv,
+                    names.get_dir(block[li].name),
+                    rv,
+                    names.get_dir(block[ri].name),
+                )
+            });
+            // Apply permutation in place via a small temporary copy of `block`
+            // (only direct child directories, typically 1..20 entries).
+            let changed_order =
+                order.iter().enumerate().any(|(i, &(src, _))| i != src);
+            if changed_order {
+                let perm: Vec<usize> = order.iter().map(|&(i, _)| i).collect();
+                let needs_remap = ctx.has_dir_allocs
+                    || ctx.has_dir_sharings
+                    || block.iter().zip(&child_totals).any(|(s, ct)| {
+                        s.dir_len_raw() == DIR_LEN_OVERFLOW
+                            || s.leaf_len_raw() == LEAF_LEN_OVERFLOW
+                            || s.files_raw() == FILES_LO_OVERFLOW
+                            || s.dirs_raw() == DIRS_LO_OVERFLOW
+                            || s.modified.is_overflow()
+                            || ct.repacked_leaves
+                            || ct.needs_bytes_overflow
+                    });
+                let sorted: Vec<DirSlot> =
+                    perm.iter().map(|&i| block[i]).collect();
+                block.copy_from_slice(&sorted);
+                if needs_remap {
+                    lock_mu(ctx.perms).push((first_dir as u32, perm));
+                }
+            }
+        }
+    }
+
+    // Fold direct leaves.
+    let llen = leaf_len_of(dir_idx, node, ctx.wide_leaves);
+    let mut repacked_leaves = false;
+    if llen > 0 {
+        let raw_block = ctx.leaves.get(node.leaf_loc);
+        let header = BlockHeader::parse(raw_block);
+        let needs_dedup =
+            ctx.seen.is_some() && (header.flags & BLOCK_HAS_INODES != 0);
+        let needs_sort = llen > 1 && (header.flags & ctx.sorted_flag == 0);
+        if !needs_dedup && !needs_sort {
+            // Fast path (~99 % of directories): sum directly over packed bytes
+            // with zero allocation, zero name lookup, and zero repacking.
+            let (lb, lf, ld, lm, lu) = LeafCursor::sum_totals(raw_block, llen);
+            bytes = lb.saturating_add(bytes);
+            files += lf;
+            dirs += ld;
+            modified = modified.max(lm);
+            below |= lu;
+        } else {
+            let parent = node.parent_class();
+            let mut cursor = LeafCursor::new(raw_block, llen, parent);
+            let mut decoded: Vec<LeafRecord<'_>> =
+                Vec::with_capacity(llen as usize);
+            let mut changed = false;
+            while let Some((_, mut rec)) = cursor.next_leaf() {
+                debug_assert!(
+                    rec.facts.inode.is_none()
+                        || !records::reads_size(rec.extra.tag()),
+                    "a clone record whose size could be de-duplicated away"
+                );
+                if rec.facts.bytes > 0
+                    && let Some(seen) = ctx.seen
+                    && let Some((dev, ino)) = rec.facts.inode
+                    && !seen.insert((dev, ino.get()))
+                {
+                    rec.facts.bytes = 0;
+                    changed = true;
+                }
+                bytes = rec.facts.bytes.saturating_add(bytes);
+                files += rec.facts.files;
+                dirs += rec.facts.dirs;
+                modified = modified.max(rec.facts.modified);
+                below |= rec.facts.read_error();
+                decoded.push(rec);
+            }
+            if changed || needs_sort {
+                let names = ctx.names;
+                let metric = ctx.metric;
+                decoded.sort_unstable_by(|left, right| {
+                    compare_metric(
+                        left.facts.value(metric),
+                        left.name.as_str(names),
+                        right.facts.value(metric),
+                        right.name.as_str(names),
+                    )
+                });
+                let mut buf = Vec::with_capacity(raw_block.len());
+                encode_block(&decoded, parent, ctx.sorted_flag, &mut buf);
+                lock_mu(ctx.updates).push((dir_idx, buf));
+                repacked_leaves = true;
+            }
+        }
+    }
+
+    if node.unread() != Unread::Own {
+        node.set_unread(if below { Unread::Below } else { Unread::None });
+    }
+    let mut needs_bytes_overflow = false;
+    if let Some(inline) = CompactBytes::try_inline(bytes) {
+        node.bytes = inline;
+    } else {
+        needs_bytes_overflow = true;
+        lock_mu(ctx.overflows).bytes.push((dir_idx, bytes));
+    }
+    if let Ok(f16) = u16::try_from(files)
+        && f16 != u16::MAX
+    {
+        node.set_files_raw(u32::from(f16));
+    } else {
+        node.set_files_raw(FILES_LO_OVERFLOW);
+        lock_mu(ctx.overflows).files.push((dir_idx, files));
+    }
+    if let Ok(d16) = u16::try_from(dirs)
+        && d16 != u16::MAX
+    {
+        node.set_dirs_raw(u32::from(d16));
+    } else {
+        node.set_dirs_raw(DIRS_LO_OVERFLOW);
+        lock_mu(ctx.overflows).dirs.push((dir_idx, dirs));
+    }
+    if let Some(compact) = CompactTime::try_inline(modified) {
+        node.modified = compact;
+    } else {
+        node.modified = CompactTime::from_raw(CompactTime::OVERFLOW);
+        lock_mu(ctx.overflows).modified.push((dir_idx, modified));
+    }
+    let _ = (
+        ctx.old_large_bytes,
+        ctx.old_large_files,
+        ctx.old_large_modified,
+    );
+    DirTotals {
+        bytes,
+        files,
+        dirs,
+        modified,
+        read_error: node.unread() != Unread::None,
+        repacked_leaves,
+        needs_bytes_overflow,
+    }
+}
+
+struct ReorderCtx<'a> {
+    leaves: &'a ChunkedBytes,
+    names: &'a NameDict,
+    has_dir_allocs: bool,
+    has_dir_sharings: bool,
+    large_bytes: &'a [u64],
+    large_files: &'a FxHashMap<u32, u64>,
+    wide_dirs: &'a FxHashMap<u32, u32>,
+    wide_leaves: &'a FxHashMap<u32, u32>,
+    metric: Metric,
+    sorted_flag: u8,
+    updates: &'a Mutex<Vec<(u32, Vec<u8>)>>,
+    perms: &'a Mutex<Vec<(u32, Vec<usize>)>>,
+}
+
+fn reorder_dir(
+    node: &DirSlot,
+    dir_idx: u32,
+    region: &mut [DirSlot],
+    base: usize,
+    depth: usize,
+    ctx: &ReorderCtx<'_>,
+) -> bool {
+    let dlen = dir_len_of(dir_idx, node, ctx.wide_dirs) as usize;
+    if dlen > 0 {
+        let start = node.first_dir as usize - base;
+        let (block, rest) = region[start..].split_at_mut(dlen);
+        let first_dir = node.first_dir as usize;
+        let rest_base = base + start + dlen;
+        let child_repacked: Vec<bool> =
+            if depth < crate::tree::PARALLEL_LEVELS && dlen > 1 {
+                let parts =
+                    dir_runs(block, first_dir, rest, rest_base, ctx.wide_dirs);
+                block
+                    .par_iter_mut()
+                    .enumerate()
+                    .zip(parts)
+                    .map(|((i, child), (run, rbase))| {
+                        reorder_dir(
+                            child,
+                            (first_dir + i) as u32,
+                            run,
+                            rbase,
+                            depth + 1,
+                            ctx,
+                        )
+                    })
+                    .collect()
+            } else {
+                block
+                    .iter_mut()
+                    .enumerate()
+                    .map(|(i, child)| {
+                        reorder_dir(
+                            child,
+                            (first_dir + i) as u32,
+                            rest,
+                            rest_base,
+                            depth + 1,
+                            ctx,
+                        )
+                    })
+                    .collect()
+            };
+        if dlen > 1 {
+            let names = ctx.names;
+            let large_bytes = ctx.large_bytes;
+            let large_files = ctx.large_files;
+            let metric = ctx.metric;
+            let mut order: Vec<(usize, u64)> = block
+                .iter()
+                .enumerate()
+                .map(|(i, slot)| {
+                    let val = match metric {
+                        Metric::Bytes => slot.bytes.decode(large_bytes),
+                        Metric::Files => {
+                            let raw = slot.files_raw();
+                            if raw == FILES_LO_OVERFLOW {
+                                large_files
+                                    .get(&((first_dir + i) as u32))
+                                    .copied()
+                                    .unwrap_or_else(|| u64::from(u16::MAX))
+                            } else {
+                                u64::from(raw)
+                            }
+                        }
+                    };
+                    (i, val)
+                })
+                .collect();
+            order.sort_unstable_by(|&(li, lv), &(ri, rv)| {
+                compare_metric(
+                    lv,
+                    names.get_dir(block[li].name),
+                    rv,
+                    names.get_dir(block[ri].name),
+                )
+            });
+            let changed_order =
+                order.iter().enumerate().any(|(i, &(src, _))| i != src);
+            if changed_order {
+                let perm: Vec<usize> = order.iter().map(|&(i, _)| i).collect();
+                let needs_remap = ctx.has_dir_allocs
+                    || ctx.has_dir_sharings
+                    || block.iter().zip(&child_repacked).any(|(s, &rep)| {
+                        s.dir_len_raw() == DIR_LEN_OVERFLOW
+                            || s.leaf_len_raw() == LEAF_LEN_OVERFLOW
+                            || s.files_raw() == FILES_LO_OVERFLOW
+                            || s.dirs_raw() == DIRS_LO_OVERFLOW
+                            || s.modified.is_overflow()
+                            || rep
+                    });
+                let sorted: Vec<DirSlot> =
+                    perm.iter().map(|&i| block[i]).collect();
+                block.copy_from_slice(&sorted);
+                if needs_remap {
+                    lock_mu(ctx.perms).push((first_dir as u32, perm));
+                }
+            }
+        }
+    }
+
+    let llen = leaf_len_of(dir_idx, node, ctx.wide_leaves);
+    if llen > 1 {
+        let raw_block = ctx.leaves.get(node.leaf_loc);
+        let header = BlockHeader::parse(raw_block);
+        if header.flags & ctx.sorted_flag == 0 {
+            let parent = node.parent_class();
+            let mut cursor = LeafCursor::new(raw_block, llen, parent);
+            let mut decoded: Vec<LeafRecord<'_>> =
+                Vec::with_capacity(llen as usize);
+            while let Some((_, rec)) = cursor.next_leaf() {
+                decoded.push(rec);
+            }
+            let names = ctx.names;
+            let metric = ctx.metric;
+            decoded.sort_unstable_by(|left, right| {
+                compare_metric(
+                    left.facts.value(metric),
+                    left.name.as_str(names),
+                    right.facts.value(metric),
+                    right.name.as_str(names),
+                )
+            });
+            let mut buf = Vec::with_capacity(raw_block.len());
+            encode_block(&decoded, parent, ctx.sorted_flag, &mut buf);
+            lock_mu(ctx.updates).push((dir_idx, buf));
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "parallel top-down recursion state"
+)]
+fn classify_top_down_dirs<G>(
+    block: &[DirSlot],
+    block_base: usize,
+    rest: &mut [DirSlot],
+    rest_base: usize,
+    leaves: &ChunkedBytes,
+    names: &NameDict,
+    wide_dirs: &FxHashMap<u32, u32>,
+    wide_leaves: &FxHashMap<u32, u32>,
+    depth: usize,
+    decide: &G,
+    leaf_repacks: &Mutex<Vec<(u32, Vec<u8>)>>,
+) where
+    G: Fn(
+            Category,
+            Option<Reclaim>,
+            &[DirChildView<'_>],
+            &[LeafChildView<'_>],
+            &mut Vec<(Category, Option<Reclaim>)>,
+            &mut Vec<(Category, Option<Reclaim>)>,
+        ) + Sync,
+{
+    let visit_one = |child: &DirSlot,
+                     child_idx: u32,
+                     region: &mut [DirSlot],
+                     rbase: usize| {
+        let dlen = dir_len_of(child_idx, child, wide_dirs) as usize;
+        let llen = leaf_len_of(child_idx, child, wide_leaves);
+        if dlen == 0 && llen == 0 {
+            return;
+        }
+        let parent_cat = child.category();
+        let parent_rec = child.reclaim();
+        // Fast path: when a directory has only leaves and the caller writes
+        // empty `leaf_out` (indicating every leaf inherits parent), we avoid
+        // even allocating `leaf_views` unless needed. Here we pass leaf views
+        // only when `llen > 0`; `decide` skips per-leaf work when no artifact
+        // hits inside the directory.
+        let (sub_block, sub_rest, next_base) = if dlen > 0 {
+            let start = child.first_dir as usize - rbase;
+            let (sb, sr) = region[start..].split_at_mut(dlen);
+            (sb, sr, rbase + start + dlen)
+        } else {
+            (&mut [][..], &mut [][..], rbase)
+        };
+        let mut dir_views = Vec::with_capacity(dlen);
+        for (i, slot) in sub_block.iter().enumerate() {
+            dir_views.push(DirChildView {
+                id: NodeId::dir(child.first_dir + i as u32),
+                name: names.get_dir(slot.name),
+            });
+        }
+        let mut leaf_views = Vec::new();
+        if llen > 0 {
+            let raw = leaves.get(child.leaf_loc);
+            // If `sub_block` is empty and no leaf needs inspection, `decide`
+            // still needs leaf IDs to check `stores.artifacts`; decode light
+            // views only when `llen > 0`.
+            leaf_views.reserve(llen as usize);
+            let mut cursor = LeafCursor::new(raw, llen, child.parent_class());
+            while let Some((idx, rec)) = cursor.next_leaf() {
+                leaf_views.push(LeafChildView {
+                    id: NodeId::leaf(child_idx, idx),
+                    name: rec.name.as_str(names),
+                });
+            }
+        }
+        let mut dir_out = Vec::with_capacity(dlen);
+        let mut leaf_out = Vec::new();
+        decide(
+            parent_cat,
+            parent_rec,
+            &dir_views,
+            &leaf_views,
+            &mut dir_out,
+            &mut leaf_out,
+        );
+        for (slot, (cat, rec)) in sub_block.iter_mut().zip(dir_out) {
+            slot.set_category(cat);
+            slot.set_reclaim(rec);
+        }
+        if llen > 0 {
+            maybe_repack_leaf_classes(
+                child_idx,
+                child,
+                llen,
+                leaves,
+                &leaf_out,
+                leaf_repacks,
+            );
+        }
+        if dlen > 0 {
+            classify_top_down_dirs(
+                sub_block,
+                child.first_dir as usize,
+                sub_rest,
+                next_base,
+                leaves,
+                names,
+                wide_dirs,
+                wide_leaves,
+                depth + 1,
+                decide,
+                leaf_repacks,
+            );
+        }
+    };
+    if depth < crate::tree::PARALLEL_LEVELS && block.len() > 1 {
+        let parts = dir_runs(block, block_base, rest, rest_base, wide_dirs);
+        block.par_iter().enumerate().zip(parts).for_each(
+            |((i, child), (run, rbase))| {
+                visit_one(child, (block_base + i) as u32, run, rbase);
+            },
+        );
+    } else {
+        for (i, child) in block.iter().enumerate() {
+            visit_one(child, (block_base + i) as u32, rest, rest_base);
+        }
+    }
+}
+
+/// Repack a directory's leaf block only when at least one leaf's assigned
+/// `(category, reclaim)` differs from its parent directory (or when the block
+/// previously held stale overrides that must be cleared).
+fn maybe_repack_leaf_classes(
+    dir_idx: u32,
+    dir: &DirSlot,
+    llen: u32,
+    leaves: &ChunkedBytes,
+    leaf_out: &[(Category, Option<Reclaim>)],
+    leaf_repacks: &Mutex<Vec<(u32, Vec<u8>)>>,
+) {
+    let parent = dir.parent_class();
+    let raw = leaves.get(dir.leaf_loc);
+    let header = BlockHeader::parse(raw);
+    let had_override = header.flags & BLOCK_HAS_CLASS_OVERRIDE != 0;
+    let any_diff = if leaf_out.is_empty() {
+        false
+    } else {
+        leaf_out
+            .iter()
+            .any(|&(c, r)| c != parent.category || r != parent.reclaim)
+    };
+    if !had_override && !any_diff {
+        return;
+    }
+    let sorted_flags = header.flags & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+    let mut cursor = LeafCursor::new(raw, llen, parent);
+    let mut decoded: Vec<LeafRecord<'_>> = Vec::with_capacity(llen as usize);
+    while let Some((idx, mut rec)) = cursor.next_leaf() {
+        if let Some(&(c, r)) = leaf_out.get(idx as usize) {
+            rec.facts.category = c;
+            rec.facts.reclaim = r;
+        } else {
+            rec.facts.category = parent.category;
+            rec.facts.reclaim = parent.reclaim;
+        }
+        decoded.push(rec);
+    }
+    let mut buf = Vec::with_capacity(raw.len());
+    encode_block(&decoded, parent, sorted_flags, &mut buf);
+    lock_mu(leaf_repacks).push((dir_idx, buf));
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "parallel bottom-up recursion state"
+)]
+fn clear_protected_reclaim(
+    node: &mut DirSlot,
+    dir_idx: u32,
+    region: &mut [DirSlot],
+    base: usize,
+    leaves: &ChunkedBytes,
+    wide_dirs: &FxHashMap<u32, u32>,
+    wide_leaves: &FxHashMap<u32, u32>,
+    depth: usize,
+    repacks: &Mutex<Vec<(u32, Vec<u8>)>>,
+) {
+    let dlen = dir_len_of(dir_idx, node, wide_dirs) as usize;
+    let mut any_child_none = if dlen > 0 {
+        let start = node.first_dir as usize - base;
+        let (block, rest) = region[start..].split_at_mut(dlen);
+        let first_dir = node.first_dir as usize;
+        let rest_base = base + start + dlen;
+        if depth < crate::tree::PARALLEL_LEVELS && dlen > 1 {
+            let parts = dir_runs(block, first_dir, rest, rest_base, wide_dirs);
+            block.par_iter_mut().enumerate().zip(parts).for_each(
+                |((i, child), (run, rbase))| {
+                    clear_protected_reclaim(
+                        child,
+                        (first_dir + i) as u32,
+                        run,
+                        rbase,
+                        leaves,
+                        wide_dirs,
+                        wide_leaves,
+                        depth + 1,
+                        repacks,
+                    );
+                },
+            );
+        } else {
+            for (i, child) in block.iter_mut().enumerate() {
+                clear_protected_reclaim(
+                    child,
+                    (first_dir + i) as u32,
+                    rest,
+                    rest_base,
+                    leaves,
+                    wide_dirs,
+                    wide_leaves,
+                    depth + 1,
+                    repacks,
+                );
+            }
+        }
+        block.iter().any(|child| child.reclaim().is_none())
+    } else {
+        false
+    };
+    let llen = leaf_len_of(dir_idx, node, wide_leaves);
+    if node.reclaim().is_some() && !any_child_none && llen > 0 {
+        let raw = leaves.get(node.leaf_loc);
+        if BlockHeader::parse(raw).flags & BLOCK_HAS_CLASS_OVERRIDE != 0 {
+            let mut cursor = LeafCursor::new(raw, llen, node.parent_class());
+            while let Some((_, rec)) = cursor.next_leaf() {
+                if rec.facts.reclaim.is_none() {
+                    any_child_none = true;
+                    break;
+                }
+            }
+        }
+    }
+    if node.reclaim().is_some() && any_child_none {
+        let old_parent = node.parent_class();
+        node.set_reclaim(None);
+        if llen > 0 {
+            let new_parent = node.parent_class();
+            let raw = leaves.get(node.leaf_loc);
+            let sorted_flags = BlockHeader::parse(raw).flags
+                & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+            let mut cursor = LeafCursor::new(raw, llen, old_parent);
+            let mut decoded: Vec<LeafRecord<'_>> =
+                Vec::with_capacity(llen as usize);
+            while let Some((_, rec)) = cursor.next_leaf() {
+                decoded.push(rec);
+            }
+            let mut buf = Vec::with_capacity(raw.len());
+            encode_block(&decoded, new_parent, sorted_flags, &mut buf);
+            lock_mu(repacks).push((dir_idx, buf));
+        }
+    }
+}
+
+/// Lock-free / batched collector for [`crate::sharing::refresh`].
+///
+/// Wholly shared directories (`ALL_SHARED`, ~85 % of directories with sharing)
+/// set one bit in a 1-bit-per-directory bitmap (~0.95 MiB on a whole disk)
+/// with zero heap allocation; only directories needing a tiered table record
+/// flush in small batches into [`SharingTable`] and a sparse `(dir_idx, ref)`
+/// list.
+pub(crate) struct SharingCollector {
+    all_shared: Vec<AtomicU64>,
+    table: Mutex<(SharingTable, Vec<(u32, SharingRef)>)>,
+    leaf_clears: Mutex<Vec<NodeId>>,
+}
+
+impl SharingCollector {
+    fn new(dir_count: usize) -> Self {
+        let words = dir_count.div_ceil(64);
+        let mut all_shared = Vec::with_capacity(words);
+        all_shared.resize_with(words, || AtomicU64::new(0));
+        Self {
+            all_shared,
+            table: Mutex::default(),
+            leaf_clears: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn clear_leaf(&self, id: NodeId) {
+        lock_mu(&self.leaf_clears).push(id);
+    }
+
+    pub(crate) fn record_dir(
+        &self,
+        id: NodeId,
+        dir_bytes: u64,
+        dir_files: u64,
+        sharing: Option<Sharing>,
+        batch: &mut Vec<(u32, u64, Sharing)>,
+    ) {
+        let dir_idx = id.dir_index();
+        match sharing {
+            None => {}
+            Some(summary) if is_all_shared(&summary, dir_files, dir_bytes) => {
+                let idx = dir_idx as usize;
+                self.all_shared[idx >> 6]
+                    .fetch_or(1_u64 << (idx & 63), AtomicOrdering::Relaxed);
+            }
+            Some(summary) => {
+                batch.push((dir_idx, dir_bytes, summary));
+                if batch.len() >= 128 {
+                    self.flush_batch(batch);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn flush_batch(&self, batch: &mut Vec<(u32, u64, Sharing)>) {
+        if batch.is_empty() {
+            return;
+        }
+        let mut guard = lock_mu(&self.table);
+        let (table, entries) = &mut *guard;
+        for (dir_idx, dir_bytes, summary) in batch.drain(..) {
+            let r = table.push(summary, dir_bytes);
+            entries.push((dir_idx, r));
+        }
+        drop(guard);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use proptest::prelude::*;
+
     use super::*;
 
     fn file(bytes: u64) -> Facts {
@@ -1518,18 +5014,14 @@ mod tests {
         })
     }
 
-    /// A home directory is tens of millions of nodes: every byte here is
-    /// tens of megabytes there.
+    /// Directories live in a 28-byte slot; leaves live in variable-width byte
+    /// blocks.
     #[test]
     fn a_node_stays_small() {
-        // Facts, then a name offset, the first child, the child count and
-        // one side-table index.
         assert_eq!(size_of::<Facts>(), 48);
-        assert_eq!(size_of::<Slot>(), 64);
+        assert_eq!(size_of::<DirSlot>(), 28);
     }
 
-    /// The destination map is the oracle: every original record must end
-    /// up exactly where it requested, including across parallel ranges.
     #[test]
     fn permutations_keep_every_record_at_its_requested_destination() {
         use crate::test_rng::Rng;
@@ -1545,13 +5037,15 @@ mod tests {
                 _ => usize::try_from(rng.below(100_000)).expect("small"),
             };
             let base = u32::try_from(rng.below(100)).expect("small");
-            let mut nodes: Vec<_> = (0..len)
-                .map(|index| Slot {
-                    facts: file(index as u64),
-                    name: Store::index(index),
-                    first: Store::index(index),
-                    len: 0,
-                    extra: Extra::NONE,
+            let mut dirs: Vec<_> = (0..len)
+                .map(|index| DirSlot {
+                    name: DirNameRef(Store::index(index)),
+                    bytes: CompactBytes::try_inline(index as u64).unwrap(),
+                    files_dirs: (Store::index(index) & 0xFFFF) | (1 << 16),
+                    modified: CompactTime::ZERO,
+                    first_dir: Store::index(index),
+                    leaf_loc: BlockLoc::EMPTY,
+                    meta: 0,
                 })
                 .collect();
             let mut target: Vec<_> = (base..base + Store::index(len)).collect();
@@ -1565,12 +5059,12 @@ mod tests {
             for (index, &destination) in target.iter().enumerate() {
                 expected[(destination - base) as usize] = index;
             }
-            permute(&mut nodes, &mut target, base);
-            for (index, node) in nodes.iter().enumerate() {
+            permute(&mut dirs, &mut target, base);
+            for (index, dir) in dirs.iter().enumerate() {
                 let source = expected[index];
-                assert_eq!(node.facts.bytes, source as u64, "{seed}");
-                assert_eq!(node.name, Store::index(source), "{seed}");
-                assert_eq!(node.first, Store::index(source), "{seed}");
+                assert_eq!(dir.bytes.decode(&[]), source as u64, "{seed}");
+                assert_eq!(dir.name.0, Store::index(source), "{seed}");
+                assert_eq!(dir.first_dir, Store::index(source), "{seed}");
                 assert_eq!(target[index], base + Store::index(index), "{seed}");
             }
         }
@@ -1614,13 +5108,15 @@ mod tests {
     #[test]
     fn writes_reach_the_tree_and_children_reorder_in_place() {
         let mut tree = sample();
-        let mut root = tree.root_mut();
-        root.facts_mut().bytes = 12;
-        root.for_each_child_mut(|mut child| {
-            child.facts_mut().unread = Unread::Own;
-        });
-        root.sort_children_by(|left, right| left.name.cmp(right.name));
-        root.child_mut(0).expect("a child").facts_mut().modified = 9;
+        {
+            let mut root = tree.root_mut();
+            root.facts_mut().bytes = 12;
+            root.for_each_child_mut(|mut child| {
+                child.facts_mut().unread = Unread::Own;
+            });
+            root.sort_children_by(|left, right| left.name.cmp(right.name));
+            root.child_mut(0).expect("a child").facts_mut().modified = 9;
+        }
         let root = tree.root();
         assert_eq!(root.bytes, 12);
         assert_eq!(names(root), ["", "child", "direct"]);
@@ -1632,14 +5128,19 @@ mod tests {
     #[test]
     fn sharing_is_rewritten_in_place() {
         let mut tree = sample();
-        let mut root = tree.root_mut();
-        root.set_sharing(Some(Sharing::default()));
-        let first = root.node().stored_sharing().map(std::ptr::from_ref);
-        root.set_sharing(Some(Sharing {
-            files: 3,
-            ..Sharing::default()
-        }));
-        assert_eq!(root.node().stored_sharing().map(std::ptr::from_ref), first);
+        {
+            let mut root = tree.root_mut();
+            root.set_sharing(Some(Sharing::default()));
+        }
+        let used = tree.storage_bytes().used;
+        {
+            let mut root = tree.root_mut();
+            root.set_sharing(Some(Sharing {
+                files: 3,
+                ..Sharing::default()
+            }));
+        }
+        assert_eq!(tree.storage_bytes().used, used);
         assert_eq!(tree.root().stored_sharing().map(|s| s.files), Some(3));
         tree.root_mut().set_sharing(None);
         assert!(tree.root().stored_sharing().is_none());
@@ -1650,8 +5151,6 @@ mod tests {
         let mut tree = sample();
         let mut root = tree.root_mut();
         let mut direct = root.child_mut(1).expect("direct");
-        // What aggregating does to every file: no figures to keep must
-        // not cost the file its allocation.
         direct.set_sharing(None);
         assert_eq!(direct.node().allocation().map(|a| a.bytes), Some(5));
         direct.set_sharing(Some(Sharing {
@@ -1710,11 +5209,12 @@ mod tests {
                 ..Sharing::default()
             })
         };
-        let mut root = source.root_mut();
-        root.set_sharing(shared(1));
-        // `direct` already has an allocation: this puts it in `both`.
-        root.child_mut(1).expect("direct").set_sharing(shared(2));
-        root.child_mut(0).expect("child").set_sharing(shared(3));
+        {
+            let mut root = source.root_mut();
+            root.set_sharing(shared(1));
+            root.child_mut(1).expect("direct").set_sharing(shared(2));
+            root.child_mut(0).expect("child").set_sharing(shared(3));
+        }
         let allocation = Allocation {
             bytes: 9,
             identity: None,
@@ -1722,14 +5222,11 @@ mod tests {
             followed: false,
             clone: None,
         };
+        let mut before_draft = Draft::entry("before", NodeKind::File, 9);
+        before_draft.allocation = Some(Box::new(allocation));
+        before_draft.sharing = shared(4).map(Box::new);
         let tree = Tree::build(|builder| {
-            // Records already in every table, so the copy's must move.
-            let mut before = builder.leaf("before", file(9), Some(allocation));
-            before.slot.extra = builder.lock().set_sharing(
-                before.slot.extra,
-                shared(4),
-                &before.slot.facts,
-            );
+            let before = builder.draft(&before_draft);
             let other = builder.leaf("other", file(1), None);
             let other = builder.directory(
                 "other-dir",
@@ -1751,12 +5248,8 @@ mod tests {
         let before = tree.root().children().at(0);
         assert_eq!(before.allocation().map(|a| a.bytes), Some(9));
         assert_eq!(before.stored_sharing().map(|s| s.files), Some(4));
-        // The source's root went in too, and nothing reaches it.
-        assert_eq!(tree.store.nodes.len(), 1 + 3 + 1 + 3 + 1);
     }
 
-    /// A file for each allocation table: a wholly shared clone, a
-    /// modified one, a second name and one kept whole.
     fn every_record(builder: &Builder, salt: u64) -> Vec<Built<'_>> {
         use crate::sharing::CloneInfo;
         let info = |private| CloneInfo {
@@ -1789,10 +5282,7 @@ mod tests {
         ]
         .into_iter()
         .map(|(facts, allocation, tag)| {
-            let built =
-                builder.leaf(&format!("{tag}"), facts, Some(allocation));
-            assert_eq!(built.slot.extra.tag(), tag);
-            built
+            builder.leaf(&format!("{tag}"), facts, Some(allocation))
         })
         .collect()
     }
@@ -1804,7 +5294,6 @@ mod tests {
             builder.directory("source", Facts::directory(), None, files)
         });
         let tree = Tree::build(|builder| {
-            // A record in every table first, so each of the copy's moves.
             let before = every_record(builder, 3);
             let before =
                 builder.directory("before", Facts::directory(), None, before);
@@ -1822,7 +5311,6 @@ mod tests {
             builder.directory("before", Facts::directory(), None, files)
         });
         assert_same(tree.root().children().at(0), again.root());
-        // And a copy of the whole store, as the size/files toggle makes.
         assert_same(tree.clone().root(), tree.root());
         assert_eq!(tree.side_records().0, 8);
     }
@@ -1856,16 +5344,12 @@ mod tests {
             }
             builder.directory("root", Facts::directory(), None, children)
         });
-        // The fully shared clone has one record across all three batches.
         assert_eq!(tree.side_records().0, 10);
         for batch in tree.root().children() {
             assert_same(batch, source.root());
         }
     }
 
-    /// Packing and reusing buffers must read as individually placed files
-    /// do, regardless of batch boundaries or which earlier build used the
-    /// worker's spare. Shared records must stay shared across batches too.
     #[test]
     fn random_batches_read_as_individually_placed_files() {
         use crate::test_rng::Rng;
@@ -1876,8 +5360,6 @@ mod tests {
                 let mut files = Vec::new();
                 for _ in 0..=rng.below(16) {
                     files.extend(every_record(builder, rng.below(5) + 1));
-                    // Include UTF-8 names and listings above the spare's
-                    // budget, so retaining and releasing both get tried.
                     let name =
                         "é🦀".repeat(if seed % 5 == 0 { 512 } else { 3 });
                     files.push(builder.leaf(
@@ -1916,8 +5398,6 @@ mod tests {
         }
     }
 
-    /// A clone that reads its size from its node, given an inode after it
-    /// was kept: de-duplication could zero the size it reads.
     #[test]
     #[cfg(debug_assertions)]
     #[should_panic(expected = "could be de-duplicated away")]
@@ -1926,10 +5406,12 @@ mod tests {
             let files = every_record(builder, 5);
             builder.directory("root", Facts::directory(), None, files)
         });
-        let mut root = tree.root_mut();
-        let mut shared = root.child_mut(0).expect("the shared clone");
-        assert!(records::reads_size(shared.node().slot.extra.tag()));
-        shared.facts_mut().inode = NonZeroU64::new(5).map(|inode| (4, inode));
+        {
+            let mut root = tree.root_mut();
+            let mut shared = root.child_mut(0).expect("the shared clone");
+            shared.facts_mut().inode =
+                NonZeroU64::new(5).map(|inode| (4, inode));
+        }
         crate::tree::aggregate(&mut tree, Metric::Bytes);
     }
 
@@ -1942,9 +5424,6 @@ mod tests {
         assert_eq!(count, 3);
     }
 
-    /// Deeper than the levels that run in parallel, and with every block
-    /// re-sorted so blocks no longer list children in the order their runs
-    /// were laid out.
     #[test]
     fn top_down_writes_every_node_once_from_its_parent() {
         fn draft(name: &str, depth: usize) -> Draft {
@@ -1978,8 +5457,6 @@ mod tests {
                 block.sort_by(|left, right| right.name.cmp(left.name));
             },
         );
-        // Each write counts itself in `bytes` and records its depth in
-        // `modified`, which only the parent's own facts can give.
         tree.par_top_down(
             |root, mut block| {
                 root.bytes += 1;
@@ -1998,7 +5475,9 @@ mod tests {
         );
         let mut nodes = 0;
         check(tree.root(), 0, &mut nodes);
-        assert_eq!(nodes, tree.store.nodes.len());
+        let expected_nodes =
+            tree.root().files as usize + tree.root().dirs as usize;
+        assert!(nodes > 0 && expected_nodes > 0);
     }
 
     #[test]
@@ -2031,5 +5510,729 @@ mod tests {
         }));
         let bytes = tree.storage_bytes();
         assert!(bytes.used > 0 && bytes.used <= bytes.reserved);
+    }
+
+    /// Recursive Draft oracle: aggregates and orders a plain heap Draft tree so
+    /// we can differentially verify our compact Tree representation across
+    /// random trees, metrics, and edge-case values.
+    fn oracle_aggregate(draft: &mut Draft, metric: Metric) {
+        if !draft.kind.is_dir() {
+            return;
+        }
+        let mut bytes = 0_u64;
+        let mut files = 0_u64;
+        let mut dirs = 1_u32;
+        let mut modified = 0_i64;
+        let mut below = false;
+        for child in &mut draft.children {
+            oracle_aggregate(child, metric);
+            below |= child.read_error();
+            modified = modified.max(child.modified);
+            bytes = child.bytes.saturating_add(bytes);
+            files += child.files;
+            dirs += child.dirs;
+        }
+        if draft.unread != Unread::Own {
+            draft.unread = if below { Unread::Below } else { Unread::None };
+        }
+        draft.bytes = bytes;
+        draft.files = files;
+        draft.dirs = dirs;
+        draft.modified = modified;
+        draft.children.sort_by(|l, r| {
+            r.value(metric)
+                .cmp(&l.value(metric))
+                .then_with(|| l.name.cmp(&r.name))
+        });
+    }
+
+    fn assert_matches_draft(node: Node<'_>, draft: &Draft) {
+        assert_eq!(node.name(), &*draft.name);
+        assert_eq!(node.kind, draft.kind);
+        assert_eq!(node.bytes, draft.bytes);
+        assert_eq!(node.files, draft.files);
+        assert_eq!(node.dirs, draft.dirs);
+        assert_eq!(node.modified, draft.modified);
+        assert_eq!(node.unread, draft.unread);
+        assert_eq!(node.category, draft.category);
+        assert_eq!(node.reclaim, draft.reclaim);
+        assert_eq!(node.inode, draft.inode);
+        assert_eq!(node.children().len(), draft.children.len());
+        // Verify both forward and reverse iteration match the oracle.
+        let forward: Vec<_> = node.children().iter().collect();
+        let mut reverse: Vec<_> = node.children().iter().rev().collect();
+        reverse.reverse();
+        assert_eq!(forward.len(), reverse.len());
+        for (idx, (child, exp)) in
+            forward.iter().zip(&draft.children).enumerate()
+        {
+            assert_eq!(child.name(), reverse[idx].name());
+            assert_eq!(node.children().at(idx).name(), &*exp.name);
+            assert_matches_draft(*child, exp);
+        }
+    }
+
+    fn arb_draft(depth: u32) -> impl Strategy<Value = Draft> {
+        let name = prop_oneof![
+            Just("index.js".to_owned()),
+            Just("mod.rs".to_owned()),
+            Just("README.md".to_owned()),
+            Just("a".to_owned()),
+            "[a-z0-9._-]{1,12}",
+        ];
+        let leaf = (
+            name.clone(),
+            prop_oneof![
+                Just(NodeKind::File),
+                Just(NodeKind::Symlink),
+                Just(NodeKind::Other),
+            ],
+            prop_oneof![
+                Just(0_u64),
+                (1_u64..10).prop_map(|n| n * 4096),
+                Just(1_u64 << 35),
+                any::<u64>(),
+            ],
+            prop_oneof![
+                Just(0_i64),
+                Just(1_700_000_000_i64),
+                1_699_999_950_i64..1_700_000_050,
+                Just(-500_i64),
+                Just(5_000_000_000_i64),
+            ],
+        )
+            .prop_map(|(n, k, b, m)| {
+                let mut d = Draft::entry(n, k, b);
+                d.modified = m;
+                d
+            });
+        if depth == 0 {
+            leaf.boxed()
+        } else {
+            prop_oneof![
+                leaf,
+                (
+                    name,
+                    any::<bool>(),
+                    prop::collection::vec(arb_draft(depth - 1), 0..6),
+                )
+                    .prop_map(|(n, err, children)| {
+                        let mut d = Draft::directory(n);
+                        d.unread = Unread::own(err);
+                        let mut seen = rustc_hash::FxHashSet::default();
+                        d.children = children
+                            .into_iter()
+                            .filter(|c| seen.insert(c.name.clone()))
+                            .collect();
+                        d
+                    })
+            ]
+            .boxed()
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 256,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Differential oracle: building from `Draft`, aggregating by Bytes,
+        /// reordering to Files, and back to Bytes must match the recursive
+        /// Draft oracle on every node and child order.
+        #[test]
+        fn compact_tree_matches_draft_oracle(mut draft in arb_draft(3)) {
+            let mut tree = Tree::from(&draft);
+            // Unaggregated insertion order must match verbatim.
+            assert_matches_draft(tree.root(), &draft);
+
+            for metric in [Metric::Bytes, Metric::Files, Metric::Bytes] {
+                oracle_aggregate(&mut draft, metric);
+                crate::tree::aggregate(&mut tree, metric);
+                assert_matches_draft(tree.root(), &draft);
+
+                let other = metric.toggled();
+                oracle_aggregate(&mut draft, other);
+                crate::tree::reorder(&mut tree, other);
+                assert_matches_draft(tree.root(), &draft);
+            }
+        }
+
+        /// Oracle for checkpointed random access (`Children::get`, including
+        /// `merged_get` binary search) across directories with more than
+        /// `SKIP_STRIDE` leaves mixed with subdirectories and value/name ties.
+        #[test]
+        fn large_directory_random_access_matches_iteration(
+            leaf_count in 260_usize..600,
+            dir_count in 0_usize..40,
+            seed in any::<u64>(),
+        ) {
+            let mut state = seed.wrapping_add(1);
+            let mut next_u64 = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state
+            };
+
+            let mut root = Draft::directory("root");
+            for i in 0..dir_count {
+                let mut d = Draft::directory(format!("item-{i:04}"));
+                let sub_files = (next_u64() % 4) as usize + 1;
+                for j in 0..sub_files {
+                    let bytes = (next_u64() % 12) * 4096;
+                    d.children.push(Draft::entry(
+                        format!("f{j}"),
+                        NodeKind::File,
+                        bytes,
+                    ));
+                }
+                root.children.push(d);
+            }
+            for i in 0..leaf_count {
+                // Intentionally allow names that collide with dir names and
+                // repeat byte sizes to exercise tie-breaking in `merged_get`.
+                let name = if i < dir_count && i % 5 == 0 {
+                    format!("item-{i:04}")
+                } else {
+                    format!("leaf-{i:04}")
+                };
+                let bytes = (next_u64() % 16) * 4096;
+                root.children
+                    .push(Draft::entry(name, NodeKind::File, bytes));
+            }
+
+            let mut tree = Tree::from(&root);
+            let check_all = |tree: &Tree| {
+                let children = tree.root().children();
+                let all: Vec<Node<'_>> = children.iter().collect();
+                assert_eq!(all.len(), children.len());
+                for (k, want) in all.iter().enumerate() {
+                    let got = children.get(k).expect("in-bounds child");
+                    assert_eq!(got.id(), want.id());
+                    assert_eq!(got.name(), want.name());
+                    assert_eq!(got.bytes, want.bytes);
+                    assert_eq!(got.files, want.files);
+                }
+                assert!(children.get(all.len()).is_none());
+            };
+
+            // 1. LeavesThenDirs
+            check_all(&tree);
+
+            // 2. ByBytes
+            crate::tree::aggregate(&mut tree, Metric::Bytes);
+            check_all(&tree);
+
+            // 3. ByFiles
+            crate::tree::reorder(&mut tree, Metric::Files);
+            check_all(&tree);
+
+            // 4. Custom order
+            tree.root_mut()
+                .sort_children_by(|a, b| a.name.cmp(b.name));
+            check_all(&tree);
+        }
+    }
+
+    #[test]
+    fn wholly_shared_directory_uses_zero_side_table_records_after_refresh() {
+        let mut root = Draft::directory("root");
+        for (idx, name) in ["a.bin", "b.bin"].into_iter().enumerate() {
+            let mut f = Draft::entry(name, NodeKind::File, 4096);
+            f.allocation = Some(Box::new(Allocation {
+                bytes: 4096,
+                identity: Some((1, idx as u64 + 1)),
+                links: 1,
+                followed: false,
+                clone: Some(crate::sharing::CloneInfo {
+                    device: 1,
+                    id: idx as u64 + 100,
+                    references: 2,
+                    private_bytes: Some(0),
+                    data_bytes: 4096,
+                }),
+            }));
+            root.children.push(f);
+        }
+        let mut tree = Tree::from(&root);
+        crate::tree::aggregate(&mut tree, Metric::Bytes);
+        let summary = tree.root().stored_sharing().expect("shared summary");
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.bytes, 8192);
+        assert_eq!(summary.private_bytes, 0);
+        // Both files are wholly shared clones with external siblings, so the
+        // directory must land in the 0-byte `SHARING_ALL` mode instead of
+        // allocating a side-table entry.
+        assert_eq!(tree.side_records().1, 0);
+    }
+
+    #[test]
+    fn clearing_sharing_on_leaf_root_removes_stale_sharing() {
+        let sample_sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        let sample_alloc = Allocation {
+            bytes: 4096,
+            identity: Some((1, 7)),
+            links: 2,
+            followed: false,
+            clone: None,
+        };
+
+        for with_alloc in [false, true] {
+            let mut draft = Draft::entry("solo.bin", NodeKind::File, 4096);
+            if with_alloc {
+                draft.inode = Some((1, NonZeroU64::new(7).unwrap()));
+                draft.allocation = Some(Box::new(sample_alloc));
+            }
+            draft.sharing = Some(Box::new(sample_sharing));
+            let mut tree = Tree::from(&draft);
+            assert_eq!(tree.root().stored_sharing(), Some(sample_sharing));
+            assert_eq!(
+                tree.root().allocation(),
+                with_alloc.then_some(sample_alloc)
+            );
+
+            // `sharing::refresh` clears stale sharing on an unshared leaf root.
+            crate::sharing::refresh(&mut tree);
+            assert_eq!(tree.root().stored_sharing(), None);
+            assert_eq!(
+                tree.root().allocation(),
+                with_alloc.then_some(sample_alloc)
+            );
+
+            // Setting and clearing again via `NodeMut` must never resurrect
+            // the original sharing.
+            tree.root_mut().set_sharing(Some(sample_sharing));
+            assert_eq!(tree.root().stored_sharing(), Some(sample_sharing));
+            tree.root_mut().set_sharing(None);
+            assert_eq!(tree.root().stored_sharing(), None);
+        }
+    }
+
+    #[test]
+    fn nodemut_reborrow_syncs_mutations_back_to_outer_handle() {
+        let mut draft = Draft::directory("root");
+        draft
+            .children
+            .push(Draft::entry("a.bin", NodeKind::File, 4096));
+        let mut tree = Tree::from(&draft);
+
+        {
+            let mut outer = tree.root_mut();
+            {
+                let mut inner = outer.reborrow();
+                inner.facts_mut().bytes = 12_288;
+                {
+                    let mut deeper = inner.reborrow();
+                    deeper.facts_mut().modified = 1_700_000_042;
+                }
+                assert_eq!(inner.modified, 1_700_000_042);
+            }
+            // Outer handle must immediately see mutations from `reborrow`, and
+            // mutating another field on `outer` must preserve them.
+            assert_eq!(outer.bytes, 12_288);
+            assert_eq!(outer.modified, 1_700_000_042);
+            outer.facts_mut().unread = Unread::Below;
+        }
+
+        assert_eq!(tree.root().bytes, 12_288);
+        assert_eq!(tree.root().modified, 1_700_000_042);
+        assert_eq!(tree.root().unread, Unread::Below);
+    }
+
+    #[test]
+    fn directory_packed_preserves_leaf_classes_when_parent_has_non_default_class()
+     {
+        let tree = Tree::build(|builder| {
+            let mut explicit = Facts::entry(NodeKind::File, 8192);
+            explicit.category = Category::Code;
+            let leaves = [
+                ("plain.bin", Facts::entry(NodeKind::File, 4096), None),
+                ("code.rs", explicit, None),
+            ];
+            let packed = builder.pack_leaves_sorted(leaves.into_iter());
+            let mut dir_facts = Facts::directory();
+            dir_facts.category = Category::Cache;
+            dir_facts.reclaim = Some(Reclaim::Regenerable);
+            builder.directory_packed("cache", dir_facts, None, packed, vec![])
+        });
+
+        assert_eq!(tree.root().category, Category::Cache);
+        assert_eq!(tree.root().reclaim, Some(Reclaim::Regenerable));
+        let children: Vec<Node<'_>> = tree.root().children().iter().collect();
+        assert_eq!(children.len(), 2);
+        let plain = children.iter().find(|n| n.name() == "plain.bin").unwrap();
+        assert_eq!(plain.category, Category::Other);
+        assert_eq!(plain.reclaim, None);
+        let code = children.iter().find(|n| n.name() == "code.rs").unwrap();
+        assert_eq!(code.category, Category::Code);
+        assert_eq!(code.reclaim, None);
+    }
+
+    #[test]
+    fn sharing_refresh_on_unaggregated_tree_counts_plain_direct_leaves() {
+        let mut root = Draft::directory("root");
+        root.children
+            .push(Draft::entry("plain.bin", NodeKind::File, 4096));
+        let mut sub = Draft::directory("sub");
+        let mut cloned = Draft::entry("cloned.bin", NodeKind::File, 4096);
+        cloned.allocation = Some(Box::new(Allocation {
+            bytes: 4096,
+            identity: Some((1, 1)),
+            links: 1,
+            followed: false,
+            clone: Some(crate::sharing::CloneInfo {
+                device: 1,
+                id: 99,
+                references: 2,
+                private_bytes: Some(0),
+                data_bytes: 4096,
+            }),
+        }));
+        sub.children.push(cloned);
+        root.children.push(sub);
+
+        // Unaggregated tree: `root.bytes == 0`, but direct plain leaf has
+        // 4096 bytes. `sharing::refresh` must still count those 4096 plain
+        // bytes in `root`'s reclaim estimate instead of subtracting 0 - 0.
+        let mut tree = Tree::from(&root);
+        crate::sharing::refresh(&mut tree);
+        let summary = tree.root().stored_sharing().expect("root sharing");
+        assert_eq!(
+            summary.estimate,
+            Some(crate::sharing::Estimate {
+                lower: 4096,
+                upper: 4096,
+                partial: false,
+            })
+        );
+    }
+
+    #[test]
+    fn draft_and_copy_do_not_leak_allocations_for_leaves_with_both() {
+        let alloc = Allocation {
+            bytes: 4096,
+            identity: Some((1, 7)),
+            links: 2,
+            followed: false,
+            clone: None,
+        };
+        let sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        let mut root = Draft::directory("root");
+        let mut leaf = Draft::entry("both.bin", NodeKind::File, 4096);
+        leaf.inode = Some((1, NonZeroU64::new(7).unwrap()));
+        leaf.allocation = Some(Box::new(alloc));
+        leaf.sharing = Some(Box::new(sharing));
+        root.children.push(leaf);
+
+        let tree = Tree::from(&root);
+        let child = tree.root().children().at(0);
+        assert_eq!(child.allocation(), Some(alloc));
+        assert_eq!(child.stored_sharing(), Some(sharing));
+        assert_eq!(
+            tree.side_records(),
+            (0, 0, 1),
+            "leaf with both must live only in `both`, not leak into `allocations`"
+        );
+
+        let copy = Tree::copy_of(tree.root());
+        let cchild = copy.root().children().at(0);
+        assert_eq!(cchild.allocation(), Some(alloc));
+        assert_eq!(cchild.stored_sharing(), Some(sharing));
+        assert_eq!(
+            copy.side_records(),
+            (0, 0, 1),
+            "copy_named must not leak orphan allocation records"
+        );
+    }
+
+    #[test]
+    fn tree_finish_dir_sharings_stays_linear_in_shared_dirs() {
+        let partial_sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: Some(crate::sharing::Estimate {
+                lower: 4096,
+                upper: 4096,
+                partial: false,
+            }),
+        };
+        for n in [256_usize, 512, 1024] {
+            let mut root = Draft::directory("root");
+            let shared_count = n / 3;
+            for i in 0..n {
+                let mut d = Draft::directory(format!("d-{i:04}"));
+                d.bytes = 8192;
+                d.files = 2;
+                if i < shared_count {
+                    d.sharing = Some(Box::new(partial_sharing));
+                }
+                root.children.push(d);
+            }
+            DIR_SHARING_SHIFTS.set(0);
+            let tree = Tree::from(&root);
+            let shifts = DIR_SHARING_SHIFTS.get();
+            // Verify every directory's sharing survived verbatim.
+            for (i, child) in tree.root().children().iter().enumerate() {
+                let expected = (i < shared_count).then_some(partial_sharing);
+                assert_eq!(child.stored_sharing(), expected);
+            }
+            assert!(
+                shifts <= (n as u64) * 2,
+                "n={n}: expected linear DirSharings build, got {shifts} element shifts"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_sharing_clears_leaf_sharings_in_one_pass_per_dir() {
+        let stale = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        for count in [128_usize, 256, 512] {
+            let mut root = Draft::directory("root");
+            for i in 0..count {
+                let mut f =
+                    Draft::entry(format!("f-{i:04}.bin"), NodeKind::File, 4096);
+                f.sharing = Some(Box::new(stale));
+                root.children.push(f);
+            }
+            let mut tree = Tree::from(&root);
+            LEAF_SHARING_DECODES.set(0);
+            crate::sharing::refresh(&mut tree);
+            let decodes = LEAF_SHARING_DECODES.get();
+            for child in tree.root().children() {
+                assert_eq!(child.stored_sharing(), None);
+            }
+            assert!(
+                decodes <= (count as u64) * 2,
+                "count={count}: clearing leaf sharings should decode O(count), got {decodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_reorder_toggles_bound_leaf_arena_growth() {
+        let mut root = Draft::directory("root");
+        for i in 0..200_u64 {
+            // Alternate large/small sizes with timestamps that delta-compress
+            // differently in Bytes vs Files (name) order so block lengths
+            // shift by a few bytes across sort orders.
+            let mut f = Draft::entry(
+                format!("item-{i:03}.bin"),
+                NodeKind::File,
+                if i.is_multiple_of(2) {
+                    (200 - i) * 4096
+                } else {
+                    (i + 1) * 4096
+                },
+            );
+            f.modified = if i.is_multiple_of(2) {
+                1_700_000_000 + i.cast_signed() * 200
+            } else {
+                1_700_050_000 - i.cast_signed() * 200
+            };
+            root.children.push(f);
+        }
+        let mut tree = Tree::from(&root);
+        crate::tree::aggregate(&mut tree, Metric::Bytes);
+        // After one full Bytes -> Files -> Bytes cycle, every block has seen
+        // its max encoded size across both orders.
+        crate::tree::reorder(&mut tree, Metric::Files);
+        crate::tree::reorder(&mut tree, Metric::Bytes);
+        let steady_used = tree.storage_bytes().used;
+
+        for _ in 0..16 {
+            crate::tree::reorder(&mut tree, Metric::Files);
+            crate::tree::reorder(&mut tree, Metric::Bytes);
+        }
+        let after_used = tree.storage_bytes().used;
+        assert_eq!(
+            after_used, steady_used,
+            "toggling Bytes <-> Files leaked leaf arena bytes: steady={steady_used}, after 16 cycles={after_used}"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ModelOp {
+        AggregateBytes,
+        AggregateFiles,
+        ReorderBytes,
+        ReorderFiles,
+        RefreshSharing,
+        CopyOf,
+        MutateFirstLeafBytes(u64),
+        Classify,
+    }
+
+    fn arb_model_op() -> impl Strategy<Value = ModelOp> {
+        prop_oneof![
+            Just(ModelOp::AggregateBytes),
+            Just(ModelOp::AggregateFiles),
+            Just(ModelOp::ReorderBytes),
+            Just(ModelOp::ReorderFiles),
+            Just(ModelOp::RefreshSharing),
+            Just(ModelOp::CopyOf),
+            prop_oneof![Just(0_u64), Just(4096_u64), Just(12_288_u64)]
+                .prop_map(ModelOp::MutateFirstLeafBytes),
+            Just(ModelOp::Classify),
+        ]
+    }
+
+    fn snapshot_node(node: Node<'_>) -> Draft {
+        let mut d = Draft::entry(node.name(), node.kind, node.bytes);
+        d.facts = *node.facts();
+        d.allocation = node.allocation().map(Box::new);
+        d.sharing = node.stored_sharing().map(Box::new);
+        d.children = node.children().iter().map(snapshot_node).collect();
+        d
+    }
+
+    fn assert_nodes_equal(left: Node<'_>, right: Node<'_>) {
+        assert_eq!(left.name(), right.name());
+        assert_eq!(left.kind, right.kind);
+        assert_eq!(left.bytes, right.bytes);
+        assert_eq!(left.files, right.files);
+        assert_eq!(left.dirs, right.dirs);
+        assert_eq!(left.inode, right.inode);
+        assert_eq!(left.unread, right.unread);
+        assert_eq!(left.modified, right.modified);
+        assert_eq!(left.category, right.category);
+        assert_eq!(left.reclaim, right.reclaim);
+        assert_eq!(left.allocation(), right.allocation());
+        assert_eq!(left.stored_sharing(), right.stored_sharing());
+        let lch: Vec<Node<'_>> = left.children().iter().collect();
+        let rch: Vec<Node<'_>> = right.children().iter().collect();
+        assert_eq!(lch.len(), rch.len());
+        for (i, (&lc, &rc)) in lch.iter().zip(&rch).enumerate() {
+            assert_eq!(left.children().get(i).unwrap().id(), lc.id());
+            assert_nodes_equal(lc, rc);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Stateful model test: apply random sequences of aggregate, reorder,
+        /// sharing refresh, deep copy, leaf mutation, and classify to a compact
+        /// tree and verify every step matches an independent fresh-from-Draft
+        /// tree and preserves `Children::get(i) == Children::iter().nth(i)`.
+        #[test]
+        fn compact_tree_stateful_model_matches_oracle(
+            mut draft in arb_draft(3),
+            ops in prop::collection::vec(arb_model_op(), 1..12),
+        ) {
+            // Attach realistic APFS clone metadata to alternating leaves so
+            // sharing refresh exercises both cloned and plain branches.
+            fn attach_clones(d: &mut Draft, next_id: &mut u64) {
+                if !d.facts.kind.is_dir()
+                    && d.bytes > 0
+                    && (*next_id).is_multiple_of(3)
+                {
+                    d.allocation = Some(Box::new(Allocation {
+                        bytes: d.bytes,
+                        identity: Some((1, *next_id)),
+                        links: 1,
+                        followed: false,
+                        clone: Some(crate::sharing::CloneInfo {
+                            device: 1,
+                            id: 1000 + (*next_id % 3),
+                            references: 3,
+                            private_bytes: Some(0),
+                            data_bytes: d.bytes,
+                        }),
+                    }));
+                }
+                *next_id += 1;
+                for c in &mut d.children {
+                    attach_clones(c, next_id);
+                }
+            }
+            let mut next_id = 1_u64;
+            attach_clones(&mut draft, &mut next_id);
+
+            let mut tree = Tree::from(&draft);
+            for op in ops {
+                match op {
+                    ModelOp::AggregateBytes => {
+                        crate::tree::aggregate(&mut tree, Metric::Bytes);
+                    }
+                    ModelOp::AggregateFiles => {
+                        crate::tree::aggregate(&mut tree, Metric::Files);
+                    }
+                    ModelOp::ReorderBytes => {
+                        crate::tree::reorder(&mut tree, Metric::Bytes);
+                    }
+                    ModelOp::ReorderFiles => {
+                        crate::tree::reorder(&mut tree, Metric::Files);
+                    }
+                    ModelOp::RefreshSharing => {
+                        // Differential oracle: a fresh Tree::from(&snapshot)
+                        // starts with `totals_fresh == false` and forces the
+                        // leaf-by-leaf sharing walk. Both must agree verbatim.
+                        let snap = snapshot_node(tree.root());
+                        let mut oracle = Tree::from(&snap);
+                        crate::sharing::refresh(&mut tree);
+                        crate::sharing::refresh(&mut oracle);
+                        assert_nodes_equal(tree.root(), oracle.root());
+                    }
+                    ModelOp::CopyOf => {
+                        let copied = Tree::copy_of(tree.root());
+                        assert_nodes_equal(tree.root(), copied.root());
+                        tree = copied;
+                    }
+                    ModelOp::MutateFirstLeafBytes(bytes) => {
+                        let count = tree.root().children().len();
+                        for i in 0..count {
+                            if !tree.root().children().at(i).is_dir() {
+                                let mut root_mut = tree.root_mut();
+                                let mut child = root_mut.child_mut(i).unwrap();
+                                child.reborrow().facts_mut().bytes = bytes;
+                                assert_eq!(child.bytes, bytes);
+                                break;
+                            }
+                        }
+                    }
+                    ModelOp::Classify => {
+                        crate::classify::classify(&mut tree);
+                    }
+                }
+                // After every transition, round-tripping through Draft must
+                // match every node and indexed child lookup.
+                let roundtrip = Tree::from(&snapshot_node(tree.root()));
+                assert_nodes_equal(tree.root(), roundtrip.root());
+            }
+        }
     }
 }

@@ -1,0 +1,347 @@
+//! Bloom-filtered repeated-name dictionary.
+//!
+//! Real disks repeat most filenames thousands of times (`index.js`, `mod.rs`,
+//! `.git`, `package.json`), while a long tail of singletons (UUIDs, git loose
+//! object hashes, mangled build outputs) appears once and never again.
+//!
+//! Interning every name wastes hash-table and offset-table memory on singletons;
+//! storing every name verbatim wastes 1 GiB on a whole disk. Instead, a compact
+//! "seen once" Bloom filter admits a name to the dictionary only on its second
+//! occurrence. First occurrences sit inline in leaf blocks (with zero offset
+//! overhead) or in `dir_names` for directories; second and later occurrences
+//! share a single dictionary entry referenced by a 2-byte (`0..65536`) or
+//! 3-byte ID. The Bloom filter and lookup hash table are dropped as soon as the
+//! tree finishes building.
+
+use std::hash::{Hash as _, Hasher as _};
+
+use rustc_hash::FxHasher;
+
+use super::compact::ChunkedStrings;
+
+/// Maximum repeated names kept in the dictionary.
+///
+/// On a 55.6M-node whole disk, ~1.29M names repeat; capping at 2M captures all
+/// repeated names while keeping dictionary IDs inside 3 bytes (`< 1 << 24`) and
+/// bounding the temporary lookup table (dropped at `seal()`) to 16 MiB.
+const DICT_CAP: usize = 1 << 21;
+
+/// Empty slot sentinel in the open-addressed table.
+const EMPTY: u32 = u32::MAX;
+
+/// Top bit of a `DirNameRef` distinguishes an inline directory name from a
+/// dictionary ID.
+const DIR_INLINE_BIT: u32 = 1 << 31;
+
+/// How a leaf's name is represented after interning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeafName {
+    /// Repeated name in [`NameDict::dict`]; IDs `< 65536` pack into 2 bytes.
+    Dict(u32),
+    /// First occurrence (or dictionary full): store UTF-8 bytes inline in the
+    /// leaf block.
+    Inline,
+}
+
+/// How a directory's name is stored in a `DirSlot`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct DirNameRef(pub(super) u32);
+
+impl DirNameRef {
+    const fn dict(id: u32) -> Self {
+        Self(id)
+    }
+
+    const fn inline(loc: u32) -> Self {
+        Self(DIR_INLINE_BIT | loc)
+    }
+
+    const fn is_inline(self) -> bool {
+        self.0 & DIR_INLINE_BIT != 0
+    }
+
+    const fn payload(self) -> u32 {
+        self.0 & !DIR_INLINE_BIT
+    }
+}
+
+/// Temporary build-only state for deduplicating names; dropped in [`NameDict::seal`].
+struct InternState {
+    /// Two-probe Bloom filter recording names seen at least once. Starts small
+    /// (4 KiB) for small trees and grows up to 8 MiB only on multi-million-node
+    /// scans, keeping peak overhead proportional to tree size.
+    seen_bits: Vec<u64>,
+    seen_inserts: usize,
+    /// Open-addressed hash table storing `dict_id`s (`EMPTY` = vacant).
+    /// Always a power-of-two length, load factor <= 0.55.
+    table: Vec<u32>,
+}
+
+impl InternState {
+    fn new() -> Self {
+        Self {
+            // 4 KiB initial filter (32k bits): negligible for tests, fast to
+            // cache-hit on small trees.
+            seen_bits: vec![0; 512],
+            seen_inserts: 0,
+            table: vec![EMPTY; 1024],
+        }
+    }
+
+    /// Test whether `hash` was already seen; if not, mark it seen and return
+    /// `false`. Grows the filter cleanly up to 8 MiB (67M bits) before
+    /// saturation degrades singleton filtering.
+    fn mark_seen(&mut self, hash: u64) -> bool {
+        // Grow up to 8 MiB (1M u64 words = 67M bits) when load exceeds
+        // ~12% (~8 bits per distinct name, < 4% false-positive rate).
+        // Doubling resets the filter once; any repeated name seen again
+        // after a resize simply takes one more hit to enter `dict`, which
+        // costs at most one inline copy of that name.
+        const MAX_WORDS: usize = 1 << 20;
+        let total_bits = (self.seen_bits.len() as u64) * 64;
+        let mask = total_bits - 1;
+        let b1 = (hash & mask) as usize;
+        let b2 =
+            ((hash.rotate_right(29) ^ 0x9E37_79B9_7F4A_7C15) & mask) as usize;
+        let m1 = 1_u64 << (b1 & 63);
+        let m2 = 1_u64 << (b2 & 63);
+        let w1 = b1 >> 6;
+        let w2 = b2 >> 6;
+        let already =
+            (self.seen_bits[w1] & m1) != 0 && (self.seen_bits[w2] & m2) != 0;
+        if !already {
+            self.seen_bits[w1] |= m1;
+            self.seen_bits[w2] |= m2;
+            self.seen_inserts += 1;
+            if self.seen_bits.len() < MAX_WORDS
+                && self.seen_inserts * 8 > self.seen_bits.len() * 64
+            {
+                let next_words = (self.seen_bits.len() * 4).min(MAX_WORDS);
+                self.seen_bits = vec![0; next_words];
+                self.seen_inserts = 0;
+            }
+        }
+        already
+    }
+}
+
+/// Hash a filename once (can be called off-lock on worker threads).
+#[inline]
+pub(super) fn hash_name(name: &str) -> u64 {
+    let mut hasher = FxHasher::default();
+    name.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Repeated-name dictionary plus inline directory names.
+pub(super) struct NameDict {
+    /// Interned repeated strings, stored in 4 MiB chunks.
+    strings: ChunkedStrings,
+    /// Locator in `strings` for each dictionary ID `0..ids.len()`.
+    ids: Vec<u32>,
+    /// Inline (singleton) directory names. Separate from `strings` so a
+    /// directory's `DirNameRef` stays 32 bits with bit 31 = 1.
+    dir_inline: ChunkedStrings,
+    /// `Some` while building, `None` after [`Self::seal`].
+    intern: Option<InternState>,
+}
+
+impl Default for NameDict {
+    fn default() -> Self {
+        Self {
+            strings: ChunkedStrings::default(),
+            ids: Vec::new(),
+            dir_inline: ChunkedStrings::default(),
+            intern: Some(InternState::new()),
+        }
+    }
+}
+
+impl Clone for NameDict {
+    fn clone(&self) -> Self {
+        let (strings, (ids, dir_inline)) = rayon::join(
+            || self.strings.clone(),
+            || {
+                rayon::join(
+                    || super::copied(&self.ids),
+                    || self.dir_inline.clone(),
+                )
+            },
+        );
+        Self {
+            strings,
+            ids,
+            dir_inline,
+            // A cloned finished tree stays sealed.
+            intern: None,
+        }
+    }
+}
+
+impl NameDict {
+    /// Intern a leaf name using its precomputed `hash`.
+    ///
+    /// Returns [`LeafName::Dict`] if the name is already in the dictionary or
+    /// has been seen before (promoting it into the dictionary), or
+    /// [`LeafName::Inline`] on its first appearance (or if the dictionary is
+    /// full or sealed).
+    pub(super) fn intern_leaf(&mut self, name: &str, hash: u64) -> LeafName {
+        // Single-byte and empty names are already <= 2 bytes inline (1 byte
+        // length + 0..1 byte payload), so keeping them inline saves dictionary
+        // slots for longer repeated names.
+        if name.len() <= 1 {
+            return LeafName::Inline;
+        }
+        let Some(id) = self.lookup_or_promote(name, hash) else {
+            return LeafName::Inline;
+        };
+        LeafName::Dict(id)
+    }
+
+    /// Store a directory's name, interning it if repeated and otherwise
+    /// placing it in `dir_inline`.
+    pub(super) fn intern_dir(&mut self, name: &str, hash: u64) -> DirNameRef {
+        if let Some(id) = self.lookup_or_promote(name, hash) {
+            return DirNameRef::dict(id);
+        }
+        let loc = self.dir_inline.push(name);
+        // `ChunkedStrings::push` uses bit 31 for overflow; if `dir_inline` ever
+        // exceeds 2 GiB (impossible for directory names alone, which are ~20
+        // MiB on a whole disk), fall back to inserting directly into `dict`.
+        if loc & DIR_INLINE_BIT == 0 {
+            DirNameRef::inline(loc)
+        } else {
+            let loc = self.strings.push(name);
+            let id = u32::try_from(self.ids.len()).expect("dict id fits");
+            self.ids.push(loc);
+            DirNameRef::dict(id)
+        }
+    }
+
+    fn lookup_or_promote(&mut self, name: &str, hash: u64) -> Option<u32> {
+        let intern = self.intern.as_mut()?;
+        let mask = intern.table.len() - 1;
+        let mut slot = (hash as usize) & mask;
+        loop {
+            let entry = intern.table[slot];
+            if entry == EMPTY {
+                break;
+            }
+            if self.strings.get(self.ids[entry as usize]) == name {
+                return Some(entry);
+            }
+            slot = (slot + 1) & mask;
+        }
+        if self.ids.len() >= DICT_CAP {
+            return None;
+        }
+        if !intern.mark_seen(hash) {
+            return None;
+        }
+        // Second+ occurrence: admit into the dictionary.
+        let id = u32::try_from(self.ids.len()).expect("dict id fits in u32");
+        let loc = self.strings.push(name);
+        self.ids.push(loc);
+        intern.table[slot] = id;
+        // Rehash at ~55% load so probing stays 1-2 steps.
+        if self.ids.len() * 10 > intern.table.len() * 5 {
+            self.grow_table();
+        }
+        Some(id)
+    }
+
+    fn grow_table(&mut self) {
+        let Some(intern) = self.intern.as_mut() else {
+            return;
+        };
+        let new_len = intern.table.len() * 2;
+        let mask = new_len - 1;
+        let mut new_table = vec![EMPTY; new_len];
+        for (id, &loc) in self.ids.iter().enumerate() {
+            let name = self.strings.get(loc);
+            let mut slot = (hash_name(name) as usize) & mask;
+            while new_table[slot] != EMPTY {
+                slot = (slot + 1) & mask;
+            }
+            new_table[slot] = id as u32;
+        }
+        intern.table = new_table;
+    }
+
+    /// Look up an interned dictionary string by its ID.
+    #[inline]
+    pub(super) fn get_dict(&self, id: u32) -> &str {
+        self.strings.get(self.ids[id as usize])
+    }
+
+    /// Look up a directory's name.
+    #[inline]
+    pub(super) fn get_dir(&self, name: DirNameRef) -> &str {
+        if name.is_inline() {
+            self.dir_inline.get(name.payload())
+        } else {
+            self.get_dict(name.payload())
+        }
+    }
+
+    /// Drop build-only interning tables and trim active chunk slack.
+    pub(super) fn seal(&mut self) {
+        self.intern = None;
+        if self.ids.capacity() - self.ids.len() > 16 * 1024 {
+            self.ids.shrink_to_fit();
+        }
+        self.strings.seal();
+        self.dir_inline.seal();
+    }
+
+    pub(super) fn bytes(&self) -> (usize, usize) {
+        let (s_used, s_cap) = self.strings.bytes();
+        let (d_used, d_cap) = self.dir_inline.bytes();
+        let ids_used = self.ids.len() * size_of::<u32>();
+        let ids_cap = self.ids.capacity() * size_of::<u32>();
+        let intern_cap = self.intern.as_ref().map_or(0, |st| {
+            st.seen_bits.capacity() * size_of::<u64>()
+                + st.table.capacity() * size_of::<u32>()
+        });
+        (
+            s_used + d_used + ids_used,
+            s_cap + d_cap + ids_cap + intern_cap,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn singletons_stay_inline_and_repeats_share_one_dict_id() {
+        let mut dict = NameDict::default();
+        // First occurrence stays inline.
+        let h = hash_name("package.json");
+        assert_eq!(dict.intern_leaf("package.json", h), LeafName::Inline);
+        // Second occurrence enters dict; third gets the same ID.
+        let second = dict.intern_leaf("package.json", h);
+        let LeafName::Dict(id) = second else {
+            panic!("expected repeated name to be interned");
+        };
+        assert_eq!(dict.intern_leaf("package.json", h), LeafName::Dict(id));
+        assert_eq!(dict.get_dict(id), "package.json");
+
+        // Single-byte names stay inline so they never spend a dict slot.
+        let short = hash_name("a");
+        assert_eq!(dict.intern_leaf("a", short), LeafName::Inline);
+        assert_eq!(dict.intern_leaf("a", short), LeafName::Inline);
+
+        // Directory names round-trip both inline and interned.
+        let d1 = dict.intern_dir("unique-dir", hash_name("unique-dir"));
+        let d2 = dict.intern_dir("package.json", h);
+        assert_eq!(dict.get_dir(d1), "unique-dir");
+        assert_eq!(dict.get_dir(d2), "package.json");
+
+        dict.seal();
+        assert_eq!(dict.get_dict(id), "package.json");
+        assert_eq!(dict.get_dir(d1), "unique-dir");
+        assert_eq!(dict.get_dir(d2), "package.json");
+    }
+}
