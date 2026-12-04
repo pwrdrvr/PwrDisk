@@ -5364,9 +5364,8 @@ fn toggling_the_metric_reorders_without_copying_the_tree(
 
     let (tree, children) = read(&view, cx, |app| {
         let tree = app.tree.as_ref().expect("tree");
-        // Where the root's children start: an in-place reorder keeps it.
-        let children = tree.root().children().at(0).facts();
-        (std::sync::Arc::as_ptr(tree), std::ptr::from_ref(children))
+        // Where the tree's directories live: an in-place reorder keeps it.
+        (std::sync::Arc::as_ptr(tree), tree.storage_ptr())
     });
     assert_eq!(read(&view, cx, first), "big");
     update(&view, cx, Disktree::toggle_metric);
@@ -5374,9 +5373,8 @@ fn toggling_the_metric_reorders_without_copying_the_tree(
     assert_eq!(read(&view, cx, first), "many", "most files first");
     let (after, children_after) = read(&view, cx, |app| {
         let tree = app.tree.as_ref().expect("tree");
-        // Where the root's children start: an in-place reorder keeps it.
-        let children = tree.root().children().at(0).facts();
-        (std::sync::Arc::as_ptr(tree), std::ptr::from_ref(children))
+        // Where the tree's directories live: an in-place reorder keeps it.
+        (std::sync::Arc::as_ptr(tree), tree.storage_ptr())
     });
     assert_eq!(children_after, children, "the nodes were not copied");
     assert_ne!(after, tree, "but the tree is a new one");

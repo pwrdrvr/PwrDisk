@@ -8,8 +8,7 @@
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
-use std::sync::Mutex;
-
+use crate::index::SharingCollector;
 use crate::tree::{Node, Tree};
 
 mod reclaim;
@@ -192,49 +191,59 @@ const MAX_CLONE_GROUPS: usize = 1_000_000;
 /// Small-to-large merging avoids walking every subtree for every ancestor.
 /// Hardlink duplicates already have zero weight when this pass runs.
 pub(crate) fn refresh(tree: &mut Tree) {
-    collect(tree, MAX_CLONE_GROUPS);
+    if tree.has_no_allocations_or_sharing() {
+        return;
+    }
+    collect_with_limit(tree, MAX_CLONE_GROUPS);
 }
 
-/// A node's new sharing figures, by its position in the tree.
-type Update = (u32, Option<Sharing>);
+/// Run `sharing::refresh` in a single lane so only one unified clone/hardlink
+/// map exists at a time (avoiding duplicate multi-million-entry hash maps and
+/// cross-thread allocator magazine churn). On a 55M-node disk this takes ~2 %
+/// of total scan time while cutting peak sharing memory in half.
+const SHARING_LANES: usize = 1;
 
-/// Where workers leave their updates: one list per run of work, so none
-/// is copied into another.
-type Sink = Mutex<Vec<Vec<Update>>>;
-
-/// The pass reads the tree on every worker and writes nothing; the
-/// figures it settles go into the tree afterwards, by position, since a
-/// write would take the whole tree from every other worker.
-fn collect(tree: &mut Tree, limit: usize) -> (Groups, reclaim::Accumulator) {
-    let sink = Sink::default();
-    let mut updates = Vec::new();
-    let (groups, allocation, _) =
-        collect_at(tree.root(), limit, 0, &mut updates, &sink);
-    let mut lists = sink
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    lists.push(updates);
-    tree.set_sharing(lists.into_iter().flatten());
-    (groups, allocation)
+fn collect_with_limit(tree: &mut Tree, limit: usize) {
+    let collector = tree.begin_sharing();
+    {
+        let mut batch = Vec::new();
+        let (allocation, _) = collect_at(
+            tree.root(),
+            limit,
+            SHARING_LANES,
+            &mut batch,
+            &collector,
+        );
+        collector.flush_batch(&mut batch);
+        // Drop the temporary clone/hardlink maps BEFORE applying the new
+        // sharing table onto `tree` so their memory never overlaps.
+        drop(allocation);
+    }
+    tree.apply_sharing(collector);
 }
 
-/// A file's clone facts in a directory's figures: what [`collect`] of the
+#[cfg(test)]
+fn collect(tree: &mut Tree, limit: usize) {
+    collect_with_limit(tree, limit);
+}
+
+/// Per-worker small batch of non-`ALL_SHARED` directory summaries flushed into
+/// [`SharingCollector`] every 128 entries (~10 KiB per worker).
+type Batch = Vec<(u32, u64, Sharing)>;
+
+/// A file's clone facts in a directory's figures: what [`collect_at`] of the
 /// file would return, merged, without the file's own maps. Most files of
 /// a large tree are leaves, and a map apiece was most of this pass's time.
-fn fold_leaf(
-    leaf: Node<'_>,
-    limit: usize,
-    part: &mut Part,
-    updates: &mut Vec<Update>,
-) {
+fn fold_leaf(leaf: Node<'_>, part: &mut Part, collector: &SharingCollector) {
     // Only a directory keeps figures; clear a file's only if it has some,
     // so a pass reads its millions of files without writing to them.
     if leaf.stored_sharing().is_some() {
-        updates.push((leaf.id(), None));
+        collector.clear_leaf(leaf.id());
     }
     part.allocation.add_leaf(leaf);
     if let Some((key, group)) = own(leaf, &mut part.summary) {
-        join(&mut part.groups, key, group, limit, &mut part.summary);
+        part.allocation
+            .add_dup(key, group.bytes, group.count as u32);
     }
 }
 
@@ -300,10 +309,9 @@ thread_local! {
     static VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// A directory's figures while its children are added: what [`collect`]
-/// returns, with the sums its children contribute.
+/// A directory's figures while its children are added: its unified clone and
+/// hardlink accumulator plus its running summary counters.
 struct Part {
-    groups: Groups,
     allocation: reclaim::Accumulator,
     summary: Sharing,
 }
@@ -311,7 +319,6 @@ struct Part {
 impl Part {
     fn new(limit: usize) -> Self {
         Self {
-            groups: Groups::default(),
             allocation: reclaim::Accumulator::new(limit),
             summary: Sharing::default(),
         }
@@ -323,139 +330,132 @@ impl Part {
         &mut self,
         child: Node<'_>,
         limit: usize,
-        depth: usize,
-        updates: &mut Vec<Update>,
-        sink: &Sink,
+        lanes: usize,
+        batch: &mut Batch,
+        collector: &SharingCollector,
     ) {
         if !child.is_dir() {
-            fold_leaf(child, limit, self, updates);
+            fold_leaf(child, self, collector);
             return;
         }
-        let (groups, allocation, summary) =
-            collect_at(child, limit, depth + 1, updates, sink);
-        self.merge(
-            Self {
-                groups,
-                allocation,
-                summary,
-            },
-            limit,
-        );
+        let (allocation, summary) =
+            collect_at(child, limit, lanes, batch, collector);
+        self.merge(Self {
+            allocation,
+            summary,
+        });
     }
 
     /// Merge the figures of children that follow these.
-    fn merge(&mut self, mut other: Self, limit: usize) {
+    fn merge(&mut self, other: Self) {
         self.allocation.merge(other.allocation);
         let (mine, theirs) = (&mut self.summary, other.summary);
-        mine.duplicate_bytes =
-            mine.duplicate_bytes.saturating_add(theirs.duplicate_bytes);
-        mine.groups_truncated |= theirs.groups_truncated;
         mine.files += theirs.files;
         mine.bytes = mine.bytes.saturating_add(theirs.bytes);
         mine.private_bytes =
             mine.private_bytes.saturating_add(theirs.private_bytes);
         mine.unknown_files += theirs.unknown_files;
-        if self.groups.len() < other.groups.len() {
-            std::mem::swap(&mut self.groups, &mut other.groups);
-        }
-        for (key, group) in other.groups {
-            join(&mut self.groups, key, group, limit, &mut self.summary);
-        }
     }
 }
 
-/// `node`'s clone groups and reclaim figures, and the sharing figures it
-/// reads as once its update is written, which goes into `updates`.
+/// `node`'s unified clone/hardlink accumulator and the sharing figures it
+/// reads as once its update is written into `collector`.
 fn collect_at(
     node: Node<'_>,
     limit: usize,
-    depth: usize,
-    updates: &mut Vec<Update>,
-    sink: &Sink,
-) -> (Groups, reclaim::Accumulator, Sharing) {
+    lanes: usize,
+    batch: &mut Batch,
+    collector: &SharingCollector,
+) -> (reclaim::Accumulator, Sharing) {
     #[cfg(test)]
     VISITS.set(VISITS.get() + 1);
     let mut part = Part::new(limit);
     if !node.is_dir() {
-        fold_leaf(node, limit, &mut part, updates);
-        return (part.groups, part.allocation, leaf_summary(node));
+        fold_leaf(node, &mut part, collector);
+        return (part.allocation, leaf_summary(node));
     }
     if let Some((key, group)) = own(node, &mut part.summary) {
-        part.groups.insert(key, group);
+        part.allocation
+            .add_dup(key, group.bytes, group.count as u32);
     }
-    if depth < crate::tree::PARALLEL_LEVELS {
-        // Subdirectories near the top are independent work, as in the
-        // totals pass. Each is merged into this directory's maps as soon
-        // as it is done, so the maps held at once are these and those of
-        // the subdirectories in progress. Folding runs of children into a
-        // set of maps per worker held a set per worker of nearly every
-        // group in the tree when the same clones fill every subdirectory:
-        // 18 sets of 129 thousand groups, 0.4 GiB at the end of a scan of
-        // 8.9 million files of agent worktrees. Merging is commutative,
-        // so the figures do not depend on which finishes first, short of
-        // the group limit, where which groups are kept already depended
-        // on how the work was split.
-        for child in node.children() {
-            if !child.is_dir() {
-                fold_leaf(child, limit, &mut part, updates);
+    if node.leaves_are_plain() {
+        let child_dir_bytes: u64 = node
+            .child_dirs()
+            .fold(0_u64, |sum, child| sum.saturating_add(child.bytes));
+        if node.bytes < u64::MAX && child_dir_bytes <= node.bytes {
+            part.allocation
+                .add_plain_bytes(node.bytes - child_dir_bytes);
+        } else {
+            for leaf in node.direct_leaves() {
+                fold_leaf(leaf, &mut part, collector);
             }
         }
-        let merged = Mutex::new(part);
-        node.children()
-            .par_iter()
-            .filter(|child| child.is_dir())
-            .for_each(|dir| {
-                let mut updates = Vec::new();
-                let (groups, allocation, summary) =
-                    collect_at(dir, limit, depth + 1, &mut updates, sink);
-                if !updates.is_empty() {
-                    crate::scan::lock(sink).push(updates);
-                }
-                crate::scan::lock(&merged).merge(
-                    Part {
-                        groups,
-                        allocation,
-                        summary,
-                    },
-                    limit,
-                );
-            });
-        part = merged
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
     } else {
-        for child in node.children() {
-            part.add(child, limit, depth, updates, sink);
+        for leaf in node.direct_leaves() {
+            fold_leaf(leaf, &mut part, collector);
+        }
+    }
+    if lanes > 1 {
+        let dirs: Vec<Node<'_>> = node.child_dirs().collect();
+        if dirs.len() == 1 {
+            // Single-child wrapper (e.g. a narrow root): preserve parallelism
+            // for the first real branching directory below.
+            part.add(dirs[0], limit, lanes, batch, collector);
+        } else if dirs.len() > 1 {
+            // Round-robin across at most `lanes` workers: children are sorted
+            // descending by size, so striding balances work evenly while
+            // capping simultaneous map copies to `lanes`.
+            let width = lanes.min(dirs.len());
+            let lane_parts: Vec<Part> = (0..width)
+                .into_par_iter()
+                .map(|lane| {
+                    let mut local = Part::new(limit);
+                    let mut local_batch = Batch::new();
+                    for &dir in dirs.iter().skip(lane).step_by(width) {
+                        local.add(dir, limit, 1, &mut local_batch, collector);
+                    }
+                    collector.flush_batch(&mut local_batch);
+                    local
+                })
+                .collect();
+            for lane_part in lane_parts {
+                part.merge(lane_part);
+            }
+        }
+    } else {
+        for dir in node.child_dirs() {
+            part.add(dir, limit, 1, batch, collector);
         }
     }
     let Part {
-        groups,
         mut allocation,
         mut summary,
     } = part;
     if node.allocation().is_some_and(|info| info.followed) {
-        allocation = reclaim::Accumulator::new(limit);
+        allocation.clear_reclaim();
     }
+    summary.duplicate_bytes = allocation.duplicate_bytes();
+    summary.groups_truncated = allocation.groups_truncated();
     summary.estimate = Some(allocation.estimate());
-    // `set_sharing` rewrites a directory's figures in place, so a second
-    // pass allocates nothing for a directory that already shares.
+    // Most directories keep nothing and had nothing: no update to write,
+    // as `fold_leaf` does for files.
     let kept = summary.files > 0
         || node.allocation().is_some()
         || allocation.needs_selection()
         || summary.reclaimable(node.bytes) != node.bytes
         || summary.possible(node.bytes) != node.bytes;
-    // Most directories keep nothing and had nothing: no update to write,
-    // as `fold_leaf` does for files.
     if kept || node.stored_sharing().is_some() {
-        updates.push((node.id(), kept.then_some(summary)));
+        collector.record_dir(
+            node.id(),
+            node.bytes,
+            node.files,
+            kept.then_some(summary),
+            batch,
+        );
     }
     // What `Node::sharing` reads once the update is written: a directory
     // that keeps nothing has no allocation of its own to summarize.
-    (
-        groups,
-        allocation,
-        if kept { summary } else { Sharing::default() },
-    )
+    (allocation, if kept { summary } else { Sharing::default() })
 }
 
 #[cfg(test)]

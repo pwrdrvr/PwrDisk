@@ -11,7 +11,9 @@
 //! facts: its identity is the node's inode. Anything else keeps the whole
 //! struct, so no figure is ever approximated to fit.
 
-use rustc_hash::FxHashMap;
+use std::hash::{Hash as _, Hasher as _};
+
+use rustc_hash::FxHasher;
 
 use super::Facts;
 use crate::sharing::{Allocation, CloneInfo};
@@ -96,9 +98,107 @@ pub(super) struct PartialClone {
 }
 
 /// Shared records [`Records::reuse`] remembers while a tree is built:
-/// a group a record, so room for this many groups. Past it a record is
-/// kept per file again, which costs memory, not accuracy.
-const REUSED: usize = 1 << 20;
+/// a group a record, so room for two million groups (a whole APFS disk
+/// holds ~1.3 million distinct clone groups). Past it a record is kept per
+/// file again, which costs memory, not accuracy.
+const REUSED: usize = 1 << 21;
+
+/// Empty slot sentinel in the open-addressed [`ReuseTable`].
+const REUSE_EMPTY: u32 = u32::MAX;
+
+/// Compact open-addressed interning table for [`SharedClone`] records.
+///
+/// Storing 4-byte indices into `Records::shared` instead of a
+/// `FxHashMap<SharedClone, u32>` (24 bytes/slot) cuts build-time memory by 4×
+/// (~16 MiB at 2M groups instead of ~64 MiB) and is dropped on `seal()`.
+#[derive(Default)]
+struct ReuseTable {
+    slots: Vec<u32>,
+    count: usize,
+    sealed: bool,
+}
+
+impl ReuseTable {
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.count = 0;
+        self.sealed = false;
+    }
+
+    fn seal(&mut self) {
+        self.slots = Vec::new();
+        self.count = 0;
+        self.sealed = true;
+    }
+
+    const fn room(&self) -> usize {
+        self.slots.capacity() * size_of::<u32>()
+    }
+
+    #[inline]
+    fn hash(record: &SharedClone) -> usize {
+        let mut h = FxHasher::default();
+        record.hash(&mut h);
+        h.finish() as usize
+    }
+
+    fn find(
+        &self,
+        shared: &[SharedClone],
+        record: &SharedClone,
+    ) -> Option<usize> {
+        if self.slots.is_empty() {
+            return None;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = Self::hash(record) & mask;
+        loop {
+            let entry = self.slots[slot];
+            if entry == REUSE_EMPTY {
+                return None;
+            }
+            if shared[entry as usize] == *record {
+                return Some(entry as usize);
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    fn insert(
+        &mut self,
+        shared: &[SharedClone],
+        record: &SharedClone,
+        index: u32,
+    ) {
+        if self.sealed || self.count >= REUSED {
+            return;
+        }
+        if self.slots.is_empty() {
+            self.slots = vec![REUSE_EMPTY; 256];
+        } else if self.count * 10 >= self.slots.len() * 6 {
+            let new_len = self.slots.len() * 2;
+            let mask = new_len - 1;
+            let mut next = vec![REUSE_EMPTY; new_len];
+            for &entry in &self.slots {
+                if entry != REUSE_EMPTY {
+                    let mut slot = Self::hash(&shared[entry as usize]) & mask;
+                    while next[slot] != REUSE_EMPTY {
+                        slot = (slot + 1) & mask;
+                    }
+                    next[slot] = entry;
+                }
+            }
+            self.slots = next;
+        }
+        let mask = self.slots.len() - 1;
+        let mut slot = Self::hash(record) & mask;
+        while self.slots[slot] != REUSE_EMPTY {
+            slot = (slot + 1) & mask;
+        }
+        self.slots[slot] = index;
+        self.count += 1;
+    }
+}
 
 /// No file holds `u64::MAX` bytes, so it can stand for an unknown
 /// private size without an `Option`'s eight bytes of tag.
@@ -228,11 +328,9 @@ pub(super) struct Records {
     links: Vec<Linked>,
     full: Vec<Allocation>,
     /// Where each shared record is, while the tree is built: files of a
-    /// group share a record, as no record is ever changed in place. On
-    /// 8.9 million files of agent worktrees 8.1 million kept one, in 129
-    /// thousand groups; one apiece was 124 MiB of a 1 GiB tree. Dropped
+    /// group share a record, as no record is ever changed in place. Dropped
     /// when the tree is finished.
-    reuse: FxHashMap<SharedClone, u32>,
+    reuse: ReuseTable,
 }
 
 impl Records {
@@ -244,23 +342,19 @@ impl Records {
         self.reuse.clear();
     }
 
-    /// Include the temporary interning map in the worker's buffer budget.
-    pub(super) fn reuse_room(&self) -> usize {
-        // Thirty-two bytes per usable entry cover the key, index, control
-        // bytes and spare buckets at the table's maximum load factor.
-        self.reuse.capacity() * 32
+    /// Include the temporary interning table in the worker's buffer budget.
+    pub(super) const fn reuse_room(&self) -> usize {
+        self.reuse.room()
     }
 
     fn push_shared(&mut self, record: SharedClone) -> usize {
-        if let Some(&index) = self.reuse.get(&record) {
-            return index as usize;
+        if let Some(index) = self.reuse.find(&self.shared, &record) {
+            return index;
         }
         let index = self.shared.len();
         self.shared.push(record);
-        if self.reuse.len() < REUSED
-            && let Ok(at) = u32::try_from(index)
-        {
-            self.reuse.insert(record, at);
+        if let Ok(at) = u32::try_from(index) {
+            self.reuse.insert(&self.shared, &record, at);
         }
         index
     }
@@ -355,7 +449,17 @@ impl Records {
 
     /// Forget which records can be shared: the tree is finished.
     pub(super) fn seal(&mut self) {
-        self.reuse = FxHashMap::default();
+        self.reuse.seal();
+        if self.shared.capacity() - self.shared.len() > 16 * 1024 {
+            self.shared.shrink_to_fit();
+        }
+        if self.links.capacity() - self.links.len() > 16 * 1024 {
+            self.links.shrink_to_fit();
+        }
+    }
+
+    pub(super) const fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     /// Where each table of a store appended to this one will start.
@@ -366,13 +470,6 @@ impl Records {
             links: self.links.len(),
             full: self.full.len(),
         }
-    }
-
-    pub(super) fn append(&mut self, other: &Self) {
-        self.shared.extend_from_slice(&other.shared);
-        self.clones.extend_from_slice(&other.clones);
-        self.links.extend_from_slice(&other.links);
-        self.full.extend_from_slice(&other.full);
     }
 
     /// Keep the global store's interning across independently packed
@@ -403,7 +500,11 @@ impl Records {
             clones,
             links,
             full,
-            reuse: FxHashMap::default(),
+            reuse: ReuseTable {
+                slots: Vec::new(),
+                count: 0,
+                sealed: true,
+            },
         }
     }
 

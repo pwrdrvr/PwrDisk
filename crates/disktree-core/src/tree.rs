@@ -9,8 +9,9 @@ use rustc_hash::FxHashSet;
 use crate::path_style::PathStyle;
 
 /// What a node represents on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum NodeKind {
+    #[default]
     Directory,
     File,
     Symlink,
@@ -62,8 +63,8 @@ impl Metric {
 }
 
 pub use crate::index::{
-    Block, Builder, Built, Children, Facts, Iter, MAX_NAME_BYTES, Node,
-    NodeMut, Sibling, StorageBytes, Tree, Unread,
+    Block, Builder, Built, Children, Facts, Iter, MAX_NAME_BYTES, Node, NodeId,
+    NodeMut, PackedLeaves, Sibling, StorageBytes, Tree, Unread,
 };
 
 /// A node and everything beneath it, owned and on the heap.
@@ -126,7 +127,7 @@ impl Node<'_> {
     pub fn to_draft(self) -> Draft {
         let mut draft = Draft::of(self.name(), *self.facts());
         draft.allocation = self.allocation().map(Box::new);
-        draft.sharing = self.stored_sharing().copied().map(Box::new);
+        draft.sharing = self.stored_sharing().map(Box::new);
         draft.children = self.children().iter().map(Self::to_draft).collect();
         draft
     }
@@ -134,7 +135,6 @@ impl Node<'_> {
     /// Sparse: ordinary files do not pay for five additional byte counters.
     pub fn sharing(self) -> crate::sharing::Sharing {
         self.stored_sharing()
-            .copied()
             .unwrap_or_else(|| crate::sharing::leaf_summary(self))
     }
 
@@ -312,50 +312,17 @@ impl Node<'_> {
 /// it follows without a second pass.
 pub fn aggregate(tree: &mut Tree, metric: Metric) {
     aggregate_tree(tree, metric, None);
+    #[cfg(target_os = "macos")]
+    crate::macos::release_unused_memory();
     crate::sharing::refresh(tree);
+    #[cfg(target_os = "macos")]
+    crate::macos::release_unused_memory();
 }
 
 /// Every directory's totals from its children, then its children in
 /// order, with separate subtrees near the top on separate workers.
 fn aggregate_tree(tree: &mut Tree, metric: Metric, seen: Option<&Seen>) {
-    tree.par_bottom_up(
-        |facts| {
-            // Every name of a file has the file's size, so one that weighs
-            // nothing need not be remembered to be charged once.
-            if facts.bytes > 0
-                && let Some(seen) = seen
-                && let Some((device, file)) = facts.inode
-                && !seen.insert((device, file.get()))
-            {
-                facts.bytes = 0;
-            }
-        },
-        |facts, mut block| {
-            let mut bytes = 0;
-            let mut files = 0;
-            let mut dirs: u32 = 1;
-            let mut modified = 0;
-            let mut below = false;
-            for child in block.iter() {
-                below |= child.read_error();
-                modified = modified.max(child.modified);
-                // Saturating: a corrupt volume's file table can claim any
-                // size.
-                bytes = child.bytes.saturating_add(bytes);
-                files += child.files;
-                dirs += child.dirs;
-            }
-            // A node's own failure is kept whatever its children met.
-            if facts.unread != Unread::Own {
-                facts.unread = if below { Unread::Below } else { Unread::None };
-            }
-            facts.bytes = bytes;
-            facts.files = files;
-            facts.dirs = dirs;
-            facts.modified = modified;
-            order(&mut block, metric);
-        },
-    );
+    tree.aggregate_compact(metric, seen);
 }
 
 /// [`aggregate`], charging a hardlinked file once: a leaf whose identity
@@ -364,7 +331,11 @@ fn aggregate_tree(tree: &mut Tree, metric: Metric, seen: Option<&Seen>) {
 /// can split it differently between folders; the totals are the same.
 pub(crate) fn aggregate_deduped(tree: &mut Tree, metric: Metric, seen: &Seen) {
     aggregate_tree(tree, metric, Some(seen));
+    #[cfg(target_os = "macos")]
+    crate::macos::release_unused_memory();
     crate::sharing::refresh(tree);
+    #[cfg(target_os = "macos")]
+    crate::macos::release_unused_memory();
 }
 
 /// Identities a finish pass has met.
@@ -447,21 +418,7 @@ pub(crate) const PARALLEL_LEVELS: usize = 4;
 /// of 19 million nodes this took 0.03 to 0.06 s; the sharing pass that
 /// `aggregate` adds took 0.5 to 0.8 s.
 pub fn reorder(tree: &mut Tree, metric: Metric) {
-    tree.par_bottom_up(|_| {}, |_, mut block| order(&mut block, metric));
-}
-
-fn order(block: &mut Block<'_>, metric: Metric) {
-    // Largest first: a treemap lays out big tiles best, and the order is what
-    // makes "descend into the largest child" meaningful. Unstable: names in
-    // one directory are distinct, and the only ties are names that decoded
-    // to the same lossy text, whose order does not matter, so the stable
-    // sort's scratch allocation buys nothing.
-    block.sort_by(|left, right| {
-        right
-            .value(metric)
-            .cmp(&left.value(metric))
-            .then_with(|| left.name.cmp(right.name))
-    });
+    tree.reorder_compact(metric);
 }
 
 /// Absolute path of the node at `crumbs` beneath a scanned root, joined by

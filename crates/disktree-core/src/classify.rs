@@ -14,8 +14,9 @@ use std::path::Path;
 use rayon::prelude::*;
 
 use crate::artifact::{self, Artifact, Roots};
+use crate::index::{DirChildView, LeafChildView};
 use crate::path_style::PathStyle;
-use crate::tree::{Block, Node, Tree};
+use crate::tree::{Node, NodeId, Tree};
 
 #[cfg(test)]
 #[path = "classify/context_tests.rs"]
@@ -302,32 +303,24 @@ pub fn classify_at(tree: &mut Tree, path: &Path, style: PathStyle) {
     let stores = Stores::find(tree, artifacts);
     let root = tree.root();
     let own = root_context(root, path, style, &stores);
-    tree.par_top_down(
-        |facts, mut block| {
+    tree.classify_compact(
+        |facts, dirs, leaves, dir_out, leaf_out| {
             if let Some((category, reclaim)) = own {
                 facts.category = category;
                 facts.reclaim = reclaim;
-                decide(&mut block, category, reclaim, &stores);
+                decide_compact(
+                    category, reclaim, dirs, leaves, dir_out, leaf_out, &stores,
+                );
             } else {
                 facts.category = Category::Other;
                 facts.reclaim = None;
-                decide_top(&mut block, &stores);
+                decide_top_compact(dirs, leaves, dir_out, leaf_out, &stores);
             }
         },
-        |facts, mut block| {
-            decide(&mut block, facts.category, facts.reclaim, &stores);
-        },
-    );
-    // A generic cache can contain protected data. Never suggest the whole
-    // parent when a descendant overrides its inherited cleanup assessment.
-    tree.par_bottom_up(
-        |_| {},
-        |facts, block| {
-            if facts.reclaim.is_some()
-                && block.iter().any(|child| child.reclaim.is_none())
-            {
-                facts.reclaim = None;
-            }
+        |category, reclaim, dirs, leaves, dir_out, leaf_out| {
+            decide_compact(
+                category, reclaim, dirs, leaves, dir_out, leaf_out, &stores,
+            );
         },
     );
 }
@@ -420,81 +413,106 @@ const fn protected(category: Category) -> bool {
 /// The children of a root that is nothing in particular: each takes only
 /// its own evidence, as `kind_of` gives it for a parent of no kind, except
 /// that a file directly in the root takes a kind from its own name too.
-fn decide_top(block: &mut Block<'_>, stores: &Stores) {
-    for index in 0..block.len() {
-        let child = block.at(index);
-        let (category, reclaim) =
-            if let Some(d) = stores.artifacts.get(block.id(index)) {
-                (d.category(), d.reclaim())
-            } else if child.kind.is_dir() {
-                kind_of(block, index, Category::Other, None, stores)
-            } else {
-                (
-                    category_of_name(child.name).unwrap_or(Category::Other),
-                    None,
-                )
-            };
-        let facts = block.facts_mut(index);
-        facts.category = category;
-        facts.reclaim = reclaim;
+fn decide_top_compact(
+    dirs: &[DirChildView<'_>],
+    leaves: &[LeafChildView<'_>],
+    dir_out: &mut Vec<(Category, Option<Reclaim>)>,
+    leaf_out: &mut Vec<(Category, Option<Reclaim>)>,
+    stores: &Stores,
+) {
+    let has_sibling = |wanted: &str| {
+        dirs.iter().any(|d| d.name == wanted)
+            || leaves.iter().any(|l| l.name == wanted)
+    };
+    for dir in dirs {
+        let pair = if let Some(d) = stores.artifacts.get(dir.id) {
+            (d.category(), d.reclaim())
+        } else {
+            dir_kind(dir, Category::Other, None, has_sibling, stores)
+        };
+        dir_out.push(pair);
+    }
+    if leaves.is_empty() {
+        return;
+    }
+    let mut any_diff = false;
+    leaf_out.reserve(leaves.len());
+    for leaf in leaves {
+        let pair = if let Some(d) = stores.artifacts.get(leaf.id) {
+            (d.category(), d.reclaim())
+        } else {
+            (category_of_name(leaf.name).unwrap_or(Category::Other), None)
+        };
+        if pair != (Category::Other, None) {
+            any_diff = true;
+        }
+        leaf_out.push(pair);
+    }
+    if !any_diff {
+        leaf_out.clear();
     }
 }
 
 /// The children of a directory that is `category`, and `reclaim`.
-fn decide(
-    block: &mut Block<'_>,
+fn decide_compact(
     category: Category,
     reclaim: Option<Reclaim>,
+    dirs: &[DirChildView<'_>],
+    leaves: &[LeafChildView<'_>],
+    dir_out: &mut Vec<(Category, Option<Reclaim>)>,
+    leaf_out: &mut Vec<(Category, Option<Reclaim>)>,
     stores: &Stores,
 ) {
-    // Most directories hold only files, which take this one's kind as
-    // they are: no call per file.
-    if !block.iter().enumerate().any(|(index, child)| {
-        child.kind.is_dir() || stores.artifacts.get(block.id(index)).is_some()
-    }) {
-        block.for_each_facts_mut(|facts| {
-            facts.category = category;
-            facts.reclaim = reclaim;
-        });
+    let has_sibling = |wanted: &str| {
+        dirs.iter().any(|d| d.name == wanted)
+            || leaves.iter().any(|l| l.name == wanted)
+    };
+    for dir in dirs {
+        dir_out.push(dir_kind(dir, category, reclaim, has_sibling, stores));
+    }
+    if leaves.is_empty() || protected(category) {
         return;
     }
-    for index in 0..block.len() {
-        let (category, reclaim) =
-            kind_of(block, index, category, reclaim, stores);
-        let facts = block.facts_mut(index);
-        facts.category = category;
-        facts.reclaim = reclaim;
+    // Nearly all leaves inherit `(category, reclaim)` from their parent
+    // directory; only allocate `leaf_out` if an artifact override hits a leaf.
+    let any_override = leaves
+        .iter()
+        .any(|leaf| stores.artifacts.get(leaf.id).is_some());
+    if !any_override {
+        return;
+    }
+    leaf_out.reserve(leaves.len());
+    for leaf in leaves {
+        let pair = if let Some(d) = stores.artifacts.get(leaf.id) {
+            (d.category(), d.reclaim())
+        } else {
+            (category, reclaim)
+        };
+        leaf_out.push(pair);
     }
 }
 
-/// What the child at `index` is, given what its parent is: its own name
-/// wins, otherwise it inherits. A file always inherits.
-fn kind_of(
-    siblings: &Block<'_>,
-    index: usize,
+/// What child directory `dir` is, given what its parent is.
+fn dir_kind(
+    dir: &DirChildView<'_>,
     category: Category,
     reclaim: Option<Reclaim>,
+    has_sibling: impl Fn(&str) -> bool,
     stores: &Stores,
 ) -> (Category, Option<Reclaim>) {
-    let child = siblings.at(index);
     // These stores belong to macOS even when an internal folder is named
     // `cache` or `tmp`; raw deletion is not an appropriate cleanup method.
     if protected(category) {
         return (category, None);
     }
-    let id = siblings.id(index);
+    let id = dir.id;
     if stores.is_git(id) {
         return (Category::Git, None);
     }
     if let Some(detection) = stores.artifacts.get(id) {
         return (detection.category(), detection.reclaim());
     }
-    if !child.kind.is_dir() {
-        return (category, reclaim);
-    }
-    let has_sibling =
-        |wanted: &str| siblings.iter().any(|sibling| sibling.name == wanted);
-    let child_category = category_of_name(child.name)
+    let child_category = category_of_name(dir.name)
         .or_else(|| stores.is_git(id).then_some(Category::Git))
         .unwrap_or(category);
     let child_reclaim = if protected(child_category) {
@@ -502,7 +520,7 @@ fn kind_of(
     } else {
         // A specific temporary/trash hint must not become "regenerable"
         // solely because a more distant directory was named cache.
-        reclaim_of(child.name, category, has_sibling)
+        reclaim_of(dir.name, category, has_sibling)
             .or(reclaim)
             .or_else(|| stores.is_pnpm(id).then_some(Reclaim::PackageStore))
     };
@@ -518,7 +536,7 @@ struct Stores {
 
 #[derive(Clone, Copy)]
 struct Shape {
-    id: u32,
+    id: NodeId,
     git: bool,
     pnpm: bool,
 }
@@ -529,7 +547,7 @@ impl Stores {
         Self {
             artifacts,
             shapes: tree
-                .par_nodes()
+                .par_dirs()
                 .filter(|node| node.is_dir())
                 .filter_map(|node| {
                     let git = is_git_store(node);
@@ -544,7 +562,7 @@ impl Stores {
         }
     }
 
-    fn get(&self, id: u32) -> Option<Shape> {
+    fn get(&self, id: NodeId) -> Option<Shape> {
         let found = self
             .shapes
             .binary_search_by_key(&id, |shape| shape.id)
@@ -552,11 +570,11 @@ impl Stores {
         Some(self.shapes[found])
     }
 
-    fn is_git(&self, id: u32) -> bool {
+    fn is_git(&self, id: NodeId) -> bool {
         self.get(id).is_some_and(|shape| shape.git)
     }
 
-    fn is_pnpm(&self, id: u32) -> bool {
+    fn is_pnpm(&self, id: NodeId) -> bool {
         self.get(id).is_some_and(|shape| shape.pnpm)
     }
 }

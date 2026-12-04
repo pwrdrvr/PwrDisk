@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::classify::{Category, Reclaim};
 use crate::path_style::PathStyle;
-use crate::tree::{Node, Tree};
+use crate::tree::{Node, NodeId, Tree};
 
 mod rules;
 
@@ -591,7 +591,7 @@ fn possible_vm_file(name: &str) -> bool {
 
 /// Temporary overrides by node id. No field is added to every stored node.
 #[derive(Debug, Default)]
-pub(crate) struct Roots(FxHashMap<u32, Detection>);
+pub(crate) struct Roots(FxHashMap<NodeId, Detection>);
 
 /// Enough files to amortize another parallel fold below the fixed levels.
 const PARALLEL_FILES: u64 = 32 * 1024;
@@ -699,7 +699,7 @@ impl Roots {
         Self::children(node, parts, excluded, roots, depth);
     }
 
-    pub fn get(&self, id: u32) -> Option<Detection> {
+    pub fn get(&self, id: NodeId) -> Option<Detection> {
         self.0.get(&id).copied()
     }
 

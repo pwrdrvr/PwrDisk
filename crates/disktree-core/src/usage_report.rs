@@ -333,7 +333,7 @@ pub fn build(tree: &Tree, capture: &Capture, threshold: u64) -> Report {
             unreadable: node.read_error(),
             residual_unreadable: residual_errors,
             modified: node.modified,
-            sharing: node.stored_sharing().copied().map(FolderSharing::from),
+            sharing: node.stored_sharing().map(FolderSharing::from),
         });
         // Reversed, so the largest kept child is written first.
         for child in below.into_iter().rev() {
