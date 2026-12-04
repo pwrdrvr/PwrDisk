@@ -1,0 +1,12 @@
+{
+  "size": [1728, 1080],
+  "theme": "flexoki_light",
+  "apparent_size": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "select", "path": "Projects"}},
+    {"op": "capture", "name": "01-treemap.png"},
+    {"op": "setup", "state": {"type": "select", "path": "Projects/storefront/node_modules"}},
+    {"op": "capture", "name": "05-treemap-suggestion.png"}
+  ]
+}

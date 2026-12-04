@@ -1,0 +1,11 @@
+{
+  "size": [1728, 1080],
+  "theme": "flexoki_light",
+  "apparent_size": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "select", "path": "Projects"}},
+    {"op": "setup", "state": {"type": "chooser_recent"}},
+    {"op": "capture", "name": "04-chooser.png"}
+  ]
+}
