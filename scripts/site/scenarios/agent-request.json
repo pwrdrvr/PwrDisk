@@ -1,0 +1,16 @@
+{
+  "size": [1600, 1000],
+  "theme": "tokyo_night",
+  "apparent_size": true,
+  "marketing": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "agent", "client": "Claude Code"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/atlas-engine/target/debug/deps"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": ".codex/worktrees/checkout-redesign"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Library/Developer/Xcode/DerivedData"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/telemetry-pipeline/target/debug/deps"}},
+    {"op": "setup", "state": {"type": "review"}},
+    {"op": "capture", "name": "agent-request.png"}
+  ]
+}

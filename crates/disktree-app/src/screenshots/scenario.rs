@@ -15,6 +15,11 @@ pub struct Scenario {
     /// A fixture of sparse files can then stand in for a large disk.
     #[serde(default)]
     pub apparent_size: bool,
+    /// Draw what a release install draws, for the product pages: About
+    /// shows a release, and Agents (MCP) names the installed app rather
+    /// than this checkout's binary.
+    #[serde(default)]
+    pub marketing: bool,
     pub steps: Vec<Step>,
 }
 
@@ -28,7 +33,11 @@ pub enum Theme {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Step {
-    Settings,
+    /// Settings, on `pane` (General unless given).
+    Settings {
+        #[serde(default)]
+        pane: Option<SettingsPane>,
+    },
     /// Usage History over two invented reports of the fixture root, Before
     /// and After picked; `compare` also runs the comparison.
     UsageHistory {
@@ -61,23 +70,74 @@ pub enum Step {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsPane {
+    General,
+    Updates,
+    Safety,
+    Agents,
+    Diagnostics,
+    About,
+}
+
+impl SettingsPane {
+    pub const fn pane(self) -> crate::settings::Pane {
+        use crate::settings::Pane;
+        match self {
+            Self::General => Pane::General,
+            Self::Updates => Pane::Updates,
+            Self::Safety => Pane::Safety,
+            Self::Agents => Pane::Agents,
+            Self::Diagnostics => Pane::Diagnostics,
+            Self::About => Pane::About,
+        }
+    }
+}
+
+/// The longest agent name a scenario may give, in characters: the header's
+/// pill is sized for a client name such as "Claude Code".
+const AGENT_NAME_MAX: usize = 24;
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum State {
-    SizeUnits { units: String },
-    Legend { kind: String },
-    Select { path: String },
-    CrumbMenu { path: String },
-    Mark { path: String },
-    AgentMark { path: String },
-    Removed { path: String },
+    /// `client` connected over a stand-in link that nothing else can
+    /// reach, as an MCP client's hello would. Later agent marks update
+    /// what it last did.
+    Agent {
+        client: String,
+    },
+    SizeUnits {
+        units: String,
+    },
+    Legend {
+        kind: String,
+    },
+    Select {
+        path: String,
+    },
+    CrumbMenu {
+        path: String,
+    },
+    Mark {
+        path: String,
+    },
+    AgentMark {
+        path: String,
+    },
+    Removed {
+        path: String,
+    },
     Review,
     PermanentReview,
     CleanupReview,
     SystemFolders,
     DiskCapacity,
     // Invented free space, in decimal GB, on the sparse Studio image.
-    DiskFree { gb: u16 },
+    DiskFree {
+        gb: u16,
+    },
     RemovalCheck,
     RemovalRefused,
     FileList,
@@ -106,7 +166,24 @@ impl Scenario {
         let mut moved = false;
         for step in &self.steps {
             match step {
-                Step::Settings | Step::UsageHistory { .. } => {}
+                Step::Settings { pane } => {
+                    // Diagnostics lists this build's checkout and host, and
+                    // Updates says a checkout build was not installed from
+                    // a release: neither is what a release install shows.
+                    ensure!(
+                        !(self.marketing
+                            && matches!(
+                                pane,
+                                Some(
+                                    SettingsPane::Diagnostics
+                                        | SettingsPane::Updates
+                                )
+                            )),
+                        "marketing scenarios cannot show Diagnostics or \
+                         Updates"
+                    );
+                }
+                Step::UsageHistory { .. } => {}
                 Step::Scroll { at, pixels, events } => {
                     ensure!(
                         at.iter().zip(self.size).all(|(&v, side)| {
@@ -181,6 +258,16 @@ impl Scenario {
                     State::DiskFree { gb } => {
                         ensure!(*gb > 0, "free space must be positive");
                     }
+                    State::Agent { client } => {
+                        ensure!(
+                            !client.trim().is_empty()
+                                && client.trim() == client
+                                && client.chars().count() <= AGENT_NAME_MAX
+                                && !client.chars().any(char::is_control),
+                            "agent name must be 1..{AGENT_NAME_MAX} \
+                             printable characters"
+                        );
+                    }
                     State::Review
                     | State::PermanentReview
                     | State::CleanupReview
@@ -234,6 +321,42 @@ mod tests {
     }
 
     #[test]
+    fn every_settings_pane_opens_by_its_own_name() {
+        // A scenario names a pane as the nav labels it, in snake case; the
+        // mapping must not send two names to one pane.
+        let names = [
+            ("general", "General"),
+            ("updates", "Updates"),
+            ("safety", "Safety"),
+            ("agents", "Agents (MCP)"),
+            ("diagnostics", "Diagnostics"),
+            ("about", "About"),
+        ];
+        assert_eq!(names.len(), crate::settings::Pane::ALL.len());
+        for (name, label) in names {
+            let pane: SettingsPane =
+                serde_json::from_value(json!(name)).expect(name);
+            assert_eq!(pane.pane().label(), label);
+        }
+    }
+
+    #[test]
+    fn marketing_is_off_unless_asked_and_never_shows_dev_only_panes() {
+        let steps = json!([
+            {"op": "settings", "pane": "diagnostics"},
+            {"op": "capture", "name": "x.png"}
+        ]);
+        let plain = script(&steps);
+        assert!(!Scenario::parse(&plain).expect("valid").marketing);
+        let marketing = plain.replacen('{', "{\"marketing\": true,", 1);
+        assert!(Scenario::parse(&marketing).is_err());
+        let updates = marketing.replace("diagnostics", "updates");
+        assert!(Scenario::parse(&updates).is_err());
+        let about = marketing.replace("diagnostics", "about");
+        assert!(Scenario::parse(&about).expect("valid").marketing);
+    }
+
+    #[test]
     fn usage_history_compares_only_when_asked() {
         let scenario = Scenario::parse(&script(&json!([
             {"op": "usage_history"},
@@ -263,6 +386,8 @@ mod tests {
     fn parses_all_steps_and_rejects_mistyped_fields() {
         let steps = json!([
             {"op": "settings"},
+            {"op": "settings", "pane": "agents"},
+            {"op": "setup", "state": {"type": "agent", "client": "Claude Code"}},
             {"op": "setup", "state": {"type": "size_units", "units": "decimal"}},
             {"op": "setup", "state": {"type": "legend", "kind": "code"}},
             {"op": "setup", "state": {"type": "select", "path": "a/b"}},
@@ -311,6 +436,12 @@ mod tests {
             json!([{"op": "setup", "state": {"type": "disk_free", "gb": 0}}]),
             json!([{"op": "setup", "state": {"type": "disk_free"}}]),
             json!([{"op": "setup", "state": {"type": "disk_free", "gb": -1}}]),
+            json!([{"op": "settings", "pane": "network"}]),
+            json!([{"op": "setup", "state": {"type": "agent", "client": ""}}]),
+            json!([{"op": "setup", "state": {"type": "agent", "client": " Codex"}}]),
+            json!([{"op": "setup", "state": {"type": "agent", "client": "a\nb"}}]),
+            json!([{"op": "setup", "state": {"type": "agent",
+                "client": "an agent with a very long name"}}]),
         ] {
             assert!(Scenario::parse(&script(&steps)).is_err());
         }

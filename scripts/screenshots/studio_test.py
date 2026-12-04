@@ -1,4 +1,5 @@
-"""riley's home matches the README picture; the portfolio scripts clean up."""
+"""riley's home matches the README picture; the portfolio and site scripts
+clean up and name only what the home holds."""
 
 import importlib.util
 import json
@@ -27,9 +28,16 @@ README_FOLDERS = {
 }
 
 
-def scenarios():
+SITE = SCRIPTS.parent / "site"
+
+
+def scenarios(folder=SCRIPTS / "portfolio"):
     return {path.name: json.loads(path.read_text())
-            for path in sorted((SCRIPTS / "portfolio").glob("*.json"))}
+            for path in sorted(folder.glob("*.json"))}
+
+
+def site_scenarios():
+    return scenarios(SITE / "scenarios")
 
 
 def setup_paths(scenario, kind):
@@ -72,7 +80,11 @@ class PlanTests(unittest.TestCase):
         # A renamed fixture folder must fail here, not as a refused setup
         # step halfway through a render.
         named = 0
-        for name, scenario in scenarios().items():
+        # Keyed by folder too: a site scenario named like a portfolio one
+        # must not hide it from this check.
+        every = {**{f"portfolio/{n}": v for n, v in scenarios().items()},
+                 **{f"site/{n}": v for n, v in site_scenarios().items()}}
+        for name, scenario in every.items():
             for step in scenario["steps"]:
                 path = step.get("state", {}).get("path")
                 if path is not None:
@@ -115,6 +127,61 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(sorted(captures), [
             "01-treemap.png", "02-review.png", "03-agent-request.png",
             "04-chooser.png", "05-treemap-suggestion.png"])
+
+
+class SiteTests(unittest.TestCase):
+    """The product pages' shots: scripts/site/screenshots.sh."""
+
+    def setUp(self):
+        self.entries = HOME.plan()
+        self.script = (SITE / "screenshots.sh").read_text()
+
+    def marked(self, scenario, kind):
+        return sum(bytes_below(self.entries, path)
+                   for path in setup_paths(site_scenarios()[scenario], kind))
+
+    def test_every_site_shot_is_marketing_2x_and_apparent(self):
+        # Marketing: Settings must never show this checkout's build.
+        for name, scenario in site_scenarios().items():
+            self.assertTrue(scenario.get("marketing"), name)
+            self.assertTrue(scenario["apparent_size"], name)
+            # 16:10, 3200 pixels wide at 2x, resized to 2400 for the pages.
+            # screenshots.sh's crops assume this size.
+            self.assertEqual(scenario["size"], [1600, 1000], name)
+
+    def test_the_script_publishes_every_capture_and_no_other(self):
+        # A capture the script does not convert would never reach the
+        # pages; a name it converts but no scenario captures fails late.
+        captures = {step["name"].removesuffix(".png")
+                    for scenario in site_scenarios().values()
+                    for step in scenario["steps"] if step["op"] == "capture"}
+        shots = set(re.search(r"for shot in ([^;]+); do",
+                              self.script)[1].replace("\\\n", " ").split())
+        # The rest are published as crops.
+        # One command, continued over lines with a backslash, not a later
+        # command's -crop.
+        shots |= set(re.findall(
+            r'magick "\$work/([a-z-]+)\.png"(?:[^\n]|\\\n)*?-crop',
+            self.script))
+        self.assertEqual(shots, captures)
+
+    def test_marks_stay_under_the_limit_except_the_agents_request(self):
+        # Past 5% the next mark is refused and the render fails; allow 1%
+        # of the 1 TB image for APFS's own use.
+        limit = 0.05 * 0.99 * 10**12
+        self.assertLess(self.marked("review.json", "mark"), limit)
+        self.assertLess(self.marked("agent.json", "agent_mark"), limit)
+        # That picture is the request waiting for the person.
+        self.assertGreater(
+            self.marked("agent-request.json", "agent_mark"), 0.05 * 10**12)
+
+    def test_an_agent_connects_before_it_marks(self):
+        for name, scenario in site_scenarios().items():
+            kinds = [step["state"]["type"] for step in scenario["steps"]
+                     if step["op"] == "setup"]
+            if "agent_mark" in kinds:
+                self.assertIn("agent", kinds[:kinds.index("agent_mark")],
+                              name)
 
 
 class WriteTests(unittest.TestCase):

@@ -1,0 +1,11 @@
+{
+  "size": [1600, 1000],
+  "theme": "flexoki_light",
+  "apparent_size": true,
+  "marketing": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "select", "path": "Projects/storefront"}},
+    {"op": "capture", "name": "treemap-light.png"}
+  ]
+}

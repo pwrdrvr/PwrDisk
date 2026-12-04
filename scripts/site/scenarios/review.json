@@ -1,0 +1,21 @@
+{
+  "size": [1600, 1000],
+  "theme": "tokyo_night",
+  "apparent_size": true,
+  "marketing": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/design-system/node_modules"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Dropbox/.stversions"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/storefront/.next"}},
+    {"op": "setup", "state": {"type": "mark", "path": ".Trash"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/ledger-sync/target/debug/incremental"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Library/Developer/Xcode/iOS DeviceSupport"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/storefront/.turbo"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Library/Caches"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Library/Logs"}},
+    {"op": "capture", "name": "marked.png"},
+    {"op": "setup", "state": {"type": "review"}},
+    {"op": "capture", "name": "review.png"}
+  ]
+}

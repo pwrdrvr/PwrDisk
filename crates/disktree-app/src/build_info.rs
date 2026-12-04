@@ -62,6 +62,28 @@ impl BuildInfo {
         }
     }
 
+    /// This version as its release installs it, for the product pages'
+    /// screenshots: built from its tag, with no commit, branch or checkout
+    /// of the machine that rendered them. Gated like the renderer, which
+    /// only exists on macOS.
+    #[cfg(any(test, all(feature = "screenshots", target_os = "macos")))]
+    pub fn marketing() -> Self {
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        Self {
+            tag: Some(format!("v{version}")),
+            version,
+            profile: "release",
+            arch: std::env::consts::ARCH,
+            commit: None,
+            subject: None,
+            commit_time: None,
+            branch: None,
+            dirty: false,
+            checkout: None,
+            built_at: None,
+        }
+    }
+
     #[cfg(test)]
     /// Contrived, for tests: a worktree on a
     /// branch with nothing uncommitted.
@@ -241,6 +263,25 @@ mod tests {
             assert_eq!(commit.len(), 40, "{commit}");
         }
         assert_eq!(build.built_at.is_some(), build.dirty);
+    }
+
+    #[test]
+    fn the_marketing_build_is_this_release_and_names_no_machine() {
+        // The product pages' screenshots: About must read as a release of
+        // this version, with nothing about the machine that rendered it.
+        let build = BuildInfo::marketing();
+        assert!(build.is_release());
+        assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(build.checkout, None);
+        assert_eq!(build.branch, None);
+        assert_eq!(build.commit, None);
+        assert_eq!(build.built_at, None);
+        let report = build.report();
+        assert!(!report.contains("/Users/"), "{report}");
+        assert_eq!(
+            build.header_line("Stable"),
+            format!("Built from v{} \u{00b7} Stable", build.version)
+        );
     }
 
     #[test]

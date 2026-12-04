@@ -222,7 +222,10 @@ pub struct SettingsWindow {
     copied_reset: Option<gpui_kit::Task<()>>,
     /// Agents (MCP)'s commands: the executable does not move while it
     /// runs, so they are built once rather than on every redraw.
-    connect: Vec<crate::agent::Connect>,
+    pub(crate) connect: Vec<crate::agent::Connect>,
+    /// The build About describes, when not this binary: the product
+    /// pages' screenshots show a release.
+    pub(crate) build: Option<BuildInfo>,
     /// Why the last pick could not be saved.
     pub note: Option<String>,
     /// The saved removal limit, as Safety shows it: read when the window
@@ -256,6 +259,7 @@ impl SettingsWindow {
                 &std::env::current_exe()
                     .unwrap_or_else(|_| PathBuf::from("pwrdisk")),
             ),
+            build: None,
             note: None,
             focus: cx.focus_handle(),
             pane_scroll: gpui_kit::ScrollHandle::new(),
@@ -1335,7 +1339,7 @@ impl SettingsWindow {
     }
 
     fn about(&self, theme: &Theme, cx: &Context<'_, Self>) -> Div {
-        let build = BuildInfo::current();
+        let build = self.build.clone().unwrap_or_else(BuildInfo::current);
         let channel = updater::selection()
             .resolve(&updater::installed_version())
             .to_string();

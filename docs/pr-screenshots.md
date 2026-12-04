@@ -25,7 +25,8 @@ on its worker threads, even with `--test-threads=1`.
 This is opt-in development tooling. `screenshots` enables GPUI test support
 and PNG encoding; a release build with that feature is a compile error.
 Normal builds reject the screenshot command before normal startup. The
-mode skips startup hooks, logging, updates and the agent link. It applies
+mode skips startup hooks, logging, updates and the agent link (the
+`agent` setup hook below binds a stand-in). It applies
 a fixed theme without the native theme watcher. `cargo xtask lint` checks
 both feature configurations, and `cargo xtask test` covers the scenario
 parser and script adapters on CI.
@@ -92,6 +93,13 @@ renderer scale; the command prints both sizes. Keep the same Mac and fonts
 for before and after. Optional `"apparent_size": true` weighs files by
 apparent length, as the toolbar's Sizes: Apparent does, so a tree of sparse
 files can stand in for a large disk; the toolbar then shows that setting.
+Optional `"marketing": true` draws what a release install draws, for the
+product pages: Settings › About shows a release of this version with no
+commit, branch or checkout, and Agents (MCP) names
+`/Applications/PwrDisk.app` instead of this checkout's binary. A marketing
+scenario cannot open Settings › Diagnostics, which lists the build machine,
+or Updates, which says a checkout build was not installed from a release.
+Settings › Safety always shows the default limit, never the operator's.
 
 ```json
 {
@@ -122,6 +130,7 @@ The simulated clock still advances tooltip delays and other timed tasks.
 | `wait`, `ms` | Advance the deterministic clock, up to 60000 ms per step; useful for tooltips. |
 | `capture`, `name`, `pointer` | Write a PNG. `pointer` defaults false; true draws an arrow at the last hover/click. |
 | `setup`, `state` | A named app state hook, described below. |
+| `settings`, `pane` | Switch to the Settings window on `pane`: `general` (the default), `updates`, `safety`, `agents`, `diagnostics` or `about`. |
 | `usage_history`, `compare` | Switch to the Usage History window over two invented reports of the fixture root, written to `/Volumes/Fixtures/usage-reports`, with Before and After picked; `compare: true` also runs Compare. `scripts/screenshots/usage-history.json` captures both. |
 
 Setup hooks are `legend` with a `kind` (the core category name, such as
@@ -133,6 +142,12 @@ and open its crumb's sibling menu, and `review`, `file_list`, `help` or
 through the window's agent handling with no link; past the limit it waits
 in Review as the agent's request, and `scripts/screenshots/agent-request.json`
 captures that gate.
+`agent` with a `client` name (1 to 24 printable characters, no
+surrounding spaces) connects that
+client as its hello would, over a stand-in link in a fresh temporary
+folder that nothing else can reach: the header and Settings › Agents (MCP)
+then name it, and later `agent_mark` steps update what it last did. It
+never touches the operator's own link.
 `legend` cycles that category as a click does. Marks obey the normal guards
 and capacity limit; a refused mark fails the scenario. Setup does not
 confirm removal. Never use clicks to approve removal, open the source
@@ -247,7 +262,7 @@ the treemap with a suggestion selected. Each is the light theme at
 usual 2x renderer scale, which the command prints for each capture.
 Rendering takes a few seconds after the build.
 
-The data is riley's invented home folder, the one in `assets/screenshot.png`:
+The data is riley's invented home folder, the one in the README's pictures:
 673 GB on a 1 TB volume with 21 GB free. `studio.sh` makes a hidden, sparse
 APFS image named Studio, mounts it at `/Volumes/Studio`, fills
 `/Volumes/Studio/riley` with `studio_home.py`, runs the command and
@@ -259,9 +274,26 @@ back from the run, so "2 days ago" stays true. `studio_test.py` checks the
 folder totals against the picture and that every scenario's paths exist.
 
 The window draws no title-bar buttons offscreen, so the strip left of the
-logo is empty. The README picture was a desktop capture framed on a
-gradient; regenerating it from these scenarios changes a README asset, so
-do that in its own PR.
+logo is empty.
+
+## The README and product pages
+
+The README's pictures are not in this repository. They are the product
+pages' screenshots, served from `https://pwrdrvr.com/pwrdisk/screenshots/`
+by the `pwrdrvr/pwrdrvr.github.io` repo, so their bytes never enter this
+repo's history. Never commit a README image here. To regenerate them, from
+a checkout of each repo, with CPUs reserved:
+
+```sh
+scripts/site/screenshots.sh ~/pwrdrvr/pwrdrvr.github.io/public/pwrdisk
+```
+
+It renders `scripts/site/scenarios/*.json` over riley's home on the Studio
+image, as `portfolio.sh` does, and writes WebPs, the social card and the
+pages' icons there. Every site scenario sets `marketing`. Its PNGs stay in
+the gitignored `.local/site-screenshots/` to look at. Look at each image,
+then commit them in the pages repo; its `docs/pwrdisk.md` has the rules.
+Keep the file names stable: the README links them.
 
 ## When this needs the lab or the operator
 
