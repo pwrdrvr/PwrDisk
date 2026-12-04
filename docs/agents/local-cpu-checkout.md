@@ -68,10 +68,14 @@ Set the budget, `N` below, in the environment so that it reaches the
 `cargo` processes `cargo xtask` and `make` start for you:
 
 ```sh
-N=4  # the granted CPU count
+# Heavy work: N is the heavy grant, such as 16 of 18.
+N=16
+CARGO_BUILD_JOBS=$N cargo xtask lint
 CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N \
     cargo xtask test
-CARGO_BUILD_JOBS=$N cargo xtask lint
+
+# A focused test on a built target directory: N is 4.
+N=4
 CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N \
     cargo test -p disktree-core scan::
 ```
@@ -90,9 +94,13 @@ CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N \
   test binary runs at once, doctests included.
 * **`RAYON_NUM_THREADS`** sizes rayon's global pool, which also sizes the
   scanner's shared walk pool in tests. Tests that ask for a fixed worker
-  count still get it. Never set it for a benchmark.
-* Linkers run outside the jobserver and use a few threads briefly; the two
-  CPUs left free by the heavy budget absorb them.
+  count still get it. Never set it for a benchmark. Test threads can each
+  drive that pool, so a scan-heavy test binary can briefly keep about
+  twice `N` threads busy; for a long scan-heavy filter, halve
+  `RUST_TEST_THREADS`.
+* Linkers run outside the jobserver and use several threads for a moment.
+  Under the heavy budget, the two spare CPUs absorb them; a focused run
+  accepts that short overrun.
 
 ## Reserving capacity
 
@@ -101,17 +109,19 @@ CARGO_BUILD_JOBS=$N RUST_TEST_THREADS=$N RAYON_NUM_THREADS=$N \
    that covers the run, and an `idempotencyKey`. Set `units` to the CPU
    count on a counted resource; omit it on an exclusive one. Keep
    `expectedDurationMs` close to the run's real length: the grant ends at
-   that deadline, and the pool queues by backfill, so a later request that
-   fits starts ahead of a larger one only if its deadline cannot delay the
-   larger one. An honest short estimate starts sooner than a generous one.
+   that deadline. When discovery reports the resource's `queueOrder` as
+   `backfill`, a later request that fits starts ahead of a larger one only
+   if its deadline cannot delay the larger one, so an honest short estimate
+   starts sooner than a generous one. A `fifo` resource grants in order.
 2. **Hold one checkout per resource at a time.** While you hold part of the
    pool, a request for more is refused unless it can start at once, and a
    second queued request is refused. Release first, then request the total
    the next command needs. Holding slots while waiting for more can stall
    the whole queue until your deadline.
 3. **Wait for the grant; never poll.** Start only once the request is
-   granted. If it queues, call `resource_checkout_wait` with the original
-   request's key and a `continuation` that says what to run once granted,
+   granted. If it queues, call `resource_checkout_wait` with the
+   `resourceId`, the original request's `idempotencyKey` and a
+   `continuation` that says what to run once granted,
    then end the turn; PwrAgent starts a turn when the grant arrives. Never
    sleep, loop or poll `resource_checkout_status` for a grant. Cancel a
    queued request you no longer need with `kind: "cancel_request"` and its
