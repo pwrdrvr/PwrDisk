@@ -281,7 +281,8 @@ impl GitStore {
         jobs
     }
 
-    /// A job ended. False when its answer is no longer wanted.
+    /// Release the matching job's slot. Only the current generation's
+    /// answer is kept.
     pub fn finish(&mut self, job: &Job, probe: Probe, now: Instant) -> bool {
         if !self
             .running
@@ -291,11 +292,10 @@ impl GitStore {
             return false;
         }
         self.running.remove(&job.path);
-        if job.generation != self.generation {
-            return false;
+        if job.generation == self.generation {
+            self.answers
+                .insert(job.path.clone(), Answer { probe, at: now });
         }
-        self.answers
-            .insert(job.path.clone(), Answer { probe, at: now });
         true
     }
 
@@ -597,14 +597,46 @@ mod tests {
             assert_eq!(store.shown(&next), Shown::Asking);
         }
 
-        assert!(!store.finish(&old[0], clean(), now));
+        assert!(store.finish(&old[0], clean(), now));
         let new = store.next_jobs(now);
         assert_eq!(new.len(), 1, "only one process slot was released");
         assert_eq!(new[0].path, path("new-selection"));
         assert_eq!(store.shown(&old[0].path), Shown::Asking);
-        assert!(!store.finish(&old[1], clean(), now));
+        assert!(store.finish(&old[1], clean(), now));
         assert!(store.finish(&new[0], clean(), now));
         assert_eq!(store.shown(&new[0].path), Shown::Answer(&clean()));
+    }
+
+    #[test]
+    fn a_replacement_waits_for_its_own_path_to_finish() {
+        let now = Instant::now();
+        for order in [[0, 1], [1, 0]] {
+            let mut store = GitStore::new(now);
+            let old = fill_slots(&mut store, now);
+            let path = &old[0].path;
+            store.clear();
+            assert_eq!(store.want(path, Ask::Direct, now), Wanted::Pending);
+            assert!(store.next_jobs(now).is_empty(), "both slots are busy");
+
+            let mut replacements = Vec::new();
+            for index in order {
+                assert!(store.finish(&old[index], Probe::TimedOut, now));
+                assert_eq!(store.shown(path), Shown::Asking);
+                let started = store.next_jobs(now);
+                let should_start = index == 0;
+                assert_eq!(
+                    started.len(),
+                    usize::from(should_start),
+                    "completion order {order:?}, released job {index}"
+                );
+                assert!(started.iter().all(|job| job.path == *path));
+                replacements.extend(started);
+            }
+            assert_eq!(replacements.len(), 1);
+            assert!(store.finish(&replacements[0], clean(), now));
+            assert_eq!(store.shown(path), Shown::Answer(&clean()));
+            assert!(store.next_jobs(now).is_empty());
+        }
     }
 
     #[test]
@@ -617,7 +649,7 @@ mod tests {
 
         store.clear();
         assert!(jobs.iter().all(|job| job.cancel.load(Ordering::Relaxed)));
-        assert!(!store.finish(&jobs[0], clean(), t0), "an old generation");
+        assert!(store.finish(&jobs[0], clean(), t0), "released its slot");
         assert_eq!(store.shown(&jobs[0].path), Shown::Asking);
         assert!(store.next_jobs(t0).is_empty(), "the queue went too");
     }
