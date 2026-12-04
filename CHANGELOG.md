@@ -7,6 +7,25 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.28.0
+
+- Scan memory - Store large scan trees more compactly while keeping every
+  file and its details. In a whole-disk APFS benchmark with 50 million
+  entries and clone accounting enabled, peak memory fell from 5.47 GiB
+  to 1.13 GiB and median scan time fell from 175 to 165 seconds.
+- Debian and Ubuntu - Install PwrDisk with APT using the new amd64 and
+  arm64 `.deb` packages. The release also includes the Linux tarballs
+  for per-user installs.
+- Treemap - Lay out folders with many children by ranking only the tiles
+  that will be shown. Keep the side panel steady when crossing a narrow
+  gutter between tiles, while clicks and keyboard actions update it
+  immediately.
+- Review and marks - Reduce repeated work when updating space estimates
+  and attributing many marked paths to their volumes. Batch unmarking
+  through MCP now updates the mark list in one pass.
+- Git status - Keep the number of simultaneous checkout probes bounded
+  when scans reset or earlier probes are still shutting down.
+
 ## v0.27.1
 
 - Size wording - Rename On disk to Allocated: every file's allocation,
