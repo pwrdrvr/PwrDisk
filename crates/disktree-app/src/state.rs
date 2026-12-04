@@ -254,11 +254,12 @@ struct Drag {
 /// How far a press may wander, in pixels, and still be a click.
 const DRAG_SLOP: f32 = 4.0;
 
-/// How long the pointer rests on a tile before the panel describes it.
-/// A moving pointer crosses a parent's name band, or the gap between two
-/// tiles, in less time than this, so the panel goes from one tile to the
-/// next without flashing the parent between them. Under 100 ms, the delay
-/// still reads as immediate.
+/// How long the pointer rests in the gutter between an open directory's
+/// children before the panel describes that directory. A pointer going
+/// from one child to the next crosses the gutter in a few milliseconds,
+/// and a slow one in a few tens, so the panel goes from tile to tile
+/// without flashing the parent between them. Tiles and name bands are
+/// described at once; only the gutter waits.
 pub const HOVER_SETTLE: Duration = Duration::from_millis(80);
 
 /// What the push bar is pushing toward, for the status bar and the mosaic.
@@ -791,10 +792,11 @@ pub struct Disktree {
     /// When the pointer came to the tile it is on: a hover asks git only
     /// once it has stayed `git_store::DWELL`.
     hover_since: Option<Instant>,
-    /// The hovered tile the panel describes: the tile under the pointer
-    /// once it has stayed there [`HOVER_SETTLE`]. Until then the panel
-    /// keeps describing the last one, so a pointer crossing a parent's
-    /// name band between two tiles does not flash the parent.
+    /// The hovered tile the panel describes: the tile under the pointer,
+    /// except while the pointer is in a directory's gutter, between its
+    /// children, for less than [`HOVER_SETTLE`]. Then the panel keeps
+    /// describing the last one, so crossing from one child to the next
+    /// does not flash the parent.
     panel_hover: Option<Vec<usize>>,
     /// Hands `hovered` to `panel_hover` when the pointer has rested.
     /// Replacing it drops the old timer, which cancels it.
@@ -3188,8 +3190,9 @@ impl Disktree {
     }
 
     /// The tile the panel describes: like [`Self::action_target`], but a
-    /// hover counts only once it has settled, so the panel does not
-    /// flicker through every tile a moving pointer crosses.
+    /// pointer in the gutter between children counts only once it has
+    /// rested there, so crossing between two tiles does not flash their
+    /// parent.
     pub fn panel_target(&self) -> Option<Vec<usize>> {
         if self.pointer_active {
             self.panel_hover.clone().or_else(|| self.selected.clone())
@@ -3198,7 +3201,7 @@ impl Disktree {
         }
     }
 
-    /// Restart the wait before the panel describes the hovered tile.
+    /// Restart the wait before the panel describes the hovered gutter.
     fn settle_hover_later(&mut self, cx: &Context<'_, Self>) {
         let task = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(HOVER_SETTLE).await;
@@ -3213,8 +3216,8 @@ impl Disktree {
         self.hover_settle = Some(task);
     }
 
-    /// Let the panel describe the hovered tile now: a click or a key on it
-    /// is deliberate, not a pointer passing through.
+    /// Let the panel describe the hovered tile now: the pointer is on it,
+    /// not passing through a gutter, or a click or a key chose it.
     fn settle_hover_now(&mut self) {
         self.hover_settle = None;
         self.panel_hover = self.hovered.clone();
@@ -4032,6 +4035,20 @@ impl Disktree {
         let (base_x, base_y) = self.view.unproject(x, y);
         let tiles = self.layout()?;
         hit(tiles, base_x, base_y).map(|tile| tile.crumbs().to_vec())
+    }
+
+    /// Whether the point is in a gutter: on an open directory, which has a
+    /// name band, but on neither its band nor any of its children. No
+    /// tile at all counts too, since only a gap is there.
+    pub fn in_gutter(&mut self, x: f32, y: f32) -> bool {
+        let (base_x, base_y) = self.view.unproject(x, y);
+        let Some(tiles) = self.layout() else {
+            return true;
+        };
+        hit(tiles, base_x, base_y).is_none_or(|tile| {
+            tile.header
+                .is_some_and(|band| !band.contains(base_x, base_y))
+        })
     }
 
     // ── view ────────────────────────────────────────────────────────────
@@ -5772,9 +5789,19 @@ impl Disktree {
         self.pointer = Some(local);
         self.pointer_active = true;
         let previous = self.hovered.clone();
-        self.hovered = self.tile_at(local.x.as_f32(), local.y.as_f32());
+        let (x, y) = (local.x.as_f32(), local.y.as_f32());
+        self.hovered = self.tile_at(x, y);
         if self.hovered != previous {
             self.hover_since = Some(cx.background_executor().now());
+        }
+        // On a tile or a name band the panel follows at once. In a gutter
+        // it waits, counted from when the pointer reached that tile, and a
+        // tile reached before then takes over without the parent showing.
+        if !self.in_gutter(x, y) {
+            self.settle_hover_now();
+        } else if self.hovered != previous
+            || (self.hover_settle.is_none() && self.panel_hover != self.hovered)
+        {
             self.settle_hover_later(cx);
         }
         // The cursor tooltip is positioned from `pointer`, so a move *within*

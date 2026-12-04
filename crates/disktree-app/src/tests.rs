@@ -2858,13 +2858,51 @@ fn hover_on(view: &Entity<Disktree>, cx: &mut Window, path: &Path) {
     draw(cx);
 }
 
-/// The panel describes a hovered tile only once the pointer has rested on
-/// it for `HOVER_SETTLE`; before that it keeps the last one it described.
-/// Checked against that model over sweeps between two sibling tiles and
-/// the parent whose name band lies between them, with rests both shorter
-/// and longer than the settle time.
+/// A point in the gutter of the open directory `path`: on its tile, off
+/// its name band and off every child, so the pointer is on the directory
+/// only because it is between children.
+fn gutter_of(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    path: &Path,
+) -> Point<Pixels> {
+    update(view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(path).expect("a path in the tree");
+        let tile = app
+            .layout()
+            .and_then(|tiles| {
+                tiles.iter().find(|tile| tile.crumbs() == crumbs).cloned()
+            })
+            .expect("the tile is drawn");
+        assert!(tile.header.is_some(), "the directory is drawn open");
+        let screen = app.view.project(tile.rect);
+        // Half-pixel steps: gutters are a pixel or two wide.
+        let steps = |from: f32, length: f32| {
+            (0..(length * 2.0) as usize)
+                .map(move |step| from + step as f32 / 2.0)
+        };
+        let (x, y) = steps(screen.y, screen.h)
+            .flat_map(|y| steps(screen.x, screen.w).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                app.tile_at(x, y).as_deref() == Some(crumbs.as_slice())
+                    && app.in_gutter(x, y)
+            })
+            .expect("a gutter between the children");
+        let origin = app.treemap_origin.get();
+        Point::new(origin.x + px(x), origin.y + px(y))
+    })
+}
+
+/// The panel follows the pointer onto a tile or a name band at once. In
+/// the gutter between an open directory's children it keeps the last
+/// tile until the pointer has rested there `HOVER_SETTLE`, so crossing
+/// from one child to the next never flashes the parent. Checked against
+/// that model over seeded sweeps between two tiles, their parent's band
+/// and its gutter, with rests shorter and longer than the settle time.
 #[gpui_kit::test]
-fn the_panel_follows_a_hover_only_once_it_settles(cx: &mut TestAppContext) {
+fn the_panel_skips_a_parent_crossed_between_its_children(
+    cx: &mut TestAppContext,
+) {
     use crate::state::HOVER_SETTLE;
     use std::time::Duration;
 
@@ -2873,17 +2911,31 @@ fn the_panel_follows_a_hover_only_once_it_settles(cx: &mut TestAppContext) {
     let (view, cx) = view_over(temp.path(), cx);
     cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
     draw(cx);
-    let targets = ["junk/blob.bin", "junk", "junk/deeper"]
-        .map(|name| temp.path().join(name));
-    let crumbs: Vec<Vec<usize>> = targets
-        .iter()
-        .map(|path| {
-            read(&view, cx, |app| app.crumbs_for_path(path))
-                .expect("in the tree")
-        })
-        .collect();
+    let junk = temp.path().join("junk");
+    // Where the pointer goes, the tile under it there, and whether that is
+    // a gutter.
+    let mut spots = Vec::new();
+    for name in ["junk/blob.bin", "junk", "junk/deeper"] {
+        let path = temp.path().join(name);
+        hover_on(&view, cx, &path);
+        let at = read(&view, cx, |app| app.pointer).expect("on the mosaic");
+        let origin = read(&view, cx, |app| app.treemap_origin.get());
+        let crumbs = read(&view, cx, |app| app.crumbs_for_path(&path));
+        spots.push((
+            Point::new(origin.x + at.x, origin.y + at.y),
+            crumbs,
+            false,
+        ));
+    }
+    let gutter = gutter_of(&view, cx, &junk);
+    spots.push((
+        gutter,
+        read(&view, cx, |app| app.crumbs_for_path(&junk)),
+        true,
+    ));
     let rests = [
-        Duration::from_millis(15),
+        Duration::from_millis(1),
+        Duration::from_millis(3),
         HOVER_SETTLE / 2,
         HOVER_SETTLE,
         HOVER_SETTLE * 2,
@@ -2894,51 +2946,66 @@ fn the_panel_follows_a_hover_only_once_it_settles(cx: &mut TestAppContext) {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (seed >> 16) as usize % below
     };
-    for sweep in 0..24 {
+    for sweep in 0..32 {
         update(&view, cx, Disktree::on_mouse_leave);
         let selected = read(&view, cx, |app| app.selected.clone());
         // The model: what the panel describes, and how long the pointer
         // has been on the tile it is on.
-        let mut shown: Option<usize> = None;
-        let mut on: Option<(usize, Duration)> = None;
-        for step in 0..6 {
-            let target = next(targets.len());
+        let mut shown: Option<Vec<usize>> = None;
+        let mut on: Option<(Option<Vec<usize>>, Duration)> = None;
+        for step in 0..8 {
+            let (at, crumbs, gutter) = spots[next(spots.len())].clone();
             let rest = rests[next(rests.len())];
-            hover_on(&view, cx, &targets[target]);
+            cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
             cx.executor().advance_clock(rest);
             cx.run_until_parked();
             draw(cx);
-            let stayed = match on {
-                Some((tile, stayed)) if tile == target => stayed + rest,
+            let stayed = match &on {
+                Some((tile, stayed)) if *tile == crumbs => *stayed + rest,
                 _ => rest,
             };
-            on = Some((target, stayed));
-            if stayed >= HOVER_SETTLE {
-                shown = Some(target);
+            on = Some((crumbs.clone(), stayed));
+            if !gutter || stayed >= HOVER_SETTLE {
+                shown = crumbs.clone();
             }
-            let expected = shown
-                .map(|index| crumbs[index].clone())
-                .or_else(|| selected.clone());
             assert_eq!(
                 read(&view, cx, Disktree::panel_target),
-                expected,
-                "sweep {sweep}, step {step}: rested {rest:?} on {:?}",
-                targets[target],
+                shown.clone().or_else(|| selected.clone()),
+                "sweep {sweep}, step {step}: rested {rest:?} at {at:?}, \
+                 gutter {gutter}",
             );
         }
     }
 
-    // A click describes the clicked tile at once.
+    // Child to gutter to child, quickly: the parent never shows.
+    let (blob, deeper) = (spots[0].clone(), spots[2].clone());
     update(&view, cx, Disktree::on_mouse_leave);
-    hover_on(&view, cx, &targets[2]);
-    cx.executor().advance_clock(HOVER_SETTLE);
-    cx.run_until_parked();
-    hover_on(&view, cx, &targets[0]);
-    press_on(&view, cx, &targets[0], 1);
-    assert_eq!(
-        read(&view, cx, Disktree::panel_target),
-        Some(crumbs[0].clone())
-    );
+    for (at, crumbs, _) in [blob.clone(), spots[3].clone(), deeper] {
+        cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(2));
+        cx.run_until_parked();
+        draw(cx);
+        let shown = read(&view, cx, Disktree::panel_target);
+        assert_ne!(shown, spots[1].1, "the parent flashed");
+        if crumbs != spots[3].1 {
+            assert_eq!(shown, crumbs);
+        }
+    }
+
+    // A click in the gutter describes the parent at once. Nothing is
+    // selected first, so the click selects rather than opens.
+    press(cx, "escape");
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_move(gutter, None, gpui_kit::Modifiers::default());
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: gutter,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    assert_eq!(read(&view, cx, Disktree::panel_target), spots[3].1);
 }
 
 fn probe_runs(runs: &std::sync::atomic::AtomicUsize) -> usize {
