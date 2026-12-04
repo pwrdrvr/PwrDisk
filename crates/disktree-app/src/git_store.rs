@@ -205,7 +205,11 @@ impl GitStore {
             waiting.path == path
                 || waiting.ask.by_selection() != ask.by_selection()
         });
-        if self.running.contains_key(path) {
+        if self
+            .running
+            .get(path)
+            .is_some_and(|cancel| !cancel.load(Ordering::Relaxed))
+        {
             return Wanted::Pending;
         }
         let ask = match self.answers.get(path) {
@@ -251,6 +255,9 @@ impl GitStore {
                 .queue
                 .iter()
                 .enumerate()
+                .filter(|(_, waiting)| {
+                    !self.running.contains_key(&waiting.path)
+                })
                 .min_by_key(|(_, waiting)| {
                     (waiting.ask, std::cmp::Reverse(waiting.wanted_at))
                 })
@@ -276,10 +283,17 @@ impl GitStore {
 
     /// A job ended. False when its answer is no longer wanted.
     pub fn finish(&mut self, job: &Job, probe: Probe, now: Instant) -> bool {
-        if job.generation != self.generation {
+        if !self
+            .running
+            .get(&job.path)
+            .is_some_and(|cancel| Arc::ptr_eq(cancel, &job.cancel))
+        {
             return false;
         }
         self.running.remove(&job.path);
+        if job.generation != self.generation {
+            return false;
+        }
         self.answers
             .insert(job.path.clone(), Answer { probe, at: now });
         true
@@ -305,8 +319,10 @@ impl GitStore {
         self.queue.clear();
     }
 
-    fn cancel_running(&mut self) {
-        for (_, cancel) in self.running.drain() {
+    fn cancel_running(&self) {
+        // A cancellation request does not mean the subprocess has exited.
+        // Keep its slot until the window receives completion.
+        for cancel in self.running.values() {
             cancel.store(true, Ordering::Relaxed);
         }
     }
@@ -561,6 +577,34 @@ mod tests {
             Wanted::Answered { .. }
         ));
         assert!(store.next_jobs(minute).is_empty());
+    }
+
+    #[test]
+    fn cancelled_probes_keep_their_slots_until_they_finish() {
+        let now = Instant::now();
+        let mut store = GitStore::new(now);
+        let old = fill_slots(&mut store, now);
+        store.clear();
+
+        // A scan can finish and a checkout can be selected before the
+        // previous generation acknowledges cancellation.
+        for next in [old[0].path.clone(), path("new-selection")] {
+            assert_eq!(store.want(&next, Ask::Direct, now), Wanted::Pending);
+            assert!(
+                store.next_jobs(now).is_empty(),
+                "both cancelled probes still own process slots"
+            );
+            assert_eq!(store.shown(&next), Shown::Asking);
+        }
+
+        assert!(!store.finish(&old[0], clean(), now));
+        let new = store.next_jobs(now);
+        assert_eq!(new.len(), 1, "only one process slot was released");
+        assert_eq!(new[0].path, path("new-selection"));
+        assert_eq!(store.shown(&old[0].path), Shown::Asking);
+        assert!(!store.finish(&old[1], clean(), now));
+        assert!(store.finish(&new[0], clean(), now));
+        assert_eq!(store.shown(&new[0].path), Shown::Answer(&clean()));
     }
 
     #[test]
