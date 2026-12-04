@@ -27,6 +27,11 @@ done, and it must not fix anything: a red local run is the same signal CI gives.
 On Windows, where there is no make, run `cargo xtask lint`, `cargo xtask test`
 and `cargo build --release` directly; CI runs the gate on both systems.
 
+Before any build, test, lint or benchmark, follow
+[local CPU checkout](local-cpu-checkout.md): reserve CPUs through PwrAgent
+Resources when its tools are available, and cap `CARGO_BUILD_JOBS` and test
+threads to the budget. Benchmarks reserve the whole machine.
+
 Run headless checks on the matching platform and in CI. For Linux builds
 and tests, use the existing commands in `.github/workflows/ci.yml`. Run
 SSH integration with `bun scripts/test-ssh.ts` and mount-namespace checks
