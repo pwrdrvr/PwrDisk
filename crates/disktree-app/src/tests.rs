@@ -2858,6 +2858,89 @@ fn hover_on(view: &Entity<Disktree>, cx: &mut Window, path: &Path) {
     draw(cx);
 }
 
+/// The panel describes a hovered tile only once the pointer has rested on
+/// it for `HOVER_SETTLE`; before that it keeps the last one it described.
+/// Checked against that model over sweeps between two sibling tiles and
+/// the parent whose name band lies between them, with rests both shorter
+/// and longer than the settle time.
+#[gpui_kit::test]
+fn the_panel_follows_a_hover_only_once_it_settles(cx: &mut TestAppContext) {
+    use crate::state::HOVER_SETTLE;
+    use std::time::Duration;
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+    let targets = ["junk/blob.bin", "junk", "junk/deeper"]
+        .map(|name| temp.path().join(name));
+    let crumbs: Vec<Vec<usize>> = targets
+        .iter()
+        .map(|path| {
+            read(&view, cx, |app| app.crumbs_for_path(path))
+                .expect("in the tree")
+        })
+        .collect();
+    let rests = [
+        Duration::from_millis(15),
+        HOVER_SETTLE / 2,
+        HOVER_SETTLE,
+        HOVER_SETTLE * 2,
+    ];
+    // A fixed linear congruential sequence, so a failure replays.
+    let mut seed = 0x2545_f491_u32;
+    let mut next = |below: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % below
+    };
+    for sweep in 0..24 {
+        update(&view, cx, Disktree::on_mouse_leave);
+        let selected = read(&view, cx, |app| app.selected.clone());
+        // The model: what the panel describes, and how long the pointer
+        // has been on the tile it is on.
+        let mut shown: Option<usize> = None;
+        let mut on: Option<(usize, Duration)> = None;
+        for step in 0..6 {
+            let target = next(targets.len());
+            let rest = rests[next(rests.len())];
+            hover_on(&view, cx, &targets[target]);
+            cx.executor().advance_clock(rest);
+            cx.run_until_parked();
+            draw(cx);
+            let stayed = match on {
+                Some((tile, stayed)) if tile == target => stayed + rest,
+                _ => rest,
+            };
+            on = Some((target, stayed));
+            if stayed >= HOVER_SETTLE {
+                shown = Some(target);
+            }
+            let expected = shown
+                .map(|index| crumbs[index].clone())
+                .or_else(|| selected.clone());
+            assert_eq!(
+                read(&view, cx, Disktree::panel_target),
+                expected,
+                "sweep {sweep}, step {step}: rested {rest:?} on {:?}",
+                targets[target],
+            );
+        }
+    }
+
+    // A click describes the clicked tile at once.
+    update(&view, cx, Disktree::on_mouse_leave);
+    hover_on(&view, cx, &targets[2]);
+    cx.executor().advance_clock(HOVER_SETTLE);
+    cx.run_until_parked();
+    hover_on(&view, cx, &targets[0]);
+    press_on(&view, cx, &targets[0], 1);
+    assert_eq!(
+        read(&view, cx, Disktree::panel_target),
+        Some(crumbs[0].clone())
+    );
+}
+
 fn probe_runs(runs: &std::sync::atomic::AtomicUsize) -> usize {
     runs.load(std::sync::atomic::Ordering::SeqCst)
 }

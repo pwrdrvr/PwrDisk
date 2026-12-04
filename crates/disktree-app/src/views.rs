@@ -1393,7 +1393,7 @@ fn panel_checkout(app: &mut Disktree) -> Option<std::path::PathBuf> {
 
 /// The tile git may be asked about: a selected one, never the scan root.
 fn git_target(app: &Disktree) -> Option<Vec<usize>> {
-    app.action_target().filter(|target| !target.is_empty())
+    app.panel_target().filter(|target| !target.is_empty())
 }
 
 /// Width, in rem, below which the side panel gives the mosaic its room.
@@ -3919,7 +3919,7 @@ fn selection_section(
         .flex_col()
         // Compact, tighter, so the lists below start in sight.
         .gap(if compact { space::SM } else { space::MD });
-    let target = app.action_target().unwrap_or_else(|| app.crumbs.clone());
+    let target = app.panel_target().unwrap_or_else(|| app.crumbs.clone());
     let Some(node) = app.node_at(&target) else {
         return section.child(widgets::eyebrow("Selection", cx)).child(
             div()
@@ -4923,7 +4923,7 @@ fn worth_section(
     if app.insights.is_empty() {
         return section;
     }
-    let selected = app.action_target();
+    let selected = app.panel_target();
     for (index, candidate) in app.insights.iter().enumerate() {
         let Some(node) = app.node_at(&candidate.crumbs) else {
             continue;

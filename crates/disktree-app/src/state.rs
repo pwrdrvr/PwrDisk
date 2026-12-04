@@ -254,6 +254,13 @@ struct Drag {
 /// How far a press may wander, in pixels, and still be a click.
 const DRAG_SLOP: f32 = 4.0;
 
+/// How long the pointer rests on a tile before the panel describes it.
+/// A moving pointer crosses a parent's name band, or the gap between two
+/// tiles, in less time than this, so the panel goes from one tile to the
+/// next without flashing the parent between them. Under 100 ms, the delay
+/// still reads as immediate.
+pub const HOVER_SETTLE: Duration = Duration::from_millis(80);
+
 /// What the push bar is pushing toward, for the status bar and the mosaic.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PushCue {
@@ -784,6 +791,14 @@ pub struct Disktree {
     /// When the pointer came to the tile it is on: a hover asks git only
     /// once it has stayed `git_store::DWELL`.
     hover_since: Option<Instant>,
+    /// The hovered tile the panel describes: the tile under the pointer
+    /// once it has stayed there [`HOVER_SETTLE`]. Until then the panel
+    /// keeps describing the last one, so a pointer crossing a parent's
+    /// name band between two tiles does not flash the parent.
+    panel_hover: Option<Vec<usize>>,
+    /// Hands `hovered` to `panel_hover` when the pointer has rested.
+    /// Replacing it drops the old timer, which cancels it.
+    hover_settle: Option<gpui_kit::Task<()>>,
     /// Whether the directory the panel describes is a checkout, by path.
     /// Finding out is a `stat`, and the panel draws on every frame, so it
     /// is asked again only when the selection or the tree changes.
@@ -1129,6 +1144,8 @@ impl Disktree {
             git_probe: default_git_probe(),
             git_wake: None,
             hover_since: None,
+            panel_hover: None,
+            hover_settle: None,
             checkout: None,
             device: None,
             full_disk_access: None,
@@ -2195,7 +2212,7 @@ impl Disktree {
         self.file_page = 0;
         self.crumbs.clear();
         self.selected = None;
-        self.hovered = None;
+        self.clear_hover();
         self.view = View::default();
         self.cache = None;
         self.insights.clear();
@@ -3170,6 +3187,46 @@ impl Disktree {
         }
     }
 
+    /// The tile the panel describes: like [`Self::action_target`], but a
+    /// hover counts only once it has settled, so the panel does not
+    /// flicker through every tile a moving pointer crosses.
+    pub fn panel_target(&self) -> Option<Vec<usize>> {
+        if self.pointer_active {
+            self.panel_hover.clone().or_else(|| self.selected.clone())
+        } else {
+            self.selected.clone()
+        }
+    }
+
+    /// Restart the wait before the panel describes the hovered tile.
+    fn settle_hover_later(&mut self, cx: &Context<'_, Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(HOVER_SETTLE).await;
+            let _ = this.update(cx, |this, cx| {
+                this.hover_settle = None;
+                if this.panel_hover != this.hovered {
+                    this.panel_hover = this.hovered.clone();
+                    cx.notify();
+                }
+            });
+        });
+        self.hover_settle = Some(task);
+    }
+
+    /// Let the panel describe the hovered tile now: a click or a key on it
+    /// is deliberate, not a pointer passing through.
+    fn settle_hover_now(&mut self) {
+        self.hover_settle = None;
+        self.panel_hover = self.hovered.clone();
+    }
+
+    /// No tile is hovered, and the panel stops describing one.
+    fn clear_hover(&mut self) {
+        self.hovered = None;
+        self.hover_settle = None;
+        self.panel_hover = None;
+    }
+
     /// Make the pointed-at tile the selection before a key acts, so marking,
     /// opening and arrow movement all start from what the user is looking at.
     fn adopt_pointer_target(&mut self) {
@@ -3177,13 +3234,14 @@ impl Disktree {
             && let Some(hovered) = self.hovered.clone()
         {
             self.selected = Some(hovered);
+            self.settle_hover_now();
         }
     }
 
     /// After the layout changes under a still pointer, its hover is stale
     /// until the pointer moves again.
     fn forget_hover(&mut self) {
-        self.hovered = None;
+        self.clear_hover();
         self.pointer_active = false;
     }
 
@@ -5687,7 +5745,7 @@ impl Disktree {
                     }
                     .clamped(area);
                     // No hover card while the hand is busy.
-                    self.hovered = None;
+                    self.clear_hover();
                     cx.notify();
                     return;
                 }
@@ -5717,6 +5775,7 @@ impl Disktree {
         self.hovered = self.tile_at(local.x.as_f32(), local.y.as_f32());
         if self.hovered != previous {
             self.hover_since = Some(cx.background_executor().now());
+            self.settle_hover_later(cx);
         }
         // The cursor tooltip is positioned from `pointer`, so a move *within*
         // one tile still has to repaint — otherwise the tooltip sticks where
@@ -5729,7 +5788,9 @@ impl Disktree {
     pub fn on_mouse_leave(&mut self, cx: &mut Context<'_, Self>) {
         self.pointer = None;
         self.pointer_active = false;
-        if self.hovered.take().is_some() {
+        let hovered = self.hovered.is_some();
+        self.clear_hover();
+        if hovered {
             cx.notify();
         }
     }
@@ -5744,6 +5805,8 @@ impl Disktree {
         let x = (event.position.x - origin.x).as_f32();
         let y = (event.position.y - origin.y).as_f32();
         let crumbs = self.tile_at(x, y);
+        // The panel describes what was clicked at once, not after a rest.
+        self.settle_hover_now();
 
         match event.button {
             // A later press of a double or triple click. One gesture opens
