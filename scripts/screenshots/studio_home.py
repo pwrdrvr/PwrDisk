@@ -187,7 +187,11 @@ def write(home, entries, now):
     home = os.path.abspath(home)
     made = {}
     for rel, contents, age_days in entries:
-        path = os.path.join(home, rel)
+        path = os.path.normpath(os.path.join(home, rel))
+        # Nothing is written outside HOME, and every parent walk below
+        # therefore meets HOME before the filesystem root.
+        if os.path.commonpath([home, path]) != home or path == home:
+            raise ValueError(f"{rel!r} is not below {home}")
         os.makedirs(os.path.dirname(path), exist_ok=True)
         if isinstance(contents, int):
             with open(path, "wb") as handle:
@@ -206,11 +210,12 @@ def write(home, entries, now):
             if parent == home:
                 break
             parent = os.path.dirname(parent)
-    # Deepest first: setting a child's time does not touch its parent's,
-    # but making the child did.
-    for path in sorted(folders, key=len, reverse=True):
-        os.utime(path, (folders[path], folders[path]))
-    return len(made), len(folders) - 1
+    # Every entry exists by now, and setting a time never changes the
+    # parent folder's, so the order does not matter.
+    for path, stamp in folders.items():
+        os.utime(path, (stamp, stamp))
+    # HOME is in the table whenever there is an entry; it is not "below".
+    return len(made), len(folders) - (home in folders)
 
 
 if __name__ == "__main__":

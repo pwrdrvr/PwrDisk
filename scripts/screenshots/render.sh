@@ -11,6 +11,11 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 # Every argument but the last is a scenario; all share one build.
 scenarios=()
 for scenario in "${@:1:$#-1}"; do
+    # Before the slow rebuild: pair.sh's argument order given here would
+    # otherwise read the output directory as a scenario.
+    [[ -f $scenario ]] || {
+        echo "$0: no scenario file: $scenario" >&2; exit 1;
+    }
     dir=$(cd "$(dirname "$scenario")" && pwd)
     scenarios+=("$dir/$(basename "$scenario")")
 done

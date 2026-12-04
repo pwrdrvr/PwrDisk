@@ -759,6 +759,8 @@ mod tests {
 
         // Only free space is invented: capacity stays the image's own, and a
         // figure at or past capacity is refused rather than clamped.
+        // Totals up to 2^50 B, about 1 PB, past any disk, while `gb`
+        // reaches 65 TB: the figure lands on both sides of capacity.
         #[test]
         fn invented_free_space_keeps_the_capacity(
             total in 0_u64..=1 << 50,

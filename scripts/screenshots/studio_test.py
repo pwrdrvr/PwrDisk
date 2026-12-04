@@ -139,6 +139,16 @@ class WriteTests(unittest.TestCase):
             self.assertEqual(mtime("a/b"), now - 3 * DAY)
             self.assertEqual(mtime("a"), now - 1 * DAY)
 
+    def test_refuses_an_entry_outside_home_before_writing_it(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = os.path.join(directory, "riley")
+            os.mkdir(home)
+            with self.assertRaises(ValueError):
+                HOME.write(home, [("../outside.bin", GB, 1)], 0)
+            self.assertFalse(os.path.exists(
+                os.path.join(directory, "outside.bin")))
+            self.assertEqual(HOME.write(home, [], 0), (0, 0))
+
     def test_home_spelled_with_a_trailing_slash_is_the_same_home(self):
         now = 1_800_000_000
         entries = [("a/f.bin", GB, 2)]
@@ -234,6 +244,32 @@ class RoutingTests(unittest.TestCase):
                     str(scripts / "portfolio" / name)
                     for name in sorted(scenarios())) + " out"
                 self.assertEqual(calls[-1], f"render {expected}")
+
+    def test_render_refuses_a_missing_scenario_before_building(self):
+        # pair.sh's argument order given to render.sh: the output directory
+        # would be read as a scenario and the ref made into a folder.
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d).resolve()
+            log = root / "calls"
+            log.write_text("")
+            scripts = self.copy(root, ["render.sh"], {})
+            (root / "a.json").write_text("{}")
+            fake = fake_tools(root, {
+                "uname": "echo Darwin",
+                "cargo": 'echo "cargo $1" >> "$SHOT_TEST_LOG"',
+            })
+            env = dict(os.environ, PATH=f"{fake}:{os.environ['PATH']}",
+                       SHOT_TEST_LOG=str(log),
+                       PWRDISK_FIXTURE_ROOT="/Volumes/Studio/riley",
+                       CARGO_TARGET_DIR=str(root / "target"))
+            result = subprocess.run(
+                ["bash", str(scripts / "render.sh"), "a.json", "shots",
+                 "origin/main"],
+                cwd=root, env=env, capture_output=True, text=True,
+                check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(log.read_text(), "")
+            self.assertFalse((root / "origin").exists())
 
     def test_render_builds_once_for_several_scenarios(self):
         with tempfile.TemporaryDirectory() as d:
