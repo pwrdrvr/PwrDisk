@@ -33,7 +33,9 @@ before changing marks, review, removal or cache cleanup.
 Run `cargo xtask lint` before calling changes done. It is a check and must
 leave files untouched. Run matching-platform headless tests with
 `cargo xtask test`. See [building and testing](docs/agents/verification.md)
-for platform commands, test harnesses and desktop procedures. Sandboxer is
+for platform commands, test harnesses and desktop procedures. Before builds,
+tests, lint or benchmarks, reserve CPUs and cap Cargo parallelism as
+[local CPU checkout](docs/agents/local-cpu-checkout.md) says. Sandboxer is
 dormant. Do not run its provider operations.
 
 ## Working in the repo

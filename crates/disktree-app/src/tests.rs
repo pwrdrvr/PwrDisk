@@ -2954,6 +2954,76 @@ fn selecting_a_checkout_asks_once_and_then_reads_the_answer(
     assert_eq!(probe_runs(&runs), 2, "alpha's answer is remembered");
 }
 
+#[gpui_kit::test]
+fn a_cancelled_probe_wakes_the_panel_after_its_replacement_expires(
+    cx: &mut TestAppContext,
+) {
+    use crate::git_store::{Ask, Probe, Shown, Wanted, ready};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    cx.update(init);
+    let temp = checkouts();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    cx.run_until_parked();
+
+    let (release, held) = async_channel::bounded(1);
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&runs);
+    update(&view, cx, |app, _| {
+        app.git.clear();
+        app.git_probe = Arc::new(move |_, _| {
+            if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                held.clone()
+            } else {
+                ready(Probe::Known(clean_checkout()))
+            }
+        });
+    });
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(probe_runs(&runs), 1);
+
+    let notified = Rc::new(Cell::new(false));
+    let observed = Rc::clone(&notified);
+    let _subscription =
+        cx.update(|_, cx| cx.observe(&view, move |_, _| observed.set(true)));
+    let alpha = temp.path().join("alpha");
+    update(&view, cx, |app, cx| {
+        app.git.clear();
+        // Model the last frame's direct wish at its original time, before
+        // releasing the old job. A draw during clock advance would renew it.
+        let asked_at = cx
+            .background_executor()
+            .now()
+            .checked_sub(Duration::from_secs(4))
+            .expect("test clock can represent the earlier wish");
+        assert_eq!(
+            app.git.want(&alpha, Ask::Direct, asked_at),
+            Wanted::Pending
+        );
+        release.try_send(Probe::TimedOut).expect("old completion");
+    });
+    cx.run_until_parked();
+    assert!(notified.get(), "the completion must wake the panel");
+
+    // The next frame renews the still-visible wish and gets a fresh answer.
+    draw(cx);
+    cx.run_until_parked();
+    assert_eq!(probe_runs(&runs), 2);
+    read(&view, cx, |app| {
+        assert_eq!(app.git.lapsed, 1);
+        assert_eq!(
+            app.git.shown(&alpha),
+            Shown::Answer(&Probe::Known(clean_checkout()))
+        );
+    });
+}
+
 /// A checkout left selected is not asked again while the window is in
 /// the background, however stale its answer gets; it is refreshed once
 /// when the window comes back.
@@ -6761,6 +6831,53 @@ fn ask_over(
     *link = Some(returned);
     draw(cx);
     response
+}
+
+#[gpui_kit::test]
+fn agent_unmark_batch_compacts_the_mark_queue_once(cx: &mut TestAppContext) {
+    use disktree_core::removal::Target;
+    use disktree_link::{Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let counts = [32, 64, 128].map(|count| {
+        update(&view, cx, |app, cx| {
+            let style = app.path_style();
+            let paths: Vec<_> = (0..count)
+                .map(|index| temp.path().join(format!("mark-{index}")))
+                .collect();
+            app.marks.clear();
+            for path in &paths {
+                app.marks.toggle(
+                    Target {
+                        path: path.clone(),
+                        bytes: 1,
+                        is_dir: false,
+                        hidden: false,
+                    },
+                    style,
+                );
+            }
+            let mut removed: Vec<_> =
+                paths.iter().step_by(2).cloned().collect();
+            removed.push(removed[0].clone());
+            removed.push(temp.path().join("unmarked"));
+            crate::marks::work::COMPACTION.set(0);
+            let response =
+                app.answer_agent(&Request::Unmark { paths: removed }, cx);
+            assert!(matches!(response, Response::State(_)));
+            let remaining: Vec<_> =
+                app.marks.items().iter().map(|mark| &mark.path).collect();
+            assert_eq!(
+                remaining,
+                paths.iter().skip(1).step_by(2).collect::<Vec<_>>()
+            );
+            crate::marks::work::COMPACTION.get()
+        })
+    });
+    eprintln!("agent unmark visits at 32, 64, and 128 marks: {counts:?}");
+    assert_eq!(counts, [32, 64, 128]);
 }
 
 /// Drive the window as `pwrdisk mcp` does, over the real socket: say

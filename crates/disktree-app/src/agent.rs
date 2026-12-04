@@ -348,15 +348,17 @@ impl Disktree {
                 if self.screen == Screen::Running {
                     return Response::error("a removal is running");
                 }
-                let before = self.marks.items().to_vec();
-                if paths.is_empty() {
+                let changed = if paths.is_empty() {
+                    let had_marks = !self.marks.is_empty();
                     self.clear_marks(cx);
+                    had_marks
                 } else {
-                    for path in paths {
-                        self.unmark(path, cx);
-                    }
-                }
-                if self.marks.items() != before {
+                    let changed =
+                        self.marks.remove_many(paths, self.path_style());
+                    cx.notify();
+                    changed
+                };
+                if changed {
                     self.forget_over_confirmation();
                 }
                 self.leave_review_if_empty();

@@ -5,7 +5,9 @@
 //! the projection while marking.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+
+use rustc_hash::FxHashMap;
 
 /// A volume's capacity in bytes.
 #[derive(
@@ -369,9 +371,11 @@ pub fn attribution(
 
 /// [`attribution`] over a given mount table.
 fn attribution_in(mounts: &[Mount], root: &Path, path: &Path) -> Attribution {
-    let (Some(own), Some(other)) =
-        (covering(mounts, root), covering(mounts, path))
-    else {
+    compare_mounts(covering(mounts, root), covering(mounts, path))
+}
+
+fn compare_mounts(own: Option<&Mount>, other: Option<&Mount>) -> Attribution {
+    let (Some(own), Some(other)) = (own, other) else {
         // A path no mount point covers, as one reached through a spelling
         // the table does not carry: there is nothing to attribute it to.
         return Attribution::Unknown;
@@ -383,11 +387,100 @@ fn attribution_in(mounts: &[Mount], root: &Path, path: &Path) -> Attribution {
     }
 }
 
+/// Bind a set of target lookups to one mount snapshot and scanned volume.
+pub(crate) fn attribution_for<'a>(
+    mounts: Option<&'a [Mount]>,
+    root: &'a Path,
+) -> impl Fn(&Path) -> Attribution + 'a {
+    let table = mounts.map(|mounts| {
+        let index = MountIndex::new(mounts);
+        let own = index.covering(root);
+        (index, own)
+    });
+    move |path| match &table {
+        Some((index, own)) => compare_mounts(*own, index.covering(path)),
+        None => attributed_by_platform(root, path),
+    }
+}
+
+/// Look up one component at a time and stop when the query leaves the
+/// mount prefixes. Prefix zero represents the empty path.
+struct MountIndex<'a> {
+    edges: FxHashMap<(usize, Component<'a>), usize>,
+    mounts: Vec<Option<(usize, &'a Mount)>>,
+}
+
+impl<'a> MountIndex<'a> {
+    fn new(mounts: &'a [Mount]) -> Self {
+        let mut index = Self {
+            edges: FxHashMap::default(),
+            mounts: vec![None],
+        };
+        for (position, mount) in mounts.iter().enumerate() {
+            #[cfg(test)]
+            ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+            let mut prefix = 0;
+            for component in mount.point.components() {
+                prefix = *index
+                    .edges
+                    .entry((prefix, component))
+                    .or_insert_with(|| {
+                        let next = index.mounts.len();
+                        index.mounts.push(None);
+                        next
+                    });
+            }
+            // Equivalent spellings share a prefix. Keep the longest raw
+            // spelling and favor the later row at equal lengths.
+            let entry = &mut index.mounts[prefix];
+            if entry.is_none_or(|(_, old)| {
+                old.point.as_os_str().len() <= mount.point.as_os_str().len()
+            }) {
+                *entry = Some((position, mount));
+            }
+        }
+        index
+    }
+
+    fn covering(&self, path: &Path) -> Option<&'a Mount> {
+        let mut prefix = 0;
+        let prefixes = path.components().map_while(|component| {
+            #[cfg(test)]
+            {
+                ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+                ATTRIBUTION_HASHED_COMPONENTS
+                    .set(ATTRIBUTION_HASHED_COMPONENTS.get() + 1);
+            }
+            prefix = *self.edges.get(&(prefix, component))?;
+            Some(self.mounts[prefix])
+        });
+        std::iter::once(self.mounts[0])
+            .chain(prefixes)
+            .flatten()
+            .max_by_key(|(position, mount)| {
+                (mount.point.as_os_str().len(), *position)
+            })
+            .map(|(_, mount)| mount)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ATTRIBUTION_WORK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static ATTRIBUTION_HASHED_COMPONENTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The mount a path is shown by: the longest of the points above it.
 fn covering<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
     mounts
         .iter()
-        .filter(|mount| path.starts_with(&mount.point))
+        .filter(|mount| {
+            #[cfg(test)]
+            ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+            path.starts_with(&mount.point)
+        })
         .max_by_key(|mount| mount.point.as_os_str().len())
 }
 
@@ -1641,6 +1734,77 @@ none /mnt/ramdisk ramfs rw 0 0
     fn a_home_scan_has_no_foreign_mounts_here() {
         let mounts = parse_mounts(OMARCHY);
         assert!(foreign_mounts(&mounts, Path::new("/home/tobi")).is_empty());
+    }
+
+    #[test]
+    fn attribution_lookup_work_stops_at_the_mount_prefix() {
+        let root = Path::new("/scan");
+        let mount = |point, source: &str| Mount {
+            point,
+            source: source.into(),
+            fstype: "ext4".into(),
+            options: "rw".into(),
+        };
+        let mut mounts = vec![mount(root.to_path_buf(), "root")];
+        mounts.extend((0..64).map(|i| {
+            let source = if i % 2 == 0 { "root" } else { "other" };
+            mount(root.join(format!("share-{i}")), source)
+        }));
+        let indexed = attribution_for(Some(&mounts), root);
+
+        let depths = [32, 64, 128];
+        let counts = depths.map(|depth| {
+            let suffix: PathBuf =
+                std::iter::repeat_n("branch", depth).collect();
+            ATTRIBUTION_HASHED_COMPONENTS.set(0);
+            for mount in &mounts[1..] {
+                let path = mount.point.join(&suffix).join("file");
+                assert_eq!(
+                    indexed(&path),
+                    attribution_in(&mounts, root, &path)
+                );
+            }
+            ATTRIBUTION_HASHED_COMPONENTS.get()
+        });
+        eprintln!(
+            "hashed components for 64 targets at depths {depths:?}: {counts:?}"
+        );
+        let budget = mounts[1..]
+            .iter()
+            .map(|mount| mount.point.components().count() + 1)
+            .sum::<usize>();
+        assert!(
+            counts.into_iter().all(|work| work <= budget),
+            "{counts:?} exceeded {budget}"
+        );
+    }
+
+    #[test]
+    fn indexed_attribution_matches_linear_covering_on_ambiguous_tables() {
+        let mounts = parse_mounts(
+            "/dev/root /scan btrfs rw 0 0\n\
+             /dev/old /scan/stack ext4 rw 0 0\n\
+             /dev/root /scan/stack ext4 rw 0 0\n\
+             /dev/other /scan////////////////nested// ext4 rw 0 0\n\
+             /dev/root /scan/nested ext4 rw 0 0\n\
+             /dev/root /scan/nested/deeper ext4 rw 0 0\n\
+             /dev/root /scan/.snapshots btrfs rw,subvol=/@snapshots 0 0\n",
+        );
+        for root in ["/scan", "/scan/stack", "/scan/nested", "/unplaced"] {
+            let root = Path::new(root);
+            let indexed = attribution_for(Some(&mounts), root);
+            for path in [
+                "/scan/stack/file",
+                "/scan/nested/file",
+                "/scan/nested/deeper/file",
+                "/scan/nested-sibling/file",
+                "/scan/.snapshots/1/file",
+                "/unplaced/file",
+            ] {
+                let path = Path::new(path);
+                assert_eq!(indexed(path), attribution_in(&mounts, root, path));
+            }
+        }
     }
 
     #[test]
