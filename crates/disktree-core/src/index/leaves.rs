@@ -28,6 +28,12 @@ pub(super) const BLOCK_HAS_EXTRA: u8 = 1 << 5;
 pub(super) const BLOCK_HAS_UNREAD: u8 = 1 << 6;
 pub(super) const BLOCK_HAS_LEAF_SHARING: u8 = 1 << 7;
 
+/// Stride of the trailing skip-offset table appended to blocks with more than
+/// `SKIP_STRIDE` leaves. Keeping checkpoints out of smaller blocks adds zero
+/// bytes to ~99.8 % of directories while bounding random leaf lookup to at
+/// most `SKIP_STRIDE` sequential decodes even in million-file directories.
+pub(super) const SKIP_STRIDE: u32 = 256;
+
 // Per-leaf tag bit layout.
 const SIZE_MASK: u8 = 0x03;
 const SIZE_ZERO: u8 = 0;
@@ -192,10 +198,26 @@ pub(super) fn encode_block_iter<'a, I>(
         out.extend_from_slice(&base_mod.to_le_bytes());
     }
 
+    let count = leaves.len();
+    let with_skip = count > SKIP_STRIDE as usize;
+    let mut checkpoints: Vec<u32> = if with_skip {
+        Vec::with_capacity((count - 1) / SKIP_STRIDE as usize)
+    } else {
+        Vec::new()
+    };
+
     let mut prev_mod = i64::from(base_mod);
     let mut prev_extra_idx = 0_u32;
 
-    for leaf in leaves {
+    for (leaf_i, leaf) in leaves.enumerate() {
+        if with_skip && leaf_i > 0 && (leaf_i & (SKIP_STRIDE as usize - 1)) == 0
+        {
+            checkpoints.push(
+                u32::try_from(out.len()).expect("leaf block fits in u32"),
+            );
+            prev_mod = i64::from(base_mod);
+            prev_extra_idx = 0;
+        }
         let facts = &leaf.facts;
         let mut tag = 0_u8;
 
@@ -397,6 +419,12 @@ pub(super) fn encode_block_iter<'a, I>(
         }
     }
 
+    if with_skip {
+        for offset in checkpoints {
+            out.extend_from_slice(&offset.to_le_bytes());
+        }
+    }
+
     out[0] = flags;
 }
 
@@ -407,6 +435,8 @@ pub(super) struct LeafCursor<'t> {
     pos: usize,
     remaining: u32,
     index: u32,
+    leaf_len: u32,
+    base_mod: i64,
     prev_mod: i64,
     prev_extra_idx: u32,
     parent: ParentClass,
@@ -425,21 +455,71 @@ impl<'t> LeafCursor<'t> {
                 pos: 0,
                 remaining: 0,
                 index: 0,
+                leaf_len: 0,
+                base_mod: 0,
                 prev_mod: 0,
                 prev_extra_idx: 0,
                 parent,
             };
         }
         let header = BlockHeader::parse(block);
+        let base_mod = i64::from(header.base_mod);
         Self {
             block,
             pos: header.data_start,
             remaining: leaf_len,
             index: 0,
-            prev_mod: i64::from(header.base_mod),
+            leaf_len,
+            base_mod,
+            prev_mod: base_mod,
             prev_extra_idx: 0,
             parent,
         }
+    }
+
+    /// Decode the single leaf at `target` in `O(1)` checkpoint jump + at most
+    /// `SKIP_STRIDE` sequential decodes.
+    pub(super) fn get_at(
+        block: &'t [u8],
+        leaf_len: u32,
+        parent: ParentClass,
+        target: u32,
+    ) -> Option<LeafRecord<'t>> {
+        if target >= leaf_len || block.is_empty() {
+            return None;
+        }
+        let header = BlockHeader::parse(block);
+        let base_mod = i64::from(header.base_mod);
+        let (start_idx, start_pos) =
+            if leaf_len > SKIP_STRIDE && target >= SKIP_STRIDE {
+                let num_checkpoints = ((leaf_len - 1) / SKIP_STRIDE) as usize;
+                let cp_idx = (target / SKIP_STRIDE - 1) as usize;
+                let table_start = block.len() - num_checkpoints * 4;
+                let off = table_start + cp_idx * 4;
+                let pos = u32::from_le_bytes(
+                    block[off..off + 4].try_into().expect("checkpoint offset"),
+                ) as usize;
+                ((target / SKIP_STRIDE) * SKIP_STRIDE, pos)
+            } else {
+                (0, header.data_start)
+            };
+        let mut cursor = Self {
+            block,
+            pos: start_pos,
+            remaining: leaf_len - start_idx,
+            index: start_idx,
+            leaf_len,
+            base_mod,
+            prev_mod: base_mod,
+            prev_extra_idx: 0,
+            parent,
+        };
+        while let Some((idx, rec)) = cursor.next_leaf() {
+            if idx == target {
+                return Some(rec);
+            }
+        }
+        None
     }
 
     #[inline]
@@ -454,6 +534,13 @@ impl<'t> LeafCursor<'t> {
             return None;
         }
         let idx = self.index;
+        if self.leaf_len > SKIP_STRIDE
+            && idx > 0
+            && (idx & (SKIP_STRIDE - 1)) == 0
+        {
+            self.prev_mod = self.base_mod;
+            self.prev_extra_idx = 0;
+        }
         self.index += 1;
         self.remaining -= 1;
 
@@ -638,7 +725,13 @@ impl<'t> LeafCursor<'t> {
         let mut max_mod = 0_i64;
         let mut any_unread = false;
 
-        for _ in 0..leaf_len {
+        for leaf_i in 0..leaf_len {
+            if leaf_len > SKIP_STRIDE
+                && leaf_i > 0
+                && (leaf_i & (SKIP_STRIDE - 1)) == 0
+            {
+                prev_mod = i64::from(header.base_mod);
+            }
             let tag = block[pos];
             pos += 1;
 
@@ -983,6 +1076,90 @@ mod tests {
             let (sb, sf, sd, sm, su) =
                 LeafCursor::sum_totals(&buf, records.len() as u32);
             prop_assert_eq!((sb, sf, sd, sm, su), (exp_bytes, exp_files, exp_dirs, exp_mod, exp_unread));
+        }
+    }
+
+    #[test]
+    fn skip_checkpoints_match_sequential_decode_across_boundaries() {
+        let parent = ParentClass::DEFAULT;
+        for &count in &[255_usize, 256, 257, 511, 512, 513, 800] {
+            let mut dict = NameDict::default();
+            let owned_names: Vec<String> = (0..count)
+                .map(|i| {
+                    if i % 3 == 0 {
+                        "shared.rs".to_string()
+                    } else {
+                        format!("unique-{i:04}.bin")
+                    }
+                })
+                .collect();
+            let records: Vec<LeafRecord<'_>> = owned_names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| {
+                    let h = super::super::names::hash_name(name);
+                    let interned = dict.intern_leaf(name, h);
+                    let bytes = match i % 5 {
+                        0 => 0,
+                        1 => 4096,
+                        2 => ((i % 200) as u64 + 1) * 4096,
+                        _ => (i as u64) * 137 + 19,
+                    };
+                    let mut facts = Facts::entry(NodeKind::File, bytes);
+                    let n = i64::from(i as u32);
+                    facts.modified = match i % 7 {
+                        0 => 0,
+                        1 => 1_700_000_000 + n * 3,
+                        2 => 1_700_000_000 - n * 500,
+                        _ => 1_700_000_000 + n,
+                    };
+                    let extra = if i % 2 == 0 {
+                        Extra::new(1 + (i as u32 % 4), i * 17 + 3)
+                    } else {
+                        Extra::NONE
+                    };
+                    LeafRecord {
+                        name: EncodedName::from_interned(interned, name),
+                        facts,
+                        extra,
+                    }
+                })
+                .collect();
+
+            let mut buf = Vec::new();
+            encode_block(&records, parent, BLOCK_SORTED_BYTES, &mut buf);
+
+            let mut cursor = LeafCursor::new(&buf, count as u32, parent);
+            let mut seq = Vec::with_capacity(count);
+            while let Some((idx, rec)) = cursor.next_leaf() {
+                assert_eq!(idx as usize, seq.len());
+                seq.push(rec);
+            }
+            assert_eq!(seq.len(), count);
+
+            for (i, want) in seq.iter().enumerate() {
+                let got =
+                    LeafCursor::get_at(&buf, count as u32, parent, i as u32)
+                        .expect("in-bounds leaf");
+                assert_eq!(got.name.as_str(&dict), want.name.as_str(&dict));
+                assert_eq!(got.facts.bytes, want.facts.bytes);
+                assert_eq!(got.facts.modified, want.facts.modified);
+                assert_eq!(got.extra, want.extra);
+            }
+            assert!(
+                LeafCursor::get_at(&buf, count as u32, parent, count as u32)
+                    .is_none()
+            );
+
+            let (sb, sf, sd, sm, su) =
+                LeafCursor::sum_totals(&buf, count as u32);
+            let exp_bytes: u64 = records.iter().map(|r| r.facts.bytes).sum();
+            let exp_mod: i64 =
+                records.iter().map(|r| r.facts.modified).max().unwrap_or(0);
+            assert_eq!(
+                (sb, sf, sd, sm, su),
+                (exp_bytes, count as u64, 0, exp_mod, false)
+            );
         }
     }
 }

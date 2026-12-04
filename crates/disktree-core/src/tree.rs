@@ -219,11 +219,12 @@ impl Node<'_> {
         let mut crumbs = Vec::new();
         for component in relative.components() {
             let name = component.as_os_str().to_string_lossy();
-            let index = node
+            let (index, child) = node
                 .children()
                 .iter()
-                .position(|child| child.name() == name)?;
-            node = node.children().at(index);
+                .enumerate()
+                .find(|(_, child)| child.name() == name)?;
+            node = child;
             crumbs.push(index);
         }
         Some((crumbs, node))

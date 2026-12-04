@@ -206,8 +206,10 @@ fn place_children(
     }
 
     // Rank by importance ourselves: the tree is already sorted, but a metric
-    // switch or a hand-built tree must not produce a bad layout.
-    let mut ranked: Vec<(usize, f64)> = node
+    // switch or a hand-built tree must not produce a bad layout. Carry each
+    // decoded `Node` so drawing visible tiles never re-seeks into packed
+    // leaves under Private sizes or a search filter.
+    let mut ranked: Vec<(usize, f64, Node<'_>)> = node
         .children()
         .iter()
         .enumerate()
@@ -227,9 +229,9 @@ fn place_children(
                     }
                 }
             };
-            Some((index, value as f64))
+            Some((index, value as f64, child))
         })
-        .filter(|(_, value)| *value > 0.0)
+        .filter(|(_, value, _)| *value > 0.0)
         .collect();
     if ranked.is_empty() {
         return;
@@ -238,14 +240,14 @@ fn place_children(
 
     let kept = ranked.len().min(options.max_children);
     let mut values: Vec<f64> =
-        ranked[..kept].iter().map(|(_, value)| *value).collect();
-    let mut sources: Vec<Option<usize>> = ranked[..kept]
+        ranked[..kept].iter().map(|(_, value, _)| *value).collect();
+    let mut sources: Vec<Option<(usize, Node<'_>)>> = ranked[..kept]
         .iter()
-        .map(|(index, _)| Some(*index))
+        .map(|&(index, _, child)| Some((index, child)))
         .collect();
     let tail_count = ranked.len() - kept;
     if tail_count > 0 {
-        values.push(ranked[kept..].iter().map(|(_, value)| *value).sum());
+        values.push(ranked[kept..].iter().map(|(_, value, _)| *value).sum());
         sources.push(None);
     }
 
@@ -258,7 +260,7 @@ fn place_children(
         if rect.w < options.min_tile || rect.h < options.min_tile {
             continue;
         }
-        let Some(index) = sources[slot] else {
+        let Some((index, child)) = sources[slot] else {
             out.push(Tile {
                 kind: TileKind::Others {
                     crumbs: crumbs.clone(),
@@ -271,7 +273,6 @@ fn place_children(
             continue;
         };
 
-        let child = node.children().at(index);
         let subdividable = child.is_dir() && depth + 1 < options.max_depth;
         // A directory that is about to be subdivided claims a header band for
         // its own name. When there is no room for one it stays whole: a name

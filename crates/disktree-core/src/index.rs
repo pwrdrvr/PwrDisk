@@ -46,8 +46,9 @@ use leaves::{
     BLOCK_HAS_CLASS_OVERRIDE, BLOCK_HAS_EXTRA, BLOCK_HAS_INODES,
     BLOCK_HAS_LEAF_SHARING, BLOCK_HAS_UNREAD, BLOCK_SORTED_BYTES,
     BLOCK_SORTED_FILES, BlockHeader, EncodedName, LeafCursor, LeafRecord,
-    ParentClass, decode_category, decode_reclaim, decode_unread, encode_block,
-    encode_block_iter, encode_category, encode_reclaim, encode_unread,
+    ParentClass, SKIP_STRIDE, decode_category, decode_reclaim, decode_unread,
+    encode_block, encode_block_iter, encode_category, encode_reclaim,
+    encode_unread,
 };
 use names::{DirNameRef, LeafName, NameDict, hash_name};
 use records::Records;
@@ -961,6 +962,18 @@ impl Store {
         LeafCursor::new(block, leaf_len, slot.parent_class())
     }
 
+    fn leaf_at(&self, dir_idx: u32, leaf_idx: u32) -> Option<Node<'_>> {
+        let slot = &self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, slot);
+        if leaf_idx >= leaf_len {
+            return None;
+        }
+        let block = self.leaves.get(slot.leaf_loc);
+        let rec =
+            LeafCursor::get_at(block, leaf_len, slot.parent_class(), leaf_idx)?;
+        Some(self.leaf_node(dir_idx, leaf_idx, rec))
+    }
+
     fn allocation(&self, extra: Extra, facts: &Facts) -> Option<Allocation> {
         match extra.tag() {
             Extra::BOTH => Some(self.both[extra.index()].0),
@@ -1459,7 +1472,96 @@ impl<'t> Children<'t> {
         if self.leaf_len == 0 {
             return Some(self.store.dir_node(self.first_dir + index as u32));
         }
-        self.iter().nth(index)
+        if let Some(custom) = self.store.custom_order.get(&self.dir_idx) {
+            return match custom[index] {
+                ChildPos::Dir(i) => {
+                    Some(self.store.dir_node(self.first_dir + i))
+                }
+                ChildPos::Leaf(i) => self.store.leaf_at(self.dir_idx, i),
+            };
+        }
+        if self.dir_len == 0 {
+            return self.store.leaf_at(self.dir_idx, index as u32);
+        }
+        match self.store.order {
+            ChildOrder::LeavesThenDirs => {
+                if index < self.leaf_len as usize {
+                    self.store.leaf_at(self.dir_idx, index as u32)
+                } else {
+                    Some(self.store.dir_node(
+                        self.first_dir + (index as u32 - self.leaf_len),
+                    ))
+                }
+            }
+            ChildOrder::ByBytes | ChildOrder::ByFiles => {
+                if self.leaf_len <= SKIP_STRIDE || index < SKIP_STRIDE as usize
+                {
+                    return self.iter().nth(index);
+                }
+                let metric = self
+                    .store
+                    .order
+                    .metric()
+                    .expect("ordered merge has metric");
+                let needed_flag = match metric {
+                    Metric::Bytes => BLOCK_SORTED_BYTES,
+                    Metric::Files => BLOCK_SORTED_FILES,
+                };
+                let slot = &self.store.dirs[self.dir_idx as usize];
+                let flags =
+                    BlockHeader::parse(self.store.leaves.get(slot.leaf_loc))
+                        .flags;
+                if flags & needed_flag != 0 {
+                    self.merged_get(index, metric)
+                } else {
+                    self.iter().nth(index)
+                }
+            }
+        }
+    }
+
+    /// Binary search for the `index`-th child in the two-way merge of sorted
+    /// subdirectories and sorted packed leaves, using skip checkpoints for
+    /// `O(log(min(dir_len, leaf_len)))` seeks.
+    fn merged_get(self, index: usize, metric: Metric) -> Option<Node<'t>> {
+        let dir_len = self.dir_len as usize;
+        let leaf_len = self.leaf_len as usize;
+        let mut lo = index.saturating_sub(leaf_len);
+        let mut hi = index.min(dir_len);
+        let dir_before_leaf = |d: Node<'t>, l: Node<'t>| {
+            compare_metric(d.value(metric), d.name(), l.value(metric), l.name())
+                != Ordering::Greater
+        };
+        while lo <= hi {
+            let i = lo + (hi - lo) / 2;
+            let j = index - i;
+            if i < hi && j > 0 {
+                let d = self.store.dir_node(self.first_dir + i as u32);
+                let l = self.store.leaf_at(self.dir_idx, (j - 1) as u32)?;
+                if dir_before_leaf(d, l) {
+                    lo = i + 1;
+                    continue;
+                }
+            }
+            if i > lo && j < leaf_len {
+                let d = self.store.dir_node(self.first_dir + (i - 1) as u32);
+                let l = self.store.leaf_at(self.dir_idx, j as u32)?;
+                if !dir_before_leaf(d, l) {
+                    hi = i - 1;
+                    continue;
+                }
+            }
+            if i == dir_len {
+                return self.store.leaf_at(self.dir_idx, j as u32);
+            }
+            if j == leaf_len {
+                return Some(self.store.dir_node(self.first_dir + i as u32));
+            }
+            let d = self.store.dir_node(self.first_dir + i as u32);
+            let l = self.store.leaf_at(self.dir_idx, j as u32)?;
+            return Some(if dir_before_leaf(d, l) { d } else { l });
+        }
+        None
     }
 
     /// The child at `index`, which must exist.
@@ -1837,15 +1939,9 @@ impl<'t> NodeMut<'t> {
         } else {
             let dir_idx = id.dir_index();
             let target = id.leaf_index();
-            let mut cursor = store.leaf_cursor(dir_idx);
-            let mut found = Facts::entry(NodeKind::File, 0);
-            while let Some((idx, rec)) = cursor.next_leaf() {
-                if idx == target {
-                    found = rec.facts;
-                    break;
-                }
-            }
-            found
+            store
+                .leaf_at(dir_idx, target)
+                .map_or_else(|| Facts::entry(NodeKind::File, 0), |n| n.facts)
         };
         Self {
             store,
@@ -1904,13 +2000,9 @@ impl<'t> NodeMut<'t> {
         } else {
             let dir_idx = self.id.dir_index();
             let target = self.id.leaf_index();
-            let mut cursor = self.store.leaf_cursor(dir_idx);
-            while let Some((idx, rec)) = cursor.next_leaf() {
-                if idx == target {
-                    return self.store.leaf_node(dir_idx, idx, rec);
-                }
-            }
-            unreachable!("leaf index in bounds")
+            self.store
+                .leaf_at(dir_idx, target)
+                .expect("leaf index in bounds")
         }
     }
 
@@ -5360,6 +5452,82 @@ mod tests {
                 crate::tree::reorder(&mut tree, other);
                 assert_matches_draft(tree.root(), &draft);
             }
+        }
+
+        /// Oracle for checkpointed random access (`Children::get`, including
+        /// `merged_get` binary search) across directories with more than
+        /// `SKIP_STRIDE` leaves mixed with subdirectories and value/name ties.
+        #[test]
+        fn large_directory_random_access_matches_iteration(
+            leaf_count in 260_usize..600,
+            dir_count in 0_usize..40,
+            seed in any::<u64>(),
+        ) {
+            let mut state = seed.wrapping_add(1);
+            let mut next_u64 = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                state
+            };
+
+            let mut root = Draft::directory("root");
+            for i in 0..dir_count {
+                let mut d = Draft::directory(format!("item-{i:04}"));
+                let sub_files = (next_u64() % 4) as usize + 1;
+                for j in 0..sub_files {
+                    let bytes = (next_u64() % 12) * 4096;
+                    d.children.push(Draft::entry(
+                        format!("f{j}"),
+                        NodeKind::File,
+                        bytes,
+                    ));
+                }
+                root.children.push(d);
+            }
+            for i in 0..leaf_count {
+                // Intentionally allow names that collide with dir names and
+                // repeat byte sizes to exercise tie-breaking in `merged_get`.
+                let name = if i < dir_count && i % 5 == 0 {
+                    format!("item-{i:04}")
+                } else {
+                    format!("leaf-{i:04}")
+                };
+                let bytes = (next_u64() % 16) * 4096;
+                root.children
+                    .push(Draft::entry(name, NodeKind::File, bytes));
+            }
+
+            let mut tree = Tree::from(&root);
+            let check_all = |tree: &Tree| {
+                let children = tree.root().children();
+                let all: Vec<Node<'_>> = children.iter().collect();
+                assert_eq!(all.len(), children.len());
+                for (k, want) in all.iter().enumerate() {
+                    let got = children.get(k).expect("in-bounds child");
+                    assert_eq!(got.id(), want.id());
+                    assert_eq!(got.name(), want.name());
+                    assert_eq!(got.bytes, want.bytes);
+                    assert_eq!(got.files, want.files);
+                }
+                assert!(children.get(all.len()).is_none());
+            };
+
+            // 1. LeavesThenDirs
+            check_all(&tree);
+
+            // 2. ByBytes
+            crate::tree::aggregate(&mut tree, Metric::Bytes);
+            check_all(&tree);
+
+            // 3. ByFiles
+            crate::tree::reorder(&mut tree, Metric::Files);
+            check_all(&tree);
+
+            // 4. Custom order
+            tree.root_mut()
+                .sort_children_by(|a, b| a.name.cmp(b.name));
+            check_all(&tree);
         }
     }
 }

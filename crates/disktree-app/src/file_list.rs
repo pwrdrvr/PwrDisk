@@ -121,25 +121,41 @@ impl Disktree {
         };
         let children = node.children();
         let rank = self.private_list_rank();
-        let order: Box<dyn Iterator<Item = usize> + '_> = match rank.as_deref()
-        {
-            Some(rank) => Box::new(rank.iter().copied()),
-            None => Box::new(0..children.len()),
-        };
         let Some(filter) = self.layout_filter() else {
-            return order.collect();
+            return match rank.as_deref() {
+                Some(rank) => rank.to_vec(),
+                None => (0..children.len()).collect(),
+            };
         };
-        // One buffer for every child: under a filter this runs per frame,
+        // Stream `children` once in O(N): under a filter this runs per frame,
         // in directories that can hold millions of files.
         let mut crumbs = self.crumbs.clone();
         crumbs.push(0);
         let last = crumbs.len() - 1;
-        order
-            .filter(|index| {
-                crumbs[last] = *index;
-                filter.keep_at(&crumbs, children.at(*index)).is_some()
-            })
-            .collect()
+        match rank.as_deref() {
+            None => children
+                .iter()
+                .enumerate()
+                .filter_map(|(index, child)| {
+                    crumbs[last] = index;
+                    filter.keep_at(&crumbs, child).map(|_| index)
+                })
+                .collect(),
+            Some(rank) => {
+                let kept: Vec<bool> = children
+                    .iter()
+                    .enumerate()
+                    .map(|(index, child)| {
+                        crumbs[last] = index;
+                        filter.keep_at(&crumbs, child).is_some()
+                    })
+                    .collect();
+                rank.iter()
+                    .copied()
+                    .filter(|&index| kept.get(index).copied().unwrap_or(false))
+                    .collect()
+            }
+        }
     }
 
     /// [`Self::file_entries`] where the list needs a buffer, or `None` for
@@ -256,105 +272,110 @@ pub fn list(
         );
     }
     let private = app.private_weights();
-    for position in start..end {
-        let index = entries
-            .as_ref()
-            .map_or(position, |entries| entries[position]);
-        let mut crumbs = app.crumbs.clone();
-        crumbs.push(index);
-        let Some(node) = app.node_at(&crumbs) else {
-            continue;
-        };
-        let Some(path) = app.path_at(&crumbs) else {
-            continue;
-        };
-        let selected = app.selected.as_ref() == Some(&crumbs);
-        let marked = app.marks.contains(&path, app.path_style());
-        let covered = app.marks.ancestor(&path, app.path_style()).is_some();
-        let removed = app.was_removed(&path);
-        let filtered = app
-            .matches
-            .as_ref()
-            .is_some_and(|m| m.keep_at(&crumbs, node).is_none());
-        let mut size = app.entry_size(&crumbs, node);
-        // Clone blocks are not what removing the entry frees; say so
-        // where the size is read, and nowhere when there are none. Under
-        // private weights the private figure leads, as on its tile, and
-        // the split adds what is shared and the allocated total.
-        let split = crate::views::size_split(app, node);
-        if private && split.is_some() {
-            size.push_str(" private");
-        }
-        let clones = split
-            .as_ref()
-            .map_or_else(String::new, |split| format!(" · {split}"));
-        let spoken = split
-            .as_ref()
-            .map_or_else(String::new, |split| format!("; {split}"));
-        let label = format!(
-            "{}; {}; {} ({} bytes){}; {}; last written {}; {}{}{}",
-            path.display(),
-            if node.is_dir() { "directory" } else { "file" },
-            size,
-            if private {
-                node.private_bytes()
-            } else {
-                node.bytes
-            },
-            spoken,
-            node.category.label(),
-            crate::widgets::ago(crate::state::now_seconds(), node.modified),
-            if removed {
-                "removed since the scan"
-            } else if marked {
-                "marked"
-            } else if covered {
-                "inside a marked directory"
-            } else {
-                "not marked"
-            },
-            if node.read_error() {
-                "; unreadable"
-            } else {
-                ""
-            },
-            if filtered {
-                "; does not match filter"
-            } else {
-                ""
+    let current = app.current();
+    let current_path = app.current_path();
+    let style = app.path_style();
+    if let Some(current) = current {
+        let children = current.children();
+        for position in start..end {
+            let index = entries
+                .as_ref()
+                .map_or(position, |entries| entries[position]);
+            let Some(node) = children.get(index) else {
+                continue;
+            };
+            let mut crumbs = app.crumbs.clone();
+            crumbs.push(index);
+            let mut path = current_path.clone();
+            style.push(&mut path, node.name());
+            let selected = app.selected.as_ref() == Some(&crumbs);
+            let marked = app.marks.contains(&path, app.path_style());
+            let covered = app.marks.ancestor(&path, app.path_style()).is_some();
+            let removed = app.was_removed(&path);
+            let filtered = app
+                .matches
+                .as_ref()
+                .is_some_and(|m| m.keep_at(&crumbs, node).is_none());
+            let mut size = app.entry_size(&crumbs, node);
+            // Clone blocks are not what removing the entry frees; say so
+            // where the size is read, and nowhere when there are none. Under
+            // private weights the private figure leads, as on its tile, and
+            // the split adds what is shared and the allocated total.
+            let split = crate::views::size_split(app, node);
+            if private && split.is_some() {
+                size.push_str(" private");
             }
-        );
-        let row = entry_semantics(&path, label, selected)
-            .a11y_synthetic_children(move |b| {
-                b.parent_node().set_position_in_set(position + 1);
-                b.parent_node().set_size_of_set(count);
-            })
-            .debug_selector(move || format!("file-row-{position}"))
-            .flex_shrink_0()
-            .min_h(size::FILE_ENTRY)
-            .p(space::SM)
-            .border_b_1()
-            .border_color(theme.divider())
-            .when(selected, |row| row.bg(theme.hover_fill()).border_l_2())
-            .child(format!(
-                "{}{} · {}{clones} · {}",
-                if node.is_dir() { "▸ " } else { "" },
-                node.name(),
+            let clones = split
+                .as_ref()
+                .map_or_else(String::new, |split| format!(" · {split}"));
+            let spoken = split
+                .as_ref()
+                .map_or_else(String::new, |split| format!("; {split}"));
+            let label = format!(
+                "{}; {}; {} ({} bytes){}; {}; last written {}; {}{}{}",
+                path.display(),
+                if node.is_dir() { "directory" } else { "file" },
                 size,
-                if removed {
-                    "Removed since the scan"
-                } else if marked {
-                    "Marked"
+                if private {
+                    node.private_bytes()
                 } else {
-                    node.category.label()
+                    node.bytes
+                },
+                spoken,
+                node.category.label(),
+                crate::widgets::ago(crate::state::now_seconds(), node.modified),
+                if removed {
+                    "removed since the scan"
+                } else if marked {
+                    "marked"
+                } else if covered {
+                    "inside a marked directory"
+                } else {
+                    "not marked"
+                },
+                if node.read_error() {
+                    "; unreadable"
+                } else {
+                    ""
+                },
+                if filtered {
+                    "; does not match filter"
+                } else {
+                    ""
                 }
-            ))
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.pointer_active = false;
-                this.select(Some(crumbs.clone()), cx);
-                window.focus(&this.file_focus, cx);
-            }));
-        rows = rows.child(row);
+            );
+            let row = entry_semantics(&path, label, selected)
+                .a11y_synthetic_children(move |b| {
+                    b.parent_node().set_position_in_set(position + 1);
+                    b.parent_node().set_size_of_set(count);
+                })
+                .debug_selector(move || format!("file-row-{position}"))
+                .flex_shrink_0()
+                .min_h(size::FILE_ENTRY)
+                .p(space::SM)
+                .border_b_1()
+                .border_color(theme.divider())
+                .when(selected, |row| row.bg(theme.hover_fill()).border_l_2())
+                .child(format!(
+                    "{}{} · {}{clones} · {}",
+                    if node.is_dir() { "▸ " } else { "" },
+                    node.name(),
+                    size,
+                    if removed {
+                        "Removed since the scan"
+                    } else if marked {
+                        "Marked"
+                    } else {
+                        node.category.label()
+                    }
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.pointer_active = false;
+                    this.select(Some(crumbs.clone()), cx);
+                    window.focus(&this.file_focus, cx);
+                }));
+            rows = rows.child(row);
+        }
     }
     div()
         .id("file-list")
