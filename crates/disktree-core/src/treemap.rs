@@ -13,6 +13,12 @@
 use crate::filter::{Keep, Matches};
 use crate::tree::{Metric, Node};
 
+#[cfg(test)]
+thread_local! {
+    static RANK_COMPARISONS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// An axis-aligned rectangle in viewport pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Rect {
@@ -234,9 +240,22 @@ fn place_children(
     if ranked.is_empty() {
         return;
     }
-    ranked.sort_by(|left, right| right.1.total_cmp(&left.1));
+    let by_weight = |left: &(usize, f64), right: &(usize, f64)| {
+        #[cfg(test)]
+        RANK_COMPARISONS.set(RANK_COMPARISONS.get() + 1);
+        right
+            .1
+            .total_cmp(&left.1)
+            .then_with(|| left.0.cmp(&right.0))
+    };
 
     let kept = ranked.len().min(options.max_children);
+    // Only the visible prefix needs an order. Resolve ties by the original
+    // child index so partitioning retains the same tiles as a stable sort.
+    if kept < ranked.len() {
+        ranked.select_nth_unstable_by(kept, by_weight);
+    }
+    ranked[..kept].sort_unstable_by(by_weight);
     let mut values: Vec<f64> =
         ranked[..kept].iter().map(|(_, value)| *value).collect();
     let mut sources: Vec<Option<usize>> = ranked[..kept]
@@ -837,6 +856,73 @@ mod tests {
             &LayoutOptions::default(),
         );
         assert!(tiles.iter().all(|tile| tile.header.is_none()));
+    }
+
+    #[test]
+    fn layout_ranks_the_visible_tiles_without_sorting_the_tail() {
+        let options = LayoutOptions {
+            max_children: 129,
+            max_depth: 1,
+            padding_outer: 0.0,
+            min_tile: 0.0,
+            ..LayoutOptions::default()
+        };
+        let counts = [2048_u64, 4096, 8192].map(|count| {
+            // An odd multiplier permutes indices at each power of two.
+            // Duplicate weights also exercise the scan-order tie break.
+            let children = (0..count)
+                .map(|index| {
+                    let bytes = ((index * 1543) % count) / 2 + 1;
+                    file(&format!("entry-{index}"), bytes)
+                })
+                .collect();
+            let root = Tree::from(dir("root", children));
+            let children = root.root().children();
+            let mut expected: Vec<_> = (0..children.len()).collect();
+            expected.sort_by_key(|&i| std::cmp::Reverse(children.at(i).bytes));
+            RANK_COMPARISONS.set(0);
+            let tiles =
+                layout(root.root(), &[], area(), Metric::Bytes, &options);
+            let comparisons = RANK_COMPARISONS.get();
+
+            for (tile, &index) in
+                tiles[..options.max_children].iter().zip(&expected)
+            {
+                assert_eq!(
+                    tile.kind,
+                    TileKind::Node {
+                        crumbs: vec![index]
+                    }
+                );
+            }
+            let tail = tiles.last().expect("merged tail");
+            assert_eq!(tiles.len(), options.max_children + 1);
+            assert!(matches!(
+                tail.kind,
+                TileKind::Others { count, .. }
+                    if count == expected.len() - options.max_children
+            ));
+            let bytes = |indices: &[usize]| -> u64 {
+                indices.iter().map(|&i| children.at(i).bytes).sum()
+            };
+            let tail_share = bytes(&expected[options.max_children..]) as f64
+                / bytes(&expected) as f64;
+            assert!(
+                (f64::from(tail.rect.area() / area().area()) - tail_share)
+                    .abs()
+                    < 1e-5
+            );
+            comparisons
+        });
+        eprintln!(
+            "rank comparisons at 2048, 4096, and 8192 entries: {counts:?}"
+        );
+        assert!(
+            counts
+                .into_iter()
+                .zip([2048, 4096, 8192])
+                .all(|(work, entries)| work <= 6 * entries)
+        );
     }
 
     #[test]
