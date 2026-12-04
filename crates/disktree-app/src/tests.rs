@@ -6835,6 +6835,53 @@ fn ask_over(
     response
 }
 
+#[gpui_kit::test]
+fn agent_unmark_batch_compacts_the_mark_queue_once(cx: &mut TestAppContext) {
+    use disktree_core::removal::Target;
+    use disktree_link::{Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let counts = [32, 64, 128].map(|count| {
+        update(&view, cx, |app, cx| {
+            let style = app.path_style();
+            let paths: Vec<_> = (0..count)
+                .map(|index| temp.path().join(format!("mark-{index}")))
+                .collect();
+            app.marks.clear();
+            for path in &paths {
+                app.marks.toggle(
+                    Target {
+                        path: path.clone(),
+                        bytes: 1,
+                        is_dir: false,
+                        hidden: false,
+                    },
+                    style,
+                );
+            }
+            let mut removed: Vec<_> =
+                paths.iter().step_by(2).cloned().collect();
+            removed.push(removed[0].clone());
+            removed.push(temp.path().join("unmarked"));
+            crate::marks::work::COMPACTION.set(0);
+            let response =
+                app.answer_agent(&Request::Unmark { paths: removed }, cx);
+            assert!(matches!(response, Response::State(_)));
+            let remaining: Vec<_> =
+                app.marks.items().iter().map(|mark| &mark.path).collect();
+            assert_eq!(
+                remaining,
+                paths.iter().skip(1).step_by(2).collect::<Vec<_>>()
+            );
+            crate::marks::work::COMPACTION.get()
+        })
+    });
+    eprintln!("agent unmark visits at 32, 64, and 128 marks: {counts:?}");
+    assert_eq!(counts, [32, 64, 128]);
+}
+
 /// Drive the window as `pwrdisk mcp` does, over the real socket: say
 /// hello, mark, show, open the review, unmark, hang up. The marks land in
 /// the window, the screen follows, and the header names the agent while it
