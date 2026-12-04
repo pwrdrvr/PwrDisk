@@ -265,6 +265,25 @@ mod tests {
     }
 
     #[test]
+    fn the_marketing_build_is_this_release_and_names_no_machine() {
+        // The product pages' screenshots: About must read as a release of
+        // this version, with nothing about the machine that rendered it.
+        let build = BuildInfo::marketing();
+        assert!(build.is_release());
+        assert_eq!(build.version, env!("CARGO_PKG_VERSION"));
+        assert_eq!(build.checkout, None);
+        assert_eq!(build.branch, None);
+        assert_eq!(build.commit, None);
+        assert_eq!(build.built_at, None);
+        let report = build.report();
+        assert!(!report.contains("/Users/"), "{report}");
+        assert_eq!(
+            build.header_line("Stable"),
+            format!("Built from v{} \u{00b7} Stable", build.version)
+        );
+    }
+
+    #[test]
     fn only_a_clean_release_build_of_its_own_tag_is_a_release() {
         assert!(release().is_release());
         assert!(!BuildInfo::fixture().is_release());

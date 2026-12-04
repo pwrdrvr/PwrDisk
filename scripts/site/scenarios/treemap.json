@@ -1,11 +1,11 @@
 {
-  "size": [1440, 900],
+  "size": [1600, 1000],
   "theme": "tokyo_night",
   "apparent_size": true,
   "marketing": true,
   "steps": [
     {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
-    {"op": "setup", "state": {"type": "select", "path": "Projects"}},
+    {"op": "setup", "state": {"type": "select", "path": "Projects/storefront"}},
     {"op": "capture", "name": "treemap.png"},
     {"op": "setup", "state": {"type": "select", "path": "Projects/storefront/node_modules"}},
     {"op": "capture", "name": "suggestion.png"}

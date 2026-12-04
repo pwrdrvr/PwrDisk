@@ -141,8 +141,9 @@ class SiteTests(unittest.TestCase):
         for name, scenario in site_scenarios().items():
             self.assertTrue(scenario.get("marketing"), name)
             self.assertTrue(scenario["apparent_size"], name)
-            # 16:10, 2880 pixels wide at 2x, resized to 2400 for the pages.
-            self.assertEqual(scenario["size"], [1440, 900], name)
+            # 16:10, 3200 pixels wide at 2x, resized to 2400 for the pages.
+            # screenshots.sh's crops assume this size.
+            self.assertEqual(scenario["size"], [1600, 1000], name)
 
     def test_the_script_publishes_every_capture_and_no_other(self):
         # A capture the script does not convert would never reach the
@@ -152,6 +153,9 @@ class SiteTests(unittest.TestCase):
                     for step in scenario["steps"] if step["op"] == "capture"}
         shots = set(re.search(r"for shot in ([^;]+); do",
                               self.script)[1].replace("\\\n", " ").split())
+        # The rest are published as crops.
+        shots |= set(re.findall(r'magick "\$work/([a-z-]+)\.png".*?-crop',
+                                self.script, re.S))
         self.assertEqual(shots, captures)
 
     def test_marks_stay_under_the_limit_except_the_agents_request(self):

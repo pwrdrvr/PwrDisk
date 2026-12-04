@@ -46,21 +46,25 @@ mkdir -p "$out" "$work/card"
 # Only this run's images: a shot that was dropped or renamed must not stay
 # published from an earlier run.
 rm -f "$out"/*.webp
-# 1440 x 900 logical windows render at 2x. 2400 pixels wide is sharp at the
-# pages' widest image (1200 CSS pixels) on a 2x display.
+# 1600 x 1000 logical windows render at 2x. 2400 pixels wide is sharp at
+# the pages' widest image (1200 CSS pixels) on a 2x display.
 webp() {
     magick "$1" -resize 2400x "$work/resized.png"
     cwebp -quiet -q 82 -m 6 "$work/resized.png" -o "$2"
 }
-for shot in treemap treemap-light suggestion marked review agent \
-    agent-request mcp; do
+for shot in treemap treemap-light marked review agent \
+    agent-request; do
     webp "$work/$shot.png" "$out/$shot.webp"
 done
+# Settings › Agents (MCP) fills only its left 960 x 800 logical pixels.
+magick "$work/mcp.png" -crop "$((960 * 2))x$((800 * 2))+0+0" +repage \
+    "$work/mcp-crop.png"
+cwebp -quiet -q 82 -m 6 "$work/mcp-crop.png" -o "$out/mcp.webp"
 # Worth a look: the side panel alone, at its own 2x pixels. The panel is
 # the window's right 372 logical pixels, below the 48-pixel toolbar and
 # above the 30-pixel status bar.
 magick "$work/suggestion.png" -gravity NorthEast \
-    -crop "$((372 * 2))x$(((900 - 48 - 30) * 2))+0+$((48 * 2))" +repage \
+    -crop "$((372 * 2))x$(((1000 - 48 - 30) * 2))+0+$((48 * 2))" +repage \
     "$work/panel.png"
 cwebp -quiet -q 82 -m 6 "$work/panel.png" -o "$out/worth-a-look.webp"
 

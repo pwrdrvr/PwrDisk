@@ -26,7 +26,7 @@ macOS, Windows and Linux.</p>
 
 <br><br>
 
-<a href="https://pwrdrvr.com/pwrdisk/"><img src="https://pwrdrvr.com/pwrdisk/screenshots/treemap.webp" width="100%" alt="PwrDisk on an invented 673 GB home folder on a 1 TB disk with 21 GB free. Each folder is a tile sized by its space and coloured by kind: Projects with its build folders and node_modules, agent worktrees, a film, local AI models, photos, Dropbox, caches and toolchains. Caches and build output are hatched. The side panel shows the selected Projects folder at 185 GB, a Worth a look list led by .cache at 69 GB, and the disk meter."></a>
+<a href="https://pwrdrvr.com/pwrdisk/"><img src="https://pwrdrvr.com/pwrdisk/screenshots/treemap.webp" width="100%" alt="PwrDisk on an invented 673 GB home folder on a 1 TB disk with 21 GB free. Each folder is a tile sized by its space and coloured by kind: Projects with its build folders and node_modules, agent worktrees, a film, local AI models, photos, Dropbox, caches and toolchains. Caches and build output are hatched. The side panel shows the selected storefront project at 38 GB, a Worth a look list led by .cache at 69 GB, and the disk meter."></a>
 
 <sub><a href="https://pwrdrvr.com/pwrdisk/">pwrdrvr.com/pwrdisk</a> · <a href="https://pwrdrvr.com/pwrdisk/compare/">how it compares</a></sub>
 

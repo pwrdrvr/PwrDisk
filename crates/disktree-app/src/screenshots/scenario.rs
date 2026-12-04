@@ -312,6 +312,26 @@ mod tests {
     }
 
     #[test]
+    fn every_settings_pane_opens_by_its_own_name() {
+        // A scenario names a pane as the nav labels it, in snake case; the
+        // mapping must not send two names to one pane.
+        let names = [
+            ("general", "General"),
+            ("updates", "Updates"),
+            ("safety", "Safety"),
+            ("agents", "Agents (MCP)"),
+            ("diagnostics", "Diagnostics"),
+            ("about", "About"),
+        ];
+        assert_eq!(names.len(), crate::settings::Pane::ALL.len());
+        for (name, label) in names {
+            let pane: SettingsPane =
+                serde_json::from_value(json!(name)).expect(name);
+            assert_eq!(pane.pane().label(), label);
+        }
+    }
+
+    #[test]
     fn marketing_is_off_unless_asked_and_never_shows_diagnostics() {
         let steps = json!([
             {"op": "settings", "pane": "diagnostics"},
