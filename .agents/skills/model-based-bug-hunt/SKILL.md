@@ -33,7 +33,7 @@ contract. Read the removal rules before designing removal fixtures.
 | Area | Model or oracle |
 | --- | --- |
 | Scan completion | Replay listing and child completion through `PendingDir`. Its `+1` sentinel holds the directory until the listing and all child tasks finish. Compare deep and wide temporary trees across worker budgets with a slow filesystem walk. |
-| Derived totals | Compare `tree::aggregate` and hardlink de-duplication with a bottom-up walk that counts each inode once. Cover aliases across siblings and scan-root boundaries. |
+| Derived totals | Check `tree::aggregate` by summing each directory's children. For hardlink de-duplication, compare combined bytes with a filesystem walk keyed by `(device, inode)`. In an unchanged group with nonzero measured bytes, exactly one scanned alias carries the full charge. Any scanned alias may win, so sibling totals can differ across worker budgets. Include aliases outside the scan root. |
 | Marks | Replay add, remove, nested marks, disappearance, and rescan. Model marks by absolute path, then resolve against the replacement tree and compare `Marks::refresh`. |
 | Removal and capacity | Drive `removal.rs`, `mark_guard.rs`, Review, and worker checks with protected identities, independent volume limits, and changed selections. Judge protection by filesystem identity and compare preview and worker decisions. Keep removal fixtures within their owned scratch tree. |
 | Volume projections | Compare `space.rs` attribution with independently assigned mount sources and capacities. Deliver stale and current readings across source changes. |
