@@ -3060,7 +3060,7 @@ mod tests {
             table.push(mount(point, index % 2 == 0));
             marks.push(target(&path, 1));
         }
-        let counts = [(32, 32), (32, 128), (64, 64), (128, 128)].map(
+        let measurements = [(32, 32), (32, 128), (64, 64), (128, 128)].map(
             |(marked, volumes)| {
                 let table = &table[..=volumes];
                 let mounts = MountTable {
@@ -3078,19 +3078,26 @@ mod tests {
                 assert_eq!(plan.reclaim(), (marked / 2) as u64);
                 assert_eq!(plan.foreign(), (marked / 2) as u64);
                 assert_eq!(plan.unattributed(), 0);
-                work
+                // A Windows drive prefix and root are separate lookup
+                // components even though they share one ancestor.
+                let budget = table.len()
+                    + plan.root.components().count()
+                    + plan
+                        .targets
+                        .iter()
+                        .map(|target| target.path.components().count())
+                        .sum::<usize>();
+                (work, budget)
             },
         );
         eprintln!(
-            "projection mount work at (marks, volumes) 32/32, 32/128, 64/64, and 128/128: {counts:?}"
+            "projection mount work (observed, budget) at (marks, volumes) 32/32, 32/128, 64/64, and 128/128: {measurements:?}"
         );
-        let root_depth = root.ancestors().count();
         assert!(
-            counts
+            measurements
                 .into_iter()
-                .zip([(32, 32), (32, 128), (64, 64), (128, 128)])
-                .all(|(work, (marked, volumes))| work
-                    <= volumes + 1 + root_depth + marked * (root_depth + 2))
+                .all(|(work, budget)| work <= budget),
+            "projection exceeded its component budget: {measurements:?}"
         );
     }
 
