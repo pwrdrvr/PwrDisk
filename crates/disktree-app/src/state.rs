@@ -4040,15 +4040,27 @@ impl Disktree {
     /// Whether the point is in a gutter: on an open directory, which has a
     /// name band, but on neither its band nor any of its children. No
     /// tile at all counts too, since only a gap is there.
+    #[cfg(test)]
     pub fn in_gutter(&mut self, x: f32, y: f32) -> bool {
+        self.hover_at(x, y).1
+    }
+
+    /// The tile under the point, as [`Self::tile_at`] finds it, and
+    /// whether the point is in a gutter, as [`Self::in_gutter`] says, from
+    /// one hit test.
+    fn hover_at(&mut self, x: f32, y: f32) -> (Option<Vec<usize>>, bool) {
         let (base_x, base_y) = self.view.unproject(x, y);
         let Some(tiles) = self.layout() else {
-            return true;
+            return (None, true);
         };
-        hit(tiles, base_x, base_y).is_none_or(|tile| {
-            tile.header
-                .is_some_and(|band| !band.contains(base_x, base_y))
-        })
+        match hit(tiles, base_x, base_y) {
+            Some(tile) => (
+                Some(tile.crumbs().to_vec()),
+                tile.header
+                    .is_some_and(|band| !band.contains(base_x, base_y)),
+            ),
+            None => (None, true),
+        }
     }
 
     // ── view ────────────────────────────────────────────────────────────
@@ -5787,17 +5799,24 @@ impl Disktree {
             return;
         }
         self.pointer = Some(local);
+        // After the keyboard took over, the hover the panel last described
+        // is stale: a gutter starts again from the selection, never from it.
+        if !self.pointer_active {
+            self.hover_settle = None;
+            self.panel_hover = None;
+        }
         self.pointer_active = true;
         let previous = self.hovered.clone();
         let (x, y) = (local.x.as_f32(), local.y.as_f32());
-        self.hovered = self.tile_at(x, y);
+        let (hovered, gutter) = self.hover_at(x, y);
+        self.hovered = hovered;
         if self.hovered != previous {
             self.hover_since = Some(cx.background_executor().now());
         }
         // On a tile or a name band the panel follows at once. In a gutter
         // it waits, counted from when the pointer reached that tile, and a
         // tile reached before then takes over without the parent showing.
-        if !self.in_gutter(x, y) {
+        if !gutter {
             self.settle_hover_now();
         } else if self.hovered != previous
             || (self.hover_settle.is_none() && self.panel_hover != self.hovered)
@@ -5815,9 +5834,11 @@ impl Disktree {
     pub fn on_mouse_leave(&mut self, cx: &mut Context<'_, Self>) {
         self.pointer = None;
         self.pointer_active = false;
-        let hovered = self.hovered.is_some();
+        // The panel may show a hover still settling in a gap, with no
+        // tile hovered: it goes back to the selection, so draw again.
+        let shown = self.hovered.is_some() || self.panel_hover.is_some();
         self.clear_hover();
-        if hovered {
+        if shown {
             cx.notify();
         }
     }

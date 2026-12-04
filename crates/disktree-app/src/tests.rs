@@ -2979,6 +2979,7 @@ fn the_panel_skips_a_parent_crossed_between_its_children(
 
     // Child to gutter to child, quickly: the parent never shows.
     let (blob, deeper) = (spots[0].clone(), spots[2].clone());
+    let deeper_at = deeper.1.clone();
     update(&view, cx, Disktree::on_mouse_leave);
     for (at, crumbs, _) in [blob.clone(), spots[3].clone(), deeper] {
         cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
@@ -3006,6 +3007,60 @@ fn the_panel_skips_a_parent_crossed_between_its_children(
         first_mouse: false,
     });
     assert_eq!(read(&view, cx, Disktree::panel_target), spots[3].1);
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: gutter,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+    });
+    draw(cx);
+
+    // After the keyboard moves the selection, a pointer coming back to a
+    // gutter starts from that selection, not from the hover the panel
+    // described before the keys. A simulated keystroke also ends the
+    // hover here, which a real one does not, so the keys' effect is
+    // written directly: the pointer inactive, another tile selected.
+    update(&view, cx, Disktree::on_mouse_leave);
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), blob.1);
+    let selected = deeper_at;
+    update(&view, cx, |app, cx| {
+        app.pointer_active = false;
+        app.select(selected.clone(), cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), selected);
+    cx.simulate_mouse_move(gutter, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), selected);
+
+    // Leaving the mosaic from a gap with no tile, while the panel still
+    // shows the last tile, draws the panel again with the selection.
+    let gap = update(&view, cx, |app, _| {
+        let area = app.treemap_size.get();
+        let (w, h) = (area.width.as_f32(), area.height.as_f32());
+        let steps = |length: f32| {
+            (0..(length * 2.0) as usize).map(|step| step as f32 / 2.0)
+        };
+        let (x, y) = steps(h)
+            .flat_map(|y| steps(w).map(move |x| (x, y)))
+            .find(|&(x, y)| app.tile_at(x, y).is_none())
+            .expect("a gap with no tile");
+        let origin = app.treemap_origin.get();
+        Point::new(origin.x + px(x), origin.y + px(y))
+    });
+    update(&view, cx, Disktree::on_mouse_leave);
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    cx.simulate_mouse_move(gap, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), blob.1);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = std::rc::Rc::clone(&notified);
+    let _subscription =
+        cx.update(|_, cx| cx.observe(&view, move |_, _| observed.set(true)));
+    update(&view, cx, Disktree::on_mouse_leave);
+    assert!(notified.get(), "leaving draws the panel again");
 }
 
 fn probe_runs(runs: &std::sync::atomic::AtomicUsize) -> usize {
