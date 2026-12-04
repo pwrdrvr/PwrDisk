@@ -4,7 +4,7 @@
 //! re-scanned after a removal, and a mark must survive that (or be reported as
 //! gone) rather than silently pointing at a different node.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::ops::Bound::{Excluded, Unbounded};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
@@ -26,6 +26,7 @@ pub mod work {
         pub static REFRESHES: Cell<usize> = const { Cell::new(0) };
         pub static TILES: Cell<usize> = const { Cell::new(0) };
         pub static MARKING: Cell<usize> = const { Cell::new(0) };
+        pub static BELOW: Cell<usize> = const { Cell::new(0) };
         pub static COMPACTION: Cell<usize> = const { Cell::new(0) };
         pub static REVIEW: Cell<usize> = const { Cell::new(0) };
         pub static REVIEW_ROWS: Cell<usize> = const { Cell::new(0) };
@@ -62,7 +63,7 @@ pub struct Marks {
     // Path's component ordering makes descendants contiguous. The same
     // index answers exact membership and whether a parent has any marks
     // inside, without storing ancestor counts or scanning every mark.
-    index: BTreeSet<IndexedPath>,
+    index: BTreeMap<PathKey, IndexedPath>,
     resolved: Option<ResolvedMarks>,
 }
 
@@ -79,7 +80,7 @@ struct ResolvedMarks {
 
 // Component ordering keeps descendants contiguous in both namespaces. Keep
 // the original spelling as the lookup value, including native non-UTF-8 paths.
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum PathKey {
     Native(PathBuf),
     Posix(Vec<String>),
@@ -102,36 +103,13 @@ impl PathKey {
 
 #[derive(Debug)]
 struct IndexedPath {
-    key: PathKey,
     path: PathBuf,
-}
-
-impl std::borrow::Borrow<PathKey> for IndexedPath {
-    fn borrow(&self) -> &PathKey {
-        &self.key
-    }
-}
-
-impl PartialEq for IndexedPath {
-    fn eq(&self, other: &Self) -> bool {
-        self.key == other.key
-    }
-}
-impl Eq for IndexedPath {}
-impl PartialOrd for IndexedPath {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for IndexedPath {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.key.cmp(&other.key)
-    }
+    bytes: u64,
 }
 
 impl Marks {
     pub fn contains(&self, path: &Path, style: PathStyle) -> bool {
-        self.index.contains(&PathKey::new(path, style))
+        self.index.contains_key(&PathKey::new(path, style))
     }
 
     /// Marked ancestor with the shortest stored spelling, excluding the
@@ -157,12 +135,9 @@ impl Marks {
         work::MARKING.set(work::MARKING.get() + 1);
         let has_descendant = self
             .index
-            .range::<PathKey, _>((
-                Excluded(PathKey::new(path, style)),
-                Unbounded,
-            ))
+            .range((Excluded(PathKey::new(path, style)), Unbounded))
             .next()
-            .is_some_and(|next| style.is_below(&next.path, path));
+            .is_some_and(|(_, next)| style.is_below(&next.path, path));
         // Most insertions are disjoint; proving that from the index keeps
         // queuing M paths from doing M full scans of the ordered item list.
         if !has_descendant {
@@ -193,23 +168,15 @@ impl Marks {
     /// Bytes of the items strictly below `path`, as they were recorded.
     pub fn below(&self, path: &Path, style: PathStyle) -> u64 {
         // Descendants sort right after `path`: walk only them.
-        let mut below = self
-            .index
-            .range::<PathKey, _>((
-                Excluded(PathKey::new(path, style)),
-                Unbounded,
-            ))
-            .take_while(|next| style.is_below(&next.path, path))
-            .map(|next| next.path.as_path())
-            .peekable();
-        if below.peek().is_none() {
-            return 0;
-        }
-        let below: FxHashSet<&Path> = below.collect();
-        self.items
-            .iter()
-            .filter(|item| below.contains(item.path.as_path()))
-            .map(|item| item.bytes)
+        self.index
+            .range((Excluded(PathKey::new(path, style)), Unbounded))
+            .map(|(_, entry)| entry)
+            .take_while(|entry| style.is_below(&entry.path, path))
+            .map(|entry| {
+                #[cfg(test)]
+                work::BELOW.set(work::BELOW.get() + 1);
+                entry.bytes
+            })
             .sum()
     }
 
@@ -222,6 +189,11 @@ impl Marks {
         for item in &mut self.items {
             item.bytes =
                 item.bytes.saturating_sub(gone.below(&item.path, style));
+            if let Some(entry) =
+                self.index.get_mut(&PathKey::new(&item.path, style))
+            {
+                entry.bytes = item.bytes;
+            }
         }
     }
 
@@ -238,24 +210,31 @@ impl Marks {
     /// Returns `true` when the path ended up marked.
     pub fn toggle(&mut self, target: Target, style: PathStyle) -> bool {
         self.resolved = None;
-        if self.index.remove(&PathKey::new(&target.path, style)) {
+        if self
+            .index
+            .remove(&PathKey::new(&target.path, style))
+            .is_some()
+        {
             self.items.retain(|item| {
                 PathKey::new(&item.path, style)
                     != PathKey::new(&target.path, style)
             });
             false
         } else {
-            self.index.insert(IndexedPath {
-                key: PathKey::new(&target.path, style),
-                path: target.path.clone(),
-            });
+            self.index.insert(
+                PathKey::new(&target.path, style),
+                IndexedPath {
+                    path: target.path.clone(),
+                    bytes: target.bytes,
+                },
+            );
             self.items.push(target);
             true
         }
     }
 
     pub fn remove(&mut self, path: &Path, style: PathStyle) {
-        if self.index.remove(&PathKey::new(path, style)) {
+        if self.index.remove(&PathKey::new(path, style)).is_some() {
             self.resolved = None;
             self.items.retain(|item| {
                 #[cfg(test)]
@@ -271,6 +250,25 @@ impl Marks {
         self.index.clear();
     }
 
+    /// Drop a batch in one stable pass over the marked paths.
+    pub fn remove_many(&mut self, paths: &[PathBuf], style: PathStyle) -> bool {
+        let removed: FxHashSet<_> = paths
+            .iter()
+            .map(|path| PathKey::new(path, style))
+            .filter(|key| self.index.remove(key).is_some())
+            .collect();
+        if removed.is_empty() {
+            return false;
+        }
+        self.resolved = None;
+        self.items.retain(|item| {
+            #[cfg(test)]
+            work::COMPACTION.set(work::COMPACTION.get() + 1);
+            !removed.contains(&PathKey::new(&item.path, style))
+        });
+        true
+    }
+
     /// Re-read sizes from a freshly scanned tree. Missing paths stay marked
     /// with zero bytes, so they cannot claim space that is already gone.
     pub fn refresh(
@@ -284,24 +282,22 @@ impl Marks {
         work::REFRESHES.set(work::REFRESHES.get() + 1);
         self.resolved = None;
         let mut resolver = Resolver::new(root_path, root, style);
-        let mut resolved = Vec::with_capacity(self.items.len());
-        for item in &self.items {
+        for item in &mut self.items {
             #[cfg(test)]
             work::step();
-            match resolver.resolve(&item.path) {
-                Some((_, node)) => resolved.push(Target {
-                    bytes: node.bytes,
-                    is_dir: node.is_dir(),
-                    hidden: is_hidden(&item.path, style),
-                    path: item.path.clone(),
-                }),
-                None => resolved.push(Target {
-                    bytes: 0,
-                    ..item.clone()
-                }),
+            if let Some((_, node)) = resolver.resolve(&item.path) {
+                item.bytes = node.bytes;
+                item.is_dir = node.is_dir();
+                item.hidden = is_hidden(&item.path, style);
+            } else {
+                item.bytes = 0;
+            }
+            if let Some(entry) =
+                self.index.get_mut(&PathKey::new(&item.path, style))
+            {
+                entry.bytes = item.bytes;
             }
         }
-        self.items = resolved;
     }
 
     /// Crumbs are display state, never removal authorization. Rebuild on every
@@ -463,6 +459,27 @@ mod tests {
         marks.toggle(target("/home/tobi/a", 100), PathStyle::Native);
         marks.discount(&gone, PathStyle::Native);
         assert_eq!(marks.items()[0].bytes, 50);
+        assert_eq!(marks.below(Path::new("/home/tobi"), PathStyle::Native), 50);
+    }
+
+    #[test]
+    fn discount_visits_only_removed_descendants_of_each_mark() {
+        let style = PathStyle::Posix;
+        let counts = [32, 64, 128].map(|count| {
+            let mut gone = Marks::default();
+            let mut marks = Marks::default();
+            for n in 0..count {
+                let parent = format!("/scan/dir-{n}");
+                gone.toggle(target(&format!("{parent}/child"), 7), style);
+                marks.toggle(target(&parent, 11), style);
+            }
+            work::BELOW.set(0);
+            marks.discount(&gone, style);
+            assert!(marks.items().iter().all(|item| item.bytes == 4));
+            work::BELOW.get()
+        });
+        eprintln!("discount visits at 32, 64, and 128 marks: {counts:?}");
+        assert_eq!(counts, [32, 64, 128]);
     }
 
     fn target(path: &str, bytes: u64) -> Target {
@@ -892,6 +909,10 @@ mod tests {
             assert_eq!(marks.len(), 1, "refresh retains missing marks");
             assert_eq!(marks.items()[0].path, path);
             assert_eq!(marks.items()[0].bytes, u64::from(size.unwrap_or(0)));
+            assert_eq!(
+                marks.below(temp.path(), PathStyle::Native),
+                u64::from(size.unwrap_or(0))
+            );
         }
     }
 
