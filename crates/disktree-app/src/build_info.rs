@@ -64,8 +64,9 @@ impl BuildInfo {
 
     /// This version as its release installs it, for the product pages'
     /// screenshots: built from its tag, with no commit, branch or checkout
-    /// of the machine that rendered them.
-    #[cfg(any(test, feature = "screenshots"))]
+    /// of the machine that rendered them. Gated like the renderer, which
+    /// only exists on macOS.
+    #[cfg(any(test, all(feature = "screenshots", target_os = "macos")))]
     pub fn marketing() -> Self {
         let version = env!("CARGO_PKG_VERSION").to_owned();
         Self {
