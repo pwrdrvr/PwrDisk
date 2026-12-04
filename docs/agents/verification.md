@@ -1,5 +1,7 @@
 # Building and testing PwrDisk
 
+Load [model-based bug hunting](../../.agents/skills/model-based-bug-hunt/SKILL.md) for invariant or state regressions and the [PwrDisk scaling audit](../../.agents/skills/pwrdisk-scaling-audit/SKILL.md) for work that grows with scan size or repeated actions.
+
 ## Commands
 
 Before using a command that opens a window, read the
