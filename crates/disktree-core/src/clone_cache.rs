@@ -314,4 +314,27 @@ mod tests {
             assert_eq!(calls.get(), n, "one query per confirmed group");
         }
     }
+
+    #[test]
+    fn clear_drops_cached_groups_and_resets_alias_budgets() {
+        let cache = Cache::default();
+        cache.get(1, 42, 1, 2, 4096, || sample(1, 42, 3));
+        assert!(cache.shares_all(1, 42));
+
+        cache.clear();
+        assert!(!cache.shares_all(1, 42));
+        for shard in &cache.shards {
+            let shard = shard.lock().expect("cache");
+            assert!(shard.groups.is_empty());
+            assert_eq!(shard.aliases, 0);
+            drop(shard);
+        }
+
+        let mut measured = false;
+        cache.get(1, 42, 1, 2, 4096, || {
+            measured = true;
+            sample(1, 42, 3)
+        });
+        assert!(measured, "cleared cache must measure again");
+    }
 }
