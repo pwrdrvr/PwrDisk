@@ -5,6 +5,7 @@
 //! `realloc` copy. Fixed-size chunks grow in 4 MiB steps with zero copies.
 
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 /// Shift for 4 MiB chunks (`1 << 22` bytes).
 pub(super) const CHUNK_SHIFT: u32 = 22;
@@ -212,7 +213,7 @@ pub(super) fn get_varint_u32(bytes: &[u8], pos: &mut usize) -> u32 {
 ///
 /// Zero is valid only when paired with a non-zero leaf count; empty blocks do
 /// not allocate.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(super) struct BlockLoc(pub(super) u32);
 
 impl BlockLoc {
@@ -269,6 +270,11 @@ const fn encode_len_varint(mut value: u32) -> ([u8; 5], usize) {
 pub(super) struct ChunkedBytes {
     chunks: Vec<Vec<u8>>,
     overflow: Vec<Box<[u8]>>,
+    /// Original slot capacity for inline blocks that were replaced in place
+    /// with a shorter payload, so subsequent toggles (e.g. Bytes <-> Files)
+    /// reuse the original slot instead of spilling new blocks. Empty on
+    /// freshly built trees.
+    slot_cap: FxHashMap<BlockLoc, u32>,
 }
 
 impl Clone for ChunkedBytes {
@@ -277,7 +283,11 @@ impl Clone for ChunkedBytes {
             || self.chunks.par_iter().cloned().collect(),
             || self.overflow.par_iter().cloned().collect(),
         );
-        Self { chunks, overflow }
+        Self {
+            chunks,
+            overflow,
+            slot_cap: self.slot_cap.clone(),
+        }
     }
 }
 
@@ -358,15 +368,28 @@ impl ChunkedBytes {
         let mut pos = offset;
         let old_len = get_varint_u32(chunk, &mut pos) as usize;
         let old_slot = (pos - offset) + old_len;
+        let cap = self
+            .slot_cap
+            .get(&loc)
+            .copied()
+            .map_or(old_slot, |c| c as usize);
         let new_len =
             u32::try_from(replacement.len()).expect("block fits in u32");
         let (hdr, hdr_len) = encode_len_varint(new_len);
-        if hdr_len + replacement.len() <= old_slot {
+        let needed = hdr_len + replacement.len();
+        if needed <= cap {
             chunk[offset..offset + hdr_len].copy_from_slice(&hdr[..hdr_len]);
-            chunk[offset + hdr_len..offset + hdr_len + replacement.len()]
+            chunk[offset + hdr_len..offset + needed]
                 .copy_from_slice(replacement);
+            if needed < cap {
+                self.slot_cap
+                    .insert(loc, u32::try_from(cap).expect("slot cap fits"));
+            } else {
+                self.slot_cap.remove(&loc);
+            }
             return loc;
         }
+        self.slot_cap.remove(&loc);
         self.push(replacement)
     }
 
@@ -383,9 +406,16 @@ impl ChunkedBytes {
         let chunk_used: usize = self.chunks.iter().map(Vec::len).sum();
         let chunk_cap: usize = self.chunks.iter().map(Vec::capacity).sum();
         let over_used: usize = self.overflow.iter().map(|b| b.len()).sum();
+        let slot_used = self.slot_cap.len() * size_of::<(BlockLoc, u32)>();
+        let slot_cap =
+            self.slot_cap.capacity() * (size_of::<(BlockLoc, u32)>() + 1);
         let meta = self.chunks.capacity() * size_of::<Vec<u8>>()
-            + self.overflow.capacity() * size_of::<Box<[u8]>>();
-        (chunk_used + over_used, chunk_cap + over_used + meta)
+            + self.overflow.capacity() * size_of::<Box<[u8]>>()
+            + slot_cap;
+        (
+            chunk_used + over_used + slot_used,
+            chunk_cap + over_used + meta,
+        )
     }
 }
 

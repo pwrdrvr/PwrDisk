@@ -459,6 +459,12 @@ impl Clone for DirSharings {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DIR_SHARING_SHIFTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LEAF_SHARING_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 impl DirSharings {
     const fn is_empty(&self) -> bool {
         match self {
@@ -498,6 +504,11 @@ impl DirSharings {
                         }
                     }
                     Err(pos) if !r.is_none() => {
+                        #[cfg(test)]
+                        DIR_SHARING_SHIFTS.set(
+                            DIR_SHARING_SHIFTS.get()
+                                + (entries.len() - pos) as u64,
+                        );
                         entries.insert(pos, (dir_idx, r));
                         if entries.len() * 2 >= dir_count && dir_count >= 1024 {
                             let mut dense = vec![SharingRef::NONE; dir_count];
@@ -619,6 +630,10 @@ struct Store {
     /// Explicit interleaved child orders; empty on aggregated trees.
     custom_order: FxHashMap<u32, Vec<ChildPos>>,
     order: ChildOrder,
+    /// True only when every directory's `bytes` reflects an up-to-date
+    /// `aggregate_compact` pass with no subsequent byte mutations, allowing
+    /// `sharing::refresh` to derive plain direct-leaf bytes in O(1).
+    totals_fresh: bool,
     root: u32,
     /// Kind of the root node (Directory in all normal trees; File/Symlink/Other
     /// for a 1-node tree whose root is a leaf).
@@ -660,6 +675,7 @@ impl Clone for Store {
             wide_leaves: self.wide_leaves.clone(),
             custom_order: self.custom_order.clone(),
             order: self.order,
+            totals_fresh: self.totals_fresh,
             root: self.root,
             root_kind: self.root_kind,
             root_inode: self.root_inode,
@@ -838,6 +854,7 @@ impl Store {
     }
 
     fn write_dir_facts(&mut self, dir_idx: u32, facts: Facts) {
+        self.totals_fresh = false;
         if dir_idx == self.root {
             self.root_kind = facts.kind;
             self.root_inode = facts.inode;
@@ -1051,6 +1068,8 @@ impl Store {
             Vec::with_capacity(leaf_len as usize);
         let mut cursor = LeafCursor::new(old_block, leaf_len, parent);
         while let Some((_, rec)) = cursor.next_leaf() {
+            #[cfg(test)]
+            LEAF_SHARING_DECODES.set(LEAF_SHARING_DECODES.get() + 1);
             decoded.push((
                 OwnedName::from_encoded(rec.name),
                 rec.facts,
@@ -1101,6 +1120,75 @@ impl Store {
             })
             .collect();
         let mut buf = Vec::new();
+        encode_block(&recs, parent, sorted_flags, &mut buf);
+        let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
+        self.dirs[dir_idx as usize].leaf_loc = new_loc;
+    }
+
+    /// Clear stored sharing from multiple leaves in one directory in a single
+    /// `O(leaf_len)` decode/encode pass.
+    fn clear_leaf_sharings_batch(
+        &mut self,
+        dir_idx: u32,
+        leaf_indices: &[u32],
+    ) {
+        if leaf_indices.is_empty() {
+            return;
+        }
+        let slot = self.dirs[dir_idx as usize];
+        let leaf_len = self.leaf_len(dir_idx, &slot);
+        if leaf_len == 0 {
+            return;
+        }
+        let parent = slot.parent_class();
+        let old_block = self.leaves.get(slot.leaf_loc);
+        let sorted_flags = BlockHeader::parse(old_block).flags
+            & (BLOCK_SORTED_BYTES | BLOCK_SORTED_FILES);
+        let mut decoded: Vec<(OwnedName, Facts, Extra)> =
+            Vec::with_capacity(leaf_len as usize);
+        let mut cursor = LeafCursor::new(old_block, leaf_len, parent);
+        while let Some((_, rec)) = cursor.next_leaf() {
+            #[cfg(test)]
+            LEAF_SHARING_DECODES.set(LEAF_SHARING_DECODES.get() + 1);
+            decoded.push((
+                OwnedName::from_encoded(rec.name),
+                rec.facts,
+                rec.extra,
+            ));
+        }
+        let mut changed = false;
+        for &leaf_idx in leaf_indices {
+            let Some((_, facts, extra)) = decoded.get_mut(leaf_idx as usize)
+            else {
+                continue;
+            };
+            let current = *extra;
+            match current.tag() {
+                Extra::BOTH => {
+                    let alloc = self.both[current.index()].0;
+                    let (tag, idx) = self.allocations.push(alloc, facts);
+                    *extra = Extra::new(tag, idx);
+                    changed = true;
+                }
+                Extra::SHARING => {
+                    *extra = Extra::NONE;
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            return;
+        }
+        let recs: Vec<LeafRecord<'_>> = decoded
+            .iter()
+            .map(|(name, facts, extra)| LeafRecord {
+                name: name.as_encoded(),
+                facts: *facts,
+                extra: *extra,
+            })
+            .collect();
+        let mut buf = Vec::with_capacity(old_block.len());
         encode_block(&recs, parent, sorted_flags, &mut buf);
         let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
         self.dirs[dir_idx as usize].leaf_loc = new_loc;
@@ -1348,9 +1436,12 @@ impl<'t> Node<'t> {
 
     /// Whether this directory's direct leaf block has no allocations and no
     /// leaf-level sharing records, allowing `sharing::refresh` to fold all
-    /// direct leaves in O(1) from directory totals.
+    /// direct leaves in O(1) from directory totals when totals are fresh.
     pub(crate) fn leaves_are_plain(self) -> bool {
-        if !self.id.is_dir() || !self.facts.kind.is_dir() {
+        if !self.store.totals_fresh
+            || !self.id.is_dir()
+            || !self.facts.kind.is_dir()
+        {
             return false;
         }
         let dir_idx = self.id.dir_index();
@@ -1995,6 +2086,7 @@ impl<'t> NodeMut<'t> {
         if self.id.is_dir() {
             self.store.write_dir_facts(self.id.dir_index(), facts);
         } else {
+            self.store.totals_fresh = false;
             let dir_idx = self.id.dir_index();
             let target = self.id.leaf_index();
             let slot = self.store.dirs[dir_idx as usize];
@@ -2895,12 +2987,18 @@ impl Builder {
     /// [`Self::copy`], under another name.
     pub fn copy_named<'h>(&'h self, node: Node<'_>, name: &str) -> Built<'h> {
         if !node.is_dir() {
-            let mut built = self.leaf(name, *node.facts(), node.allocation());
-            if let Some(sharing) = node.stored_sharing()
+            let sharing = node.stored_sharing();
+            let alloc = node.allocation();
+            let mut built = self.leaf(
+                name,
+                *node.facts(),
+                if sharing.is_some() { None } else { alloc },
+            );
+            if let Some(sharing) = sharing
                 && let BuiltKind::Leaf(leaf) = &mut built.kind
             {
                 let mut both = lock_mu(&self.both);
-                let extra = if let Some(alloc) = node.allocation() {
+                let extra = if let Some(alloc) = alloc {
                     both.push((alloc, sharing));
                     Extra::new(Extra::BOTH, both.len() - 1)
                 } else {
@@ -2938,32 +3036,33 @@ impl Builder {
     /// `draft`, with everything beneath it.
     pub fn draft<'h>(&'h self, draft: &Draft) -> Built<'h> {
         if !draft.facts.kind.is_dir() && draft.children.is_empty() {
+            let sharing = draft.sharing.as_deref().copied();
+            let alloc = draft.allocation.as_deref().copied();
             let mut built = self.leaf(
                 &draft.name,
                 draft.facts,
-                draft.allocation.as_deref().copied(),
+                if sharing.is_some() { None } else { alloc },
             );
-            if let Some(sharing) = draft.sharing.as_deref().copied()
+            if let Some(sharing) = sharing
                 && let BuiltKind::Leaf(leaf) = &mut built.kind
             {
                 let mut both = lock_mu(&self.both);
-                let extra =
-                    if let Some(alloc) = draft.allocation.as_deref().copied() {
-                        both.push((alloc, sharing));
-                        Extra::new(Extra::BOTH, both.len() - 1)
-                    } else {
-                        both.push((
-                            Allocation {
-                                bytes: 0,
-                                identity: None,
-                                links: 0,
-                                followed: false,
-                                clone: None,
-                            },
-                            sharing,
-                        ));
-                        Extra::new(Extra::SHARING, both.len() - 1)
-                    };
+                let extra = if let Some(alloc) = alloc {
+                    both.push((alloc, sharing));
+                    Extra::new(Extra::BOTH, both.len() - 1)
+                } else {
+                    both.push((
+                        Allocation {
+                            bytes: 0,
+                            identity: None,
+                            links: 0,
+                            followed: false,
+                            clone: None,
+                        },
+                        sharing,
+                    ));
+                    Extra::new(Extra::SHARING, both.len() - 1)
+                };
                 leaf.extra = extra;
             }
             return built;
@@ -3149,12 +3248,37 @@ impl Tree {
             wide_leaves: dir_build.wide_leaves,
             custom_order: dir_build.custom_order,
             order: ChildOrder::LeavesThenDirs,
+            totals_fresh: false,
             root: root_id,
             root_kind,
             root_inode,
         };
-        for (dir_id, sharing) in pending_sharings {
-            store.set_dir_sharing(dir_id, Some(sharing));
+        if !pending_sharings.is_empty() {
+            let dir_count = store.dirs.len();
+            let mut entries: Vec<(u32, SharingRef)> =
+                Vec::with_capacity(pending_sharings.len());
+            for (dir_id, sharing) in pending_sharings {
+                let facts = store.dir_facts(dir_id);
+                if is_all_shared(&sharing, facts.files, facts.bytes) {
+                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_ALL);
+                } else {
+                    let r = store.sharings.push(sharing, facts.bytes);
+                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_TABLE);
+                    entries.push((dir_id, r));
+                }
+            }
+            store.dir_sharings = if entries.is_empty() {
+                DirSharings::Empty
+            } else if entries.len() * 2 >= dir_count && dir_count >= 1024 {
+                let mut dense = vec![SharingRef::NONE; dir_count];
+                for (dir_id, r) in entries {
+                    dense[dir_id as usize] = r;
+                }
+                DirSharings::Dense(dense)
+            } else {
+                entries.sort_unstable_by_key(|&(id, _)| id);
+                DirSharings::Sparse(entries)
+            };
         }
         store.relayout();
         #[cfg(target_os = "macos")]
@@ -3274,15 +3398,28 @@ impl Tree {
         };
         self.store.dir_sharings = dir_sharings;
         self.store.sharings = table;
+        let mut leaf_batches: Vec<(u32, u32)> = Vec::new();
         for id in leaf_clears {
             if id.is_dir() {
                 self.store.set_dir_sharing(id.dir_index(), None);
             } else {
-                self.store.set_leaf_sharing(
-                    id.dir_index(),
-                    id.leaf_index(),
-                    None,
-                );
+                leaf_batches.push((id.dir_index(), id.leaf_index()));
+            }
+        }
+        if !leaf_batches.is_empty() {
+            leaf_batches.sort_unstable();
+            leaf_batches.dedup();
+            let mut i = 0;
+            while i < leaf_batches.len() {
+                let dir_idx = leaf_batches[i].0;
+                let mut j = i + 1;
+                while j < leaf_batches.len() && leaf_batches[j].0 == dir_idx {
+                    j += 1;
+                }
+                let indices: Vec<u32> =
+                    leaf_batches[i..j].iter().map(|&(_, li)| li).collect();
+                self.store.clear_leaf_sharings_batch(dir_idx, &indices);
+                i = j;
             }
         }
     }
@@ -3308,6 +3445,7 @@ impl Tree {
                 self.store.write_dir_facts(self.store.root, facts);
             }
             self.store.order = ChildOrder::for_metric(metric);
+            self.store.totals_fresh = true;
             self.store.custom_order.clear();
             return;
         }
@@ -3405,6 +3543,7 @@ impl Tree {
             self.store.large_modified.insert(dir_idx, modified);
         }
         self.store.order = ChildOrder::for_metric(metric);
+        self.store.totals_fresh = true;
         self.store.custom_order.clear();
     }
 
@@ -5737,5 +5876,363 @@ mod tests {
         let code = children.iter().find(|n| n.name() == "code.rs").unwrap();
         assert_eq!(code.category, Category::Code);
         assert_eq!(code.reclaim, None);
+    }
+
+    #[test]
+    fn sharing_refresh_on_unaggregated_tree_counts_plain_direct_leaves() {
+        let mut root = Draft::directory("root");
+        root.children
+            .push(Draft::entry("plain.bin", NodeKind::File, 4096));
+        let mut sub = Draft::directory("sub");
+        let mut cloned = Draft::entry("cloned.bin", NodeKind::File, 4096);
+        cloned.allocation = Some(Box::new(Allocation {
+            bytes: 4096,
+            identity: Some((1, 1)),
+            links: 1,
+            followed: false,
+            clone: Some(crate::sharing::CloneInfo {
+                device: 1,
+                id: 99,
+                references: 2,
+                private_bytes: Some(0),
+                data_bytes: 4096,
+            }),
+        }));
+        sub.children.push(cloned);
+        root.children.push(sub);
+
+        // Unaggregated tree: `root.bytes == 0`, but direct plain leaf has
+        // 4096 bytes. `sharing::refresh` must still count those 4096 plain
+        // bytes in `root`'s reclaim estimate instead of subtracting 0 - 0.
+        let mut tree = Tree::from(&root);
+        crate::sharing::refresh(&mut tree);
+        let summary = tree.root().stored_sharing().expect("root sharing");
+        assert_eq!(
+            summary.estimate,
+            Some(crate::sharing::Estimate {
+                lower: 4096,
+                upper: 4096,
+                partial: false,
+            })
+        );
+    }
+
+    #[test]
+    fn draft_and_copy_do_not_leak_allocations_for_leaves_with_both() {
+        let alloc = Allocation {
+            bytes: 4096,
+            identity: Some((1, 7)),
+            links: 2,
+            followed: false,
+            clone: None,
+        };
+        let sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        let mut root = Draft::directory("root");
+        let mut leaf = Draft::entry("both.bin", NodeKind::File, 4096);
+        leaf.inode = Some((1, NonZeroU64::new(7).unwrap()));
+        leaf.allocation = Some(Box::new(alloc));
+        leaf.sharing = Some(Box::new(sharing));
+        root.children.push(leaf);
+
+        let tree = Tree::from(&root);
+        let child = tree.root().children().at(0);
+        assert_eq!(child.allocation(), Some(alloc));
+        assert_eq!(child.stored_sharing(), Some(sharing));
+        assert_eq!(
+            tree.side_records(),
+            (0, 0, 1),
+            "leaf with both must live only in `both`, not leak into `allocations`"
+        );
+
+        let copy = Tree::copy_of(tree.root());
+        let cchild = copy.root().children().at(0);
+        assert_eq!(cchild.allocation(), Some(alloc));
+        assert_eq!(cchild.stored_sharing(), Some(sharing));
+        assert_eq!(
+            copy.side_records(),
+            (0, 0, 1),
+            "copy_named must not leak orphan allocation records"
+        );
+    }
+
+    #[test]
+    fn tree_finish_dir_sharings_stays_linear_in_shared_dirs() {
+        let partial_sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: Some(crate::sharing::Estimate {
+                lower: 4096,
+                upper: 4096,
+                partial: false,
+            }),
+        };
+        for n in [256_usize, 512, 1024] {
+            let mut root = Draft::directory("root");
+            let shared_count = n / 3;
+            for i in 0..n {
+                let mut d = Draft::directory(format!("d-{i:04}"));
+                d.bytes = 8192;
+                d.files = 2;
+                if i < shared_count {
+                    d.sharing = Some(Box::new(partial_sharing));
+                }
+                root.children.push(d);
+            }
+            DIR_SHARING_SHIFTS.set(0);
+            let tree = Tree::from(&root);
+            let shifts = DIR_SHARING_SHIFTS.get();
+            // Verify every directory's sharing survived verbatim.
+            for (i, child) in tree.root().children().iter().enumerate() {
+                let expected = (i < shared_count).then_some(partial_sharing);
+                assert_eq!(child.stored_sharing(), expected);
+            }
+            assert!(
+                shifts <= (n as u64) * 2,
+                "n={n}: expected linear DirSharings build, got {shifts} element shifts"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_sharing_clears_leaf_sharings_in_one_pass_per_dir() {
+        let stale = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        for count in [128_usize, 256, 512] {
+            let mut root = Draft::directory("root");
+            for i in 0..count {
+                let mut f =
+                    Draft::entry(format!("f-{i:04}.bin"), NodeKind::File, 4096);
+                f.sharing = Some(Box::new(stale));
+                root.children.push(f);
+            }
+            let mut tree = Tree::from(&root);
+            LEAF_SHARING_DECODES.set(0);
+            crate::sharing::refresh(&mut tree);
+            let decodes = LEAF_SHARING_DECODES.get();
+            for child in tree.root().children() {
+                assert_eq!(child.stored_sharing(), None);
+            }
+            assert!(
+                decodes <= (count as u64) * 2,
+                "count={count}: clearing leaf sharings should decode O(count), got {decodes}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_reorder_toggles_bound_leaf_arena_growth() {
+        let mut root = Draft::directory("root");
+        for i in 0..200_u64 {
+            // Alternate large/small sizes with timestamps that delta-compress
+            // differently in Bytes vs Files (name) order so block lengths
+            // shift by a few bytes across sort orders.
+            let mut f = Draft::entry(
+                format!("item-{i:03}.bin"),
+                NodeKind::File,
+                if i.is_multiple_of(2) {
+                    (200 - i) * 4096
+                } else {
+                    (i + 1) * 4096
+                },
+            );
+            f.modified = if i.is_multiple_of(2) {
+                1_700_000_000 + i.cast_signed() * 200
+            } else {
+                1_700_050_000 - i.cast_signed() * 200
+            };
+            root.children.push(f);
+        }
+        let mut tree = Tree::from(&root);
+        crate::tree::aggregate(&mut tree, Metric::Bytes);
+        // After one full Bytes -> Files -> Bytes cycle, every block has seen
+        // its max encoded size across both orders.
+        crate::tree::reorder(&mut tree, Metric::Files);
+        crate::tree::reorder(&mut tree, Metric::Bytes);
+        let steady_used = tree.storage_bytes().used;
+
+        for _ in 0..16 {
+            crate::tree::reorder(&mut tree, Metric::Files);
+            crate::tree::reorder(&mut tree, Metric::Bytes);
+        }
+        let after_used = tree.storage_bytes().used;
+        assert_eq!(
+            after_used, steady_used,
+            "toggling Bytes <-> Files leaked leaf arena bytes: steady={steady_used}, after 16 cycles={after_used}"
+        );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum ModelOp {
+        AggregateBytes,
+        AggregateFiles,
+        ReorderBytes,
+        ReorderFiles,
+        RefreshSharing,
+        CopyOf,
+        MutateFirstLeafBytes(u64),
+        Classify,
+    }
+
+    fn arb_model_op() -> impl Strategy<Value = ModelOp> {
+        prop_oneof![
+            Just(ModelOp::AggregateBytes),
+            Just(ModelOp::AggregateFiles),
+            Just(ModelOp::ReorderBytes),
+            Just(ModelOp::ReorderFiles),
+            Just(ModelOp::RefreshSharing),
+            Just(ModelOp::CopyOf),
+            prop_oneof![Just(0_u64), Just(4096_u64), Just(12_288_u64)]
+                .prop_map(ModelOp::MutateFirstLeafBytes),
+            Just(ModelOp::Classify),
+        ]
+    }
+
+    fn snapshot_node(node: Node<'_>) -> Draft {
+        let mut d = Draft::entry(node.name(), node.kind, node.bytes);
+        d.facts = *node.facts();
+        d.allocation = node.allocation().map(Box::new);
+        d.sharing = node.stored_sharing().map(Box::new);
+        d.children = node.children().iter().map(snapshot_node).collect();
+        d
+    }
+
+    fn assert_nodes_equal(left: Node<'_>, right: Node<'_>) {
+        assert_eq!(left.name(), right.name());
+        assert_eq!(left.kind, right.kind);
+        assert_eq!(left.bytes, right.bytes);
+        assert_eq!(left.files, right.files);
+        assert_eq!(left.dirs, right.dirs);
+        assert_eq!(left.inode, right.inode);
+        assert_eq!(left.unread, right.unread);
+        assert_eq!(left.modified, right.modified);
+        assert_eq!(left.category, right.category);
+        assert_eq!(left.reclaim, right.reclaim);
+        assert_eq!(left.allocation(), right.allocation());
+        assert_eq!(left.stored_sharing(), right.stored_sharing());
+        let lch: Vec<Node<'_>> = left.children().iter().collect();
+        let rch: Vec<Node<'_>> = right.children().iter().collect();
+        assert_eq!(lch.len(), rch.len());
+        for (i, (&lc, &rc)) in lch.iter().zip(&rch).enumerate() {
+            assert_eq!(left.children().get(i).unwrap().id(), lc.id());
+            assert_nodes_equal(lc, rc);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 128,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Stateful model test: apply random sequences of aggregate, reorder,
+        /// sharing refresh, deep copy, leaf mutation, and classify to a compact
+        /// tree and verify every step matches an independent fresh-from-Draft
+        /// tree and preserves `Children::get(i) == Children::iter().nth(i)`.
+        #[test]
+        fn compact_tree_stateful_model_matches_oracle(
+            mut draft in arb_draft(3),
+            ops in prop::collection::vec(arb_model_op(), 1..12),
+        ) {
+            // Attach realistic APFS clone metadata to alternating leaves so
+            // sharing refresh exercises both cloned and plain branches.
+            fn attach_clones(d: &mut Draft, next_id: &mut u64) {
+                if !d.facts.kind.is_dir()
+                    && d.bytes > 0
+                    && (*next_id).is_multiple_of(3)
+                {
+                    d.allocation = Some(Box::new(Allocation {
+                        bytes: d.bytes,
+                        identity: Some((1, *next_id)),
+                        links: 1,
+                        followed: false,
+                        clone: Some(crate::sharing::CloneInfo {
+                            device: 1,
+                            id: 1000 + (*next_id % 3),
+                            references: 3,
+                            private_bytes: Some(0),
+                            data_bytes: d.bytes,
+                        }),
+                    }));
+                }
+                *next_id += 1;
+                for c in &mut d.children {
+                    attach_clones(c, next_id);
+                }
+            }
+            let mut next_id = 1_u64;
+            attach_clones(&mut draft, &mut next_id);
+
+            let mut tree = Tree::from(&draft);
+            for op in ops {
+                match op {
+                    ModelOp::AggregateBytes => {
+                        crate::tree::aggregate(&mut tree, Metric::Bytes);
+                    }
+                    ModelOp::AggregateFiles => {
+                        crate::tree::aggregate(&mut tree, Metric::Files);
+                    }
+                    ModelOp::ReorderBytes => {
+                        crate::tree::reorder(&mut tree, Metric::Bytes);
+                    }
+                    ModelOp::ReorderFiles => {
+                        crate::tree::reorder(&mut tree, Metric::Files);
+                    }
+                    ModelOp::RefreshSharing => {
+                        // Differential oracle: a fresh Tree::from(&snapshot)
+                        // starts with `totals_fresh == false` and forces the
+                        // leaf-by-leaf sharing walk. Both must agree verbatim.
+                        let snap = snapshot_node(tree.root());
+                        let mut oracle = Tree::from(&snap);
+                        crate::sharing::refresh(&mut tree);
+                        crate::sharing::refresh(&mut oracle);
+                        assert_nodes_equal(tree.root(), oracle.root());
+                    }
+                    ModelOp::CopyOf => {
+                        let copied = Tree::copy_of(tree.root());
+                        assert_nodes_equal(tree.root(), copied.root());
+                        tree = copied;
+                    }
+                    ModelOp::MutateFirstLeafBytes(bytes) => {
+                        let count = tree.root().children().len();
+                        for i in 0..count {
+                            if !tree.root().children().at(i).is_dir() {
+                                let mut root_mut = tree.root_mut();
+                                let mut child = root_mut.child_mut(i).unwrap();
+                                child.reborrow().facts_mut().bytes = bytes;
+                                assert_eq!(child.bytes, bytes);
+                                break;
+                            }
+                        }
+                    }
+                    ModelOp::Classify => {
+                        crate::classify::classify(&mut tree);
+                    }
+                }
+                // After every transition, round-tripping through Draft must
+                // match every node and indexed child lookup.
+                let roundtrip = Tree::from(&snapshot_node(tree.root()));
+                assert_nodes_equal(tree.root(), roundtrip.root());
+            }
+        }
     }
 }
