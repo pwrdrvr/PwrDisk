@@ -21,10 +21,7 @@ set -euo pipefail
 }
 site=$(cd "$(dirname "$0")" && pwd)
 repo=$(cd "$site/../.." && pwd)
-# Only studio.sh's own mount: a Fixtures root from the caller is not riley.
-if [[ ${PWRDISK_FIXTURE_ROOT:-} != /Volumes/Studio/riley ]]; then
-    exec "$repo/scripts/screenshots/studio.sh" "$0" "$@"
-fi
+# Check the tools before studio.sh builds and mounts anything.
 chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 for tool in magick cwebp; do
     command -v "$tool" >/dev/null || {
@@ -32,6 +29,10 @@ for tool in magick cwebp; do
     }
 done
 [[ -x $chrome ]] || { echo "needs Google Chrome in /Applications" >&2; exit 1; }
+# Only studio.sh's own mount: a Fixtures root from the caller is not riley.
+if [[ ${PWRDISK_FIXTURE_ROOT:-} != /Volumes/Studio/riley ]]; then
+    exec "$repo/scripts/screenshots/studio.sh" "$0" "$@"
+fi
 
 mkdir -p "$1"
 dest=$(cd "$1" && pwd)
@@ -71,6 +72,10 @@ cwebp -quiet -q 82 -m 6 "$work/panel.png" -o "$out/worth-a-look.webp"
 # The pages' icons, from the app icon's source.
 sed 's/viewBox="0 0 1024 1024" width="1024" height="1024"/viewBox="100 100 824 824"/' \
     "$repo/packaging/macos/AppIcon.svg" >"$dest/favicon.svg"
+# The icon's source must still have the canvas the sed above replaces.
+grep -q 'viewBox="100 100 824 824"' "$dest/favicon.svg" || {
+    echo "AppIcon.svg's canvas changed; update the favicon crop" >&2; exit 1;
+}
 magick -background none -density 300 "$repo/assets/disktree.svg" \
     -resize 180x180 "$dest/apple-touch-icon.png"
 magick -background none -density 300 "$dest/favicon.svg" \

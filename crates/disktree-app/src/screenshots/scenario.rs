@@ -167,12 +167,20 @@ impl Scenario {
         for step in &self.steps {
             match step {
                 Step::Settings { pane } => {
-                    // Diagnostics lists this build's checkout and host, which
-                    // a release install would not show either.
+                    // Diagnostics lists this build's checkout and host, and
+                    // Updates says a checkout build was not installed from
+                    // a release: neither is what a release install shows.
                     ensure!(
                         !(self.marketing
-                            && *pane == Some(SettingsPane::Diagnostics)),
-                        "marketing scenarios cannot show Diagnostics"
+                            && matches!(
+                                pane,
+                                Some(
+                                    SettingsPane::Diagnostics
+                                        | SettingsPane::Updates
+                                )
+                            )),
+                        "marketing scenarios cannot show Diagnostics or \
+                         Updates"
                     );
                 }
                 Step::UsageHistory { .. } => {}
@@ -253,6 +261,7 @@ impl Scenario {
                     State::Agent { client } => {
                         ensure!(
                             !client.trim().is_empty()
+                                && client.trim() == client
                                 && client.chars().count() <= AGENT_NAME_MAX
                                 && !client.chars().any(char::is_control),
                             "agent name must be 1..{AGENT_NAME_MAX} \
@@ -332,7 +341,7 @@ mod tests {
     }
 
     #[test]
-    fn marketing_is_off_unless_asked_and_never_shows_diagnostics() {
+    fn marketing_is_off_unless_asked_and_never_shows_dev_only_panes() {
         let steps = json!([
             {"op": "settings", "pane": "diagnostics"},
             {"op": "capture", "name": "x.png"}
@@ -341,6 +350,8 @@ mod tests {
         assert!(!Scenario::parse(&plain).expect("valid").marketing);
         let marketing = plain.replacen('{', "{\"marketing\": true,", 1);
         assert!(Scenario::parse(&marketing).is_err());
+        let updates = marketing.replace("diagnostics", "updates");
+        assert!(Scenario::parse(&updates).is_err());
         let about = marketing.replace("diagnostics", "about");
         assert!(Scenario::parse(&about).expect("valid").marketing);
     }
@@ -427,6 +438,7 @@ mod tests {
             json!([{"op": "setup", "state": {"type": "disk_free", "gb": -1}}]),
             json!([{"op": "settings", "pane": "network"}]),
             json!([{"op": "setup", "state": {"type": "agent", "client": ""}}]),
+            json!([{"op": "setup", "state": {"type": "agent", "client": " Codex"}}]),
             json!([{"op": "setup", "state": {"type": "agent", "client": "a\nb"}}]),
             json!([{"op": "setup", "state": {"type": "agent",
                 "client": "an agent with a very long name"}}]),

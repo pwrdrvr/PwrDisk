@@ -107,6 +107,11 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
                             let mut settings =
                                 crate::settings::SettingsWindow::new(pane, cx);
                             settings.updates_dir = None;
+                            // As the main window does with its own: Safety
+                            // shows the default limit, never the operator's
+                            // saved one.
+                            settings.safety =
+                                Ok(crate::safety::Policy::default());
                             if marketing {
                                 settings.connect =
                                     crate::agent::connect_commands(Path::new(

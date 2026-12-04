@@ -97,7 +97,9 @@ Optional `"marketing": true` draws what a release install draws, for the
 product pages: Settings › About shows a release of this version with no
 commit, branch or checkout, and Agents (MCP) names
 `/Applications/PwrDisk.app` instead of this checkout's binary. A marketing
-scenario cannot open Settings › Diagnostics, which lists the build machine.
+scenario cannot open Settings › Diagnostics, which lists the build machine,
+or Updates, which says a checkout build was not installed from a release.
+Settings › Safety always shows the default limit, never the operator's.
 
 ```json
 {
@@ -140,7 +142,8 @@ and open its crumb's sibling menu, and `review`, `file_list`, `help` or
 through the window's agent handling with no link; past the limit it waits
 in Review as the agent's request, and `scripts/screenshots/agent-request.json`
 captures that gate.
-`agent` with a `client` name (1 to 24 printable characters) connects that
+`agent` with a `client` name (1 to 24 printable characters, no
+surrounding spaces) connects that
 client as its hello would, over a stand-in link in a fresh temporary
 folder that nothing else can reach: the header and Settings › Agents (MCP)
 then name it, and later `agent_mark` steps update what it last did. It

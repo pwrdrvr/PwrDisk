@@ -80,7 +80,11 @@ class PlanTests(unittest.TestCase):
         # A renamed fixture folder must fail here, not as a refused setup
         # step halfway through a render.
         named = 0
-        for name, scenario in {**scenarios(), **site_scenarios()}.items():
+        # Keyed by folder too: a site scenario named like a portfolio one
+        # must not hide it from this check.
+        every = {**{f"portfolio/{n}": v for n, v in scenarios().items()},
+                 **{f"site/{n}": v for n, v in site_scenarios().items()}}
+        for name, scenario in every.items():
             for step in scenario["steps"]:
                 path = step.get("state", {}).get("path")
                 if path is not None:
@@ -154,8 +158,11 @@ class SiteTests(unittest.TestCase):
         shots = set(re.search(r"for shot in ([^;]+); do",
                               self.script)[1].replace("\\\n", " ").split())
         # The rest are published as crops.
-        shots |= set(re.findall(r'magick "\$work/([a-z-]+)\.png".*?-crop',
-                                self.script, re.S))
+        # One command, continued over lines with a backslash, not a later
+        # command's -crop.
+        shots |= set(re.findall(
+            r'magick "\$work/([a-z-]+)\.png"(?:[^\n]|\\\n)*?-crop',
+            self.script))
         self.assertEqual(shots, captures)
 
     def test_marks_stay_under_the_limit_except_the_agents_request(self):
