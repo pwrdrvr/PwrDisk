@@ -1372,17 +1372,7 @@ impl<'t> Node<'t> {
     /// Derived clone figures, sparse: see [`Node::sharing`].
     pub fn stored_sharing(self) -> Option<Sharing> {
         if self.id.is_dir() {
-            if self.facts.kind.is_dir() || self.extra == Extra::NONE {
-                self.store.dir_sharing(self.id.dir_index(), &self.facts)
-            } else {
-                // A 1-node leaf-root tree may hold sharing via `dir_sharings`
-                // or `both`.
-                self.store
-                    .dir_sharing(self.id.dir_index(), &self.facts)
-                    .or_else(|| {
-                        self.store.leaf_sharing(self.extra, self.facts.bytes)
-                    })
-            }
+            self.store.dir_sharing(self.id.dir_index(), &self.facts)
         } else {
             self.store.leaf_sharing(self.extra, self.facts.bytes)
         }
@@ -1907,6 +1897,50 @@ impl Deref for Sibling<'_> {
     }
 }
 
+/// Owned or reborrowed cached [`Facts`] for [`NodeMut`], so mutations through
+/// [`NodeMut::reborrow`] stay synchronized with the outer handle.
+#[derive(Debug)]
+enum CachedFacts<'t> {
+    Owned {
+        facts: Facts,
+        dirty: bool,
+    },
+    Borrowed {
+        facts: &'t mut Facts,
+        dirty: &'t mut bool,
+    },
+}
+
+impl CachedFacts<'_> {
+    const fn facts(&self) -> &Facts {
+        match self {
+            Self::Owned { facts, .. } => facts,
+            Self::Borrowed { facts, .. } => facts,
+        }
+    }
+
+    const fn facts_mut(&mut self) -> &mut Facts {
+        match self {
+            Self::Owned { facts, .. } => facts,
+            Self::Borrowed { facts, .. } => facts,
+        }
+    }
+
+    const fn is_dirty(&self) -> bool {
+        match self {
+            Self::Owned { dirty, .. } => *dirty,
+            Self::Borrowed { dirty, .. } => **dirty,
+        }
+    }
+
+    const fn set_dirty(&mut self, value: bool) {
+        match self {
+            Self::Owned { dirty, .. } => *dirty = value,
+            Self::Borrowed { dirty, .. } => **dirty = value,
+        }
+    }
+}
+
 /// Write access to one node of a tree, and through it to its subtree.
 #[derive(Debug)]
 pub struct NodeMut<'t> {
@@ -1914,8 +1948,7 @@ pub struct NodeMut<'t> {
     id: NodeId,
     /// Cached facts of this node so `Deref` and `facts_mut` work seamlessly;
     /// flushed back into `store` on drop or before child access.
-    facts: Facts,
-    dirty: bool,
+    cached: CachedFacts<'t>,
 }
 
 impl Drop for NodeMut<'_> {
@@ -1928,7 +1961,7 @@ impl Deref for NodeMut<'_> {
     type Target = Facts;
 
     fn deref(&self) -> &Facts {
-        &self.facts
+        self.cached.facts()
     }
 }
 
@@ -1946,18 +1979,21 @@ impl<'t> NodeMut<'t> {
         Self {
             store,
             id,
-            facts,
-            dirty: false,
+            cached: CachedFacts::Owned {
+                facts,
+                dirty: false,
+            },
         }
     }
 
     fn flush(&mut self) {
-        if !self.dirty {
+        if !self.cached.is_dirty() {
             return;
         }
-        self.dirty = false;
+        self.cached.set_dirty(false);
+        let facts = *self.cached.facts();
         if self.id.is_dir() {
-            self.store.write_dir_facts(self.id.dir_index(), self.facts);
+            self.store.write_dir_facts(self.id.dir_index(), facts);
         } else {
             let dir_idx = self.id.dir_index();
             let target = self.id.leaf_index();
@@ -1975,7 +2011,7 @@ impl<'t> NodeMut<'t> {
                     rec.extra,
                 ));
             }
-            decoded[target as usize].1 = self.facts;
+            decoded[target as usize].1 = facts;
             let recs: Vec<LeafRecord<'_>> = decoded
                 .iter()
                 .map(|(name, facts, extra)| LeafRecord {
@@ -2008,14 +2044,24 @@ impl<'t> NodeMut<'t> {
 
     /// Mutable access to this node's facts.
     pub const fn facts_mut(&mut self) -> &mut Facts {
-        self.dirty = true;
-        &mut self.facts
+        self.cached.set_dirty(true);
+        self.cached.facts_mut()
     }
 
     /// This node again, for a shorter borrow.
     pub fn reborrow(&mut self) -> NodeMut<'_> {
         self.flush();
-        NodeMut::new(self.store, self.id)
+        let (facts, dirty) = match &mut self.cached {
+            CachedFacts::Owned { facts, dirty } => (facts, dirty),
+            CachedFacts::Borrowed { facts, dirty } => {
+                (&mut **facts, &mut **dirty)
+            }
+        };
+        NodeMut {
+            store: self.store,
+            id: self.id,
+            cached: CachedFacts::Borrowed { facts, dirty },
+        }
     }
 
     pub fn child_count(&mut self) -> usize {
@@ -2045,7 +2091,7 @@ impl<'t> NodeMut<'t> {
         mut compare: impl FnMut(Sibling<'_>, Sibling<'_>) -> Ordering,
     ) {
         self.flush();
-        if !self.id.is_dir() || !self.facts.kind.is_dir() {
+        if !self.id.is_dir() || !self.cached.facts().kind.is_dir() {
             return;
         }
         let dir_idx = self.id.dir_index();
@@ -2605,9 +2651,15 @@ impl Builder {
         subdirs: Vec<Built<'h>>,
     ) -> Built<'h> {
         assert!(name.len() <= MAX_NAME_BYTES, "a name of {}", name.len());
-        // If `subdirs` unexpectedly contains any leaves (for example a `Known`
-        // solo-file reuse), fall back cleanly to `directory`.
-        if subdirs.iter().any(|c| matches!(c.kind, BuiltKind::Leaf(_))) {
+        // If `packed` was encoded against `ParentClass::DEFAULT` while this
+        // directory carries a non-default class, or `subdirs` contains any
+        // leaves (e.g. a `Known` solo-file reuse), unpack and delegate to
+        // `directory` so every leaf keeps its exact class and ordering.
+        let non_default_class =
+            facts.category != Category::Other || facts.reclaim.is_some();
+        if (packed.len > 0 && non_default_class)
+            || subdirs.iter().any(|c| matches!(c.kind, BuiltKind::Leaf(_)))
+        {
             let mut all = Vec::new();
             if packed.len > 0 {
                 // Unpack into `PendingLeaf`s and delegate.
@@ -3049,8 +3101,22 @@ impl Tree {
                 if CompactTime::try_inline(leaf.facts.modified).is_none() {
                     dir_build.large_modified.insert(id, leaf.facts.modified);
                 }
-                if leaf.extra != Extra::NONE {
-                    dir_build.dir_allocs.insert(id, leaf.extra);
+                match leaf.extra.tag() {
+                    Extra::SHARING => {
+                        dir_build
+                            .dir_sharings
+                            .insert(id, both[leaf.extra.index()].1);
+                    }
+                    Extra::BOTH => {
+                        let (alloc, sharing) = both[leaf.extra.index()];
+                        let (tag, idx) = allocations.push(alloc, &leaf.facts);
+                        dir_build.dir_allocs.insert(id, Extra::new(tag, idx));
+                        dir_build.dir_sharings.insert(id, sharing);
+                    }
+                    _ if leaf.extra != Extra::NONE => {
+                        dir_build.dir_allocs.insert(id, leaf.extra);
+                    }
+                    _ => {}
                 }
                 dir_build.dirs.push(slot);
                 (id, leaf.facts.kind, leaf.facts.inode)
@@ -4737,7 +4803,7 @@ impl SharingCollector {
         let dir_idx = id.dir_index();
         match sharing {
             None => {}
-            Some(summary) if is_all_shared(&summary, dir_bytes, dir_files) => {
+            Some(summary) if is_all_shared(&summary, dir_files, dir_bytes) => {
                 let idx = dir_idx as usize;
                 self.all_shared[idx >> 6]
                     .fetch_or(1_u64 << (idx & 63), AtomicOrdering::Relaxed);
@@ -5529,5 +5595,147 @@ mod tests {
                 .sort_children_by(|a, b| a.name.cmp(b.name));
             check_all(&tree);
         }
+    }
+
+    #[test]
+    fn wholly_shared_directory_uses_zero_side_table_records_after_refresh() {
+        let mut root = Draft::directory("root");
+        for (idx, name) in ["a.bin", "b.bin"].into_iter().enumerate() {
+            let mut f = Draft::entry(name, NodeKind::File, 4096);
+            f.allocation = Some(Box::new(Allocation {
+                bytes: 4096,
+                identity: Some((1, idx as u64 + 1)),
+                links: 1,
+                followed: false,
+                clone: Some(crate::sharing::CloneInfo {
+                    device: 1,
+                    id: idx as u64 + 100,
+                    references: 2,
+                    private_bytes: Some(0),
+                    data_bytes: 4096,
+                }),
+            }));
+            root.children.push(f);
+        }
+        let mut tree = Tree::from(&root);
+        crate::tree::aggregate(&mut tree, Metric::Bytes);
+        let summary = tree.root().stored_sharing().expect("shared summary");
+        assert_eq!(summary.files, 2);
+        assert_eq!(summary.bytes, 8192);
+        assert_eq!(summary.private_bytes, 0);
+        // Both files are wholly shared clones with external siblings, so the
+        // directory must land in the 0-byte `SHARING_ALL` mode instead of
+        // allocating a side-table entry.
+        assert_eq!(tree.side_records().1, 0);
+    }
+
+    #[test]
+    fn clearing_sharing_on_leaf_root_removes_stale_sharing() {
+        let sample_sharing = Sharing {
+            files: 1,
+            bytes: 4096,
+            private_bytes: 0,
+            duplicate_bytes: 0,
+            unknown_files: 0,
+            groups_truncated: false,
+            estimate: None,
+        };
+        let sample_alloc = Allocation {
+            bytes: 4096,
+            identity: Some((1, 7)),
+            links: 2,
+            followed: false,
+            clone: None,
+        };
+
+        for with_alloc in [false, true] {
+            let mut draft = Draft::entry("solo.bin", NodeKind::File, 4096);
+            if with_alloc {
+                draft.inode = Some((1, NonZeroU64::new(7).unwrap()));
+                draft.allocation = Some(Box::new(sample_alloc));
+            }
+            draft.sharing = Some(Box::new(sample_sharing));
+            let mut tree = Tree::from(&draft);
+            assert_eq!(tree.root().stored_sharing(), Some(sample_sharing));
+            assert_eq!(
+                tree.root().allocation(),
+                with_alloc.then_some(sample_alloc)
+            );
+
+            // `sharing::refresh` clears stale sharing on an unshared leaf root.
+            crate::sharing::refresh(&mut tree);
+            assert_eq!(tree.root().stored_sharing(), None);
+            assert_eq!(
+                tree.root().allocation(),
+                with_alloc.then_some(sample_alloc)
+            );
+
+            // Setting and clearing again via `NodeMut` must never resurrect
+            // the original sharing.
+            tree.root_mut().set_sharing(Some(sample_sharing));
+            assert_eq!(tree.root().stored_sharing(), Some(sample_sharing));
+            tree.root_mut().set_sharing(None);
+            assert_eq!(tree.root().stored_sharing(), None);
+        }
+    }
+
+    #[test]
+    fn nodemut_reborrow_syncs_mutations_back_to_outer_handle() {
+        let mut draft = Draft::directory("root");
+        draft
+            .children
+            .push(Draft::entry("a.bin", NodeKind::File, 4096));
+        let mut tree = Tree::from(&draft);
+
+        {
+            let mut outer = tree.root_mut();
+            {
+                let mut inner = outer.reborrow();
+                inner.facts_mut().bytes = 12_288;
+                {
+                    let mut deeper = inner.reborrow();
+                    deeper.facts_mut().modified = 1_700_000_042;
+                }
+                assert_eq!(inner.modified, 1_700_000_042);
+            }
+            // Outer handle must immediately see mutations from `reborrow`, and
+            // mutating another field on `outer` must preserve them.
+            assert_eq!(outer.bytes, 12_288);
+            assert_eq!(outer.modified, 1_700_000_042);
+            outer.facts_mut().unread = Unread::Below;
+        }
+
+        assert_eq!(tree.root().bytes, 12_288);
+        assert_eq!(tree.root().modified, 1_700_000_042);
+        assert_eq!(tree.root().unread, Unread::Below);
+    }
+
+    #[test]
+    fn directory_packed_preserves_leaf_classes_when_parent_has_non_default_class()
+     {
+        let tree = Tree::build(|builder| {
+            let mut explicit = Facts::entry(NodeKind::File, 8192);
+            explicit.category = Category::Code;
+            let leaves = [
+                ("plain.bin", Facts::entry(NodeKind::File, 4096), None),
+                ("code.rs", explicit, None),
+            ];
+            let packed = builder.pack_leaves_sorted(leaves.into_iter());
+            let mut dir_facts = Facts::directory();
+            dir_facts.category = Category::Cache;
+            dir_facts.reclaim = Some(Reclaim::Regenerable);
+            builder.directory_packed("cache", dir_facts, None, packed, vec![])
+        });
+
+        assert_eq!(tree.root().category, Category::Cache);
+        assert_eq!(tree.root().reclaim, Some(Reclaim::Regenerable));
+        let children: Vec<Node<'_>> = tree.root().children().iter().collect();
+        assert_eq!(children.len(), 2);
+        let plain = children.iter().find(|n| n.name() == "plain.bin").unwrap();
+        assert_eq!(plain.category, Category::Other);
+        assert_eq!(plain.reclaim, None);
+        let code = children.iter().find(|n| n.name() == "code.rs").unwrap();
+        assert_eq!(code.category, Category::Code);
+        assert_eq!(code.reclaim, None);
     }
 }
