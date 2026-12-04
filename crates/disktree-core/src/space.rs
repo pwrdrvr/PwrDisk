@@ -7,6 +7,8 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+use rustc_hash::FxHashMap;
+
 /// A volume's capacity in bytes.
 #[derive(
     Clone,
@@ -369,9 +371,11 @@ pub fn attribution(
 
 /// [`attribution`] over a given mount table.
 fn attribution_in(mounts: &[Mount], root: &Path, path: &Path) -> Attribution {
-    let (Some(own), Some(other)) =
-        (covering(mounts, root), covering(mounts, path))
-    else {
+    compare_mounts(covering(mounts, root), covering(mounts, path))
+}
+
+fn compare_mounts(own: Option<&Mount>, other: Option<&Mount>) -> Attribution {
+    let (Some(own), Some(other)) = (own, other) else {
         // A path no mount point covers, as one reached through a spelling
         // the table does not carry: there is nothing to attribute it to.
         return Attribution::Unknown;
@@ -383,11 +387,68 @@ fn attribution_in(mounts: &[Mount], root: &Path, path: &Path) -> Attribution {
     }
 }
 
+/// Bind a set of target lookups to one mount snapshot and scanned volume.
+pub(crate) fn attribution_for<'a>(
+    mounts: Option<&'a [Mount]>,
+    root: &'a Path,
+) -> impl Fn(&Path) -> Attribution + 'a {
+    let table = mounts.map(|mounts| {
+        let mut index = FxHashMap::<&Path, (usize, &Mount)>::default();
+        for (position, mount) in mounts.iter().enumerate() {
+            #[cfg(test)]
+            ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+            let entry = index
+                .entry(mount.point.as_path())
+                .or_insert((position, mount));
+            // Path equality ignores redundant separators. Match the
+            // existing longest-spelling and last-entry tie breaks.
+            if entry.1.point.as_os_str().len() <= mount.point.as_os_str().len()
+            {
+                *entry = (position, mount);
+            }
+        }
+        let own = covering_indexed(&index, root);
+        (index, own)
+    });
+    move |path| match &table {
+        Some((index, own)) => {
+            compare_mounts(*own, covering_indexed(index, path))
+        }
+        None => attributed_by_platform(root, path),
+    }
+}
+
+fn covering_indexed<'a>(
+    index: &FxHashMap<&Path, (usize, &'a Mount)>,
+    path: &Path,
+) -> Option<&'a Mount> {
+    path.ancestors()
+        .filter_map(|ancestor| {
+            #[cfg(test)]
+            ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+            index.get(ancestor)
+        })
+        .max_by_key(|(position, mount)| {
+            (mount.point.as_os_str().len(), *position)
+        })
+        .map(|(_, mount)| *mount)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ATTRIBUTION_WORK: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// The mount a path is shown by: the longest of the points above it.
 fn covering<'a>(mounts: &'a [Mount], path: &Path) -> Option<&'a Mount> {
     mounts
         .iter()
-        .filter(|mount| path.starts_with(&mount.point))
+        .filter(|mount| {
+            #[cfg(test)]
+            ATTRIBUTION_WORK.set(ATTRIBUTION_WORK.get() + 1);
+            path.starts_with(&mount.point)
+        })
         .max_by_key(|mount| mount.point.as_os_str().len())
 }
 
@@ -1641,6 +1702,32 @@ none /mnt/ramdisk ramfs rw 0 0
     fn a_home_scan_has_no_foreign_mounts_here() {
         let mounts = parse_mounts(OMARCHY);
         assert!(foreign_mounts(&mounts, Path::new("/home/tobi")).is_empty());
+    }
+
+    #[test]
+    fn indexed_attribution_matches_linear_covering_on_ambiguous_tables() {
+        let mounts = parse_mounts(
+            "/dev/root /scan btrfs rw 0 0\n\
+             /dev/old /scan/stack ext4 rw 0 0\n\
+             /dev/root /scan/stack ext4 rw 0 0\n\
+             /dev/other /scan//nested// ext4 rw 0 0\n\
+             /dev/root /scan/nested ext4 rw 0 0\n\
+             /dev/root /scan/.snapshots btrfs rw,subvol=/@snapshots 0 0\n",
+        );
+        for root in ["/scan", "/scan/stack", "/scan/nested", "/unplaced"] {
+            let root = Path::new(root);
+            let indexed = attribution_for(Some(&mounts), root);
+            for path in [
+                "/scan/stack/file",
+                "/scan/nested/file",
+                "/scan/nested-sibling/file",
+                "/scan/.snapshots/1/file",
+                "/unplaced/file",
+            ] {
+                let path = Path::new(path);
+                assert_eq!(indexed(path), attribution_in(&mounts, root, path));
+            }
+        }
     }
 
     #[test]

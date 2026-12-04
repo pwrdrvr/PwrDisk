@@ -365,18 +365,22 @@ fn plan_against(targets: &[Target], root: &Path, mounts: &MountTable) -> Plan {
 
     // Which volume each target's bytes come back to. Only what comes back to
     // the scanned volume may be shown against its free space.
-    for target in &plan.targets {
-        let bytes = target.bytes;
-        let attribution = crate::space::attribution(
-            mounts.mounts.as_deref(),
-            &plan.root,
-            &target.path,
-        );
-        plan.attribution.push(attribution);
-        match attribution {
-            crate::space::Attribution::Scanned => plan.reclaim += bytes,
-            crate::space::Attribution::Other => plan.foreign += bytes,
-            crate::space::Attribution::Unknown => {}
+    {
+        let table = mounts.mounts.as_deref();
+        let indexed = (plan.targets.len() > 1)
+            .then(|| crate::space::attribution_for(table, &plan.root));
+        for target in &plan.targets {
+            let bytes = target.bytes;
+            let attribution = indexed.as_ref().map_or_else(
+                || crate::space::attribution(table, &plan.root, &target.path),
+                |attribute| attribute(&target.path),
+            );
+            plan.attribution.push(attribution);
+            match attribution {
+                crate::space::Attribution::Scanned => plan.reclaim += bytes,
+                crate::space::Attribution::Other => plan.foreign += bytes,
+                crate::space::Attribution::Unknown => {}
+            }
         }
     }
     plan
@@ -3032,6 +3036,62 @@ mod tests {
         assert_eq!(plan.covered.len(), 1);
         assert_eq!(plan.covered[0].path, inner.path);
         assert_eq!(plan.bytes(), 30);
+    }
+
+    #[test]
+    fn projection_does_not_rescan_the_mount_table_for_each_mark() {
+        use crate::space::{ATTRIBUTION_WORK, Mount};
+
+        let temp = removable_tempdir();
+        let root = fs::canonicalize(temp.path()).expect("native root");
+        let mount = |point, local| Mount {
+            point,
+            source: if local { "root-disk" } else { "other-disk" }.into(),
+            fstype: "ext4".into(),
+            options: "rw".into(),
+        };
+        let mut table = vec![mount(root.clone(), true)];
+        let mut marks = Vec::new();
+        for index in 0..128 {
+            let point = root.join(format!("volume-{index}"));
+            fs::create_dir(&point).expect("mount fixture");
+            let path = point.join("file");
+            fs::write(&path, b"x").expect("mark fixture");
+            table.push(mount(point, index % 2 == 0));
+            marks.push(target(&path, 1));
+        }
+        let counts = [(32, 32), (32, 128), (64, 64), (128, 128)].map(
+            |(marked, volumes)| {
+                let table = &table[..=volumes];
+                let mounts = MountTable {
+                    points: table
+                        .iter()
+                        .map(|mount| guard_key(&mount.point))
+                        .collect(),
+                    mounts: Some(table.to_vec()),
+                    ..MountTable::default()
+                };
+                ATTRIBUTION_WORK.set(0);
+                let plan = plan_against(&marks[..marked], &root, &mounts);
+                let work = ATTRIBUTION_WORK.get();
+                assert!(plan.blocked.is_empty());
+                assert_eq!(plan.reclaim(), (marked / 2) as u64);
+                assert_eq!(plan.foreign(), (marked / 2) as u64);
+                assert_eq!(plan.unattributed(), 0);
+                work
+            },
+        );
+        eprintln!(
+            "projection mount work at (marks, volumes) 32/32, 32/128, 64/64, and 128/128: {counts:?}"
+        );
+        let root_depth = root.ancestors().count();
+        assert!(
+            counts
+                .into_iter()
+                .zip([(32, 32), (32, 128), (64, 64), (128, 128)])
+                .all(|(work, (marked, volumes))| work
+                    <= volumes + 1 + root_depth + marked * (root_depth + 2))
+        );
     }
 
     /// Marks may sit on another volume — `-X` crosses filesystems, and a
