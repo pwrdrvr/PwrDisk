@@ -2858,6 +2858,211 @@ fn hover_on(view: &Entity<Disktree>, cx: &mut Window, path: &Path) {
     draw(cx);
 }
 
+/// A point in the gutter of the open directory `path`: on its tile, off
+/// its name band and off every child, so the pointer is on the directory
+/// only because it is between children.
+fn gutter_of(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    path: &Path,
+) -> Point<Pixels> {
+    update(view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(path).expect("a path in the tree");
+        let tile = app
+            .layout()
+            .and_then(|tiles| {
+                tiles.iter().find(|tile| tile.crumbs() == crumbs).cloned()
+            })
+            .expect("the tile is drawn");
+        assert!(tile.header.is_some(), "the directory is drawn open");
+        let screen = app.view.project(tile.rect);
+        // Half-pixel steps: gutters are a pixel or two wide.
+        let steps = |from: f32, length: f32| {
+            (0..(length * 2.0) as usize)
+                .map(move |step| from + step as f32 / 2.0)
+        };
+        let (x, y) = steps(screen.y, screen.h)
+            .flat_map(|y| steps(screen.x, screen.w).map(move |x| (x, y)))
+            .find(|&(x, y)| {
+                app.tile_at(x, y).as_deref() == Some(crumbs.as_slice())
+                    && app.in_gutter(x, y)
+            })
+            .expect("a gutter between the children");
+        let origin = app.treemap_origin.get();
+        Point::new(origin.x + px(x), origin.y + px(y))
+    })
+}
+
+/// The panel follows the pointer onto a tile or a name band at once. In
+/// the gutter between an open directory's children it keeps the last
+/// tile until the pointer has rested there `HOVER_SETTLE`, so crossing
+/// from one child to the next never flashes the parent. Checked against
+/// that model over seeded sweeps between two tiles, their parent's band
+/// and its gutter, with rests shorter and longer than the settle time.
+#[gpui_kit::test]
+fn the_panel_skips_a_parent_crossed_between_its_children(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::HOVER_SETTLE;
+    use std::time::Duration;
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1400.), px(900.)));
+    draw(cx);
+    let junk = temp.path().join("junk");
+    // Where the pointer goes, the tile under it there, and whether that is
+    // a gutter.
+    let mut spots = Vec::new();
+    for name in ["junk/blob.bin", "junk", "junk/deeper"] {
+        let path = temp.path().join(name);
+        hover_on(&view, cx, &path);
+        let at = read(&view, cx, |app| app.pointer).expect("on the mosaic");
+        let origin = read(&view, cx, |app| app.treemap_origin.get());
+        let crumbs = read(&view, cx, |app| app.crumbs_for_path(&path));
+        spots.push((
+            Point::new(origin.x + at.x, origin.y + at.y),
+            crumbs,
+            false,
+        ));
+    }
+    let gutter = gutter_of(&view, cx, &junk);
+    spots.push((
+        gutter,
+        read(&view, cx, |app| app.crumbs_for_path(&junk)),
+        true,
+    ));
+    let rests = [
+        Duration::from_millis(1),
+        Duration::from_millis(3),
+        HOVER_SETTLE / 2,
+        HOVER_SETTLE,
+        HOVER_SETTLE * 2,
+    ];
+    // A fixed linear congruential sequence, so a failure replays.
+    let mut seed = 0x2545_f491_u32;
+    let mut next = |below: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % below
+    };
+    for sweep in 0..32 {
+        update(&view, cx, Disktree::on_mouse_leave);
+        let selected = read(&view, cx, |app| app.selected.clone());
+        // The model: what the panel describes, and how long the pointer
+        // has been on the tile it is on.
+        let mut shown: Option<Vec<usize>> = None;
+        let mut on: Option<(Option<Vec<usize>>, Duration)> = None;
+        for step in 0..8 {
+            let (at, crumbs, gutter) = spots[next(spots.len())].clone();
+            let rest = rests[next(rests.len())];
+            cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
+            cx.executor().advance_clock(rest);
+            cx.run_until_parked();
+            draw(cx);
+            let stayed = match &on {
+                Some((tile, stayed)) if *tile == crumbs => *stayed + rest,
+                _ => rest,
+            };
+            on = Some((crumbs.clone(), stayed));
+            if !gutter || stayed >= HOVER_SETTLE {
+                shown = crumbs.clone();
+            }
+            assert_eq!(
+                read(&view, cx, Disktree::panel_target),
+                shown.clone().or_else(|| selected.clone()),
+                "sweep {sweep}, step {step}: rested {rest:?} at {at:?}, \
+                 gutter {gutter}",
+            );
+        }
+    }
+
+    // Child to gutter to child, quickly: the parent never shows.
+    let (blob, deeper) = (spots[0].clone(), spots[2].clone());
+    let deeper_at = deeper.1.clone();
+    update(&view, cx, Disktree::on_mouse_leave);
+    for (at, crumbs, _) in [blob.clone(), spots[3].clone(), deeper] {
+        cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::default());
+        cx.executor().advance_clock(Duration::from_millis(2));
+        cx.run_until_parked();
+        draw(cx);
+        let shown = read(&view, cx, Disktree::panel_target);
+        assert_ne!(shown, spots[1].1, "the parent flashed");
+        if crumbs != spots[3].1 {
+            assert_eq!(shown, crumbs);
+        }
+    }
+
+    // A click in the gutter describes the parent at once. Nothing is
+    // selected first, so the click selects rather than opens.
+    press(cx, "escape");
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    cx.simulate_mouse_move(gutter, None, gpui_kit::Modifiers::default());
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: gutter,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+        first_mouse: false,
+    });
+    assert_eq!(read(&view, cx, Disktree::panel_target), spots[3].1);
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: gutter,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+    });
+    draw(cx);
+
+    // After the keyboard moves the selection, a pointer coming back to a
+    // gutter starts from that selection, not from the hover the panel
+    // described before the keys. A simulated keystroke also ends the
+    // hover here, which a real one does not, so the keys' effect is
+    // written directly: the pointer inactive, another tile selected.
+    update(&view, cx, Disktree::on_mouse_leave);
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), blob.1);
+    let selected = deeper_at;
+    update(&view, cx, |app, cx| {
+        app.pointer_active = false;
+        app.select(selected.clone(), cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), selected);
+    cx.simulate_mouse_move(gutter, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), selected);
+
+    // Leaving the mosaic from a gap with no tile, while the panel still
+    // shows the last tile, draws the panel again with the selection.
+    let gap = update(&view, cx, |app, _| {
+        let area = app.treemap_size.get();
+        let (w, h) = (area.width.as_f32(), area.height.as_f32());
+        let steps = |length: f32| {
+            (0..(length * 2.0) as usize).map(|step| step as f32 / 2.0)
+        };
+        let (x, y) = steps(h)
+            .flat_map(|y| steps(w).map(move |x| (x, y)))
+            .find(|&(x, y)| app.tile_at(x, y).is_none())
+            .expect("a gap with no tile");
+        let origin = app.treemap_origin.get();
+        Point::new(origin.x + px(x), origin.y + px(y))
+    });
+    update(&view, cx, Disktree::on_mouse_leave);
+    cx.simulate_mouse_move(blob.0, None, gpui_kit::Modifiers::default());
+    cx.simulate_mouse_move(gap, None, gpui_kit::Modifiers::default());
+    draw(cx);
+    assert_eq!(read(&view, cx, Disktree::panel_target), blob.1);
+    let notified = std::rc::Rc::new(std::cell::Cell::new(false));
+    let observed = std::rc::Rc::clone(&notified);
+    let _subscription =
+        cx.update(|_, cx| cx.observe(&view, move |_, _| observed.set(true)));
+    update(&view, cx, Disktree::on_mouse_leave);
+    assert!(notified.get(), "leaving draws the panel again");
+}
+
 fn probe_runs(runs: &std::sync::atomic::AtomicUsize) -> usize {
     runs.load(std::sync::atomic::Ordering::SeqCst)
 }
