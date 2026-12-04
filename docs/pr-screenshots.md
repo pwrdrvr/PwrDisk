@@ -243,8 +243,9 @@ build: the treemap with the inspector, Worth a look and the disk meter;
 Review with marks and the free space they give back; an agent's request
 waiting past the removal limit; the source chooser with recent roots; and
 the treemap with a suggestion selected. Each is the light theme at
-1728×1080 logical pixels, 3456×2160 PNG, window contents only. Rendering
-takes a few seconds after the build.
+1728×1080 logical pixels, window contents only: a 3456×2160 PNG at the
+usual 2x renderer scale, which the command prints for each capture.
+Rendering takes a few seconds after the build.
 
 The data is riley's invented home folder, the one in `assets/screenshot.png`:
 673 GB on a 1 TB volume with 21 GB free. `studio.sh` makes a hidden, sparse

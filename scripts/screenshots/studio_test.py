@@ -139,6 +139,16 @@ class WriteTests(unittest.TestCase):
             self.assertEqual(mtime("a/b"), now - 3 * DAY)
             self.assertEqual(mtime("a"), now - 1 * DAY)
 
+    def test_home_spelled_with_a_trailing_slash_is_the_same_home(self):
+        now = 1_800_000_000
+        entries = [("a/f.bin", GB, 2)]
+        with tempfile.TemporaryDirectory() as directory:
+            home = os.path.join(directory, "riley")
+            os.mkdir(home)
+            self.assertEqual(HOME.write(home + "/", entries, now), (1, 1))
+            # The home folder itself is as new as its newest entry too.
+            self.assertEqual(int(os.stat(home).st_mtime), now - 2 * DAY)
+
 
 def fake_tools(root, tools):
     fake = root / "bin"

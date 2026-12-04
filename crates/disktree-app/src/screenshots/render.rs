@@ -484,7 +484,7 @@ fn setup(
                 }
                 State::DiskFree { gb } => {
                     ensure!(
-                        root.starts_with("/Volumes/Studio"),
+                        studio_image(root),
                         "invented free space requires the sparse Studio image"
                     );
                     let space = app.space.context("no disk meter")?;
@@ -632,7 +632,12 @@ fn setup(
 /// Fixtures image and `studio.sh`'s Studio image. `Path::starts_with` matches
 /// whole components, so a volume such as `/Volumes/Studio2` is not one.
 fn contrived_image(root: &Path) -> bool {
-    root.starts_with("/Volumes/Fixtures") || root.starts_with("/Volumes/Studio")
+    root.starts_with("/Volumes/Fixtures") || studio_image(root)
+}
+
+/// `studio.sh`'s Studio image, the only root `disk_free` may change.
+fn studio_image(root: &Path) -> bool {
+    root.starts_with("/Volumes/Studio")
 }
 
 /// `space` with `gb` decimal gigabytes free. Sparse files fill nothing, and
@@ -702,6 +707,19 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn only_the_studio_image_takes_invented_free_space() {
+        for (root, expected) in [
+            ("/Volumes/Studio/riley", true),
+            ("/Volumes/Studio", true),
+            ("/Volumes/Studio2/riley", false),
+            ("/Volumes/Fixtures/Demo", false),
+            ("/Users/riley", false),
+        ] {
+            assert_eq!(studio_image(Path::new(root)), expected, "{root}");
+        }
+    }
 
     #[test]
     fn only_the_owned_images_are_contrived() {

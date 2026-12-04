@@ -22,6 +22,8 @@ import time
 GB = 10**9
 MB = 10**6
 DAY = 86_400
+# Any fixed value: it decides every file size, so changing it changes
+# every picture's tiles.
 SEED = 20261203
 
 # The tag Cargo writes into every target folder.
@@ -53,6 +55,10 @@ def plan(seed=SEED):
         scale = total / sum(weights)
         sizes = [max(MB, int(w * scale) // MB * MB) for w in weights]
         sizes[0] += total - sum(sizes)
+        # Flooring to whole MB, with 1 MB at least, can leave the first
+        # file negative when a tiny folder has many files.
+        if sizes[0] <= 0 or sum(sizes) != total:
+            raise ValueError(f"{rel}: {count} files cannot hold {gb} GB")
         for i, size in enumerate(sizes):
             name = pattern.format(i=i + 1)
             entries.append((f"{rel}/{name}", size, rng.uniform(*ages)))
@@ -78,6 +84,8 @@ def plan(seed=SEED):
               ages)
         files(f"{rel}/debug/build", build, 5, "build-script-{i}.o", ages)
 
+    # Just over two days for the newest file, so the inspector says
+    # "2 days ago" for Projects and its projects.
     recent = (2.1, 30)
 
     # Projects, 185 GB.
@@ -174,6 +182,9 @@ def write(home, entries, now):
 
     Returns the number of files and of folders below `home`.
     """
+    # Spelled one way, so each file's parent walk stops exactly at HOME
+    # whether it was given with a trailing slash or relative.
+    home = os.path.abspath(home)
     made = {}
     for rel, contents, age_days in entries:
         path = os.path.join(home, rel)
@@ -190,8 +201,10 @@ def write(home, entries, now):
     for path, stamp in made.items():
         os.utime(path, (stamp, stamp))
         parent = os.path.dirname(path)
-        while len(parent) >= len(home):
+        while True:
             folders[parent] = max(folders.get(parent, 0), stamp)
+            if parent == home:
+                break
             parent = os.path.dirname(parent)
     # Deepest first: setting a child's time does not touch its parent's,
     # but making the child did.
