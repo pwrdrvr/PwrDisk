@@ -54,6 +54,13 @@ dormant. Do not run its provider operations.
   [the PR guide](docs/agents/pull-requests.md) for titles, screenshots,
   upstream ports, push targets and PwrAgent attachment.
 - Track deferred work on a [PwrAgent to-do card](docs/agents/pull-requests.md#pwragent-threads).
+- The product pages live in the `pwrdrvr/pwrdrvr.github.io` repo at
+  <https://pwrdrvr.com/pwrdisk/>, and the README loads its screenshots from
+  there. Never commit README images here; regenerate them with
+  `scripts/site/screenshots.sh` as
+  [the README and product pages](docs/pr-screenshots.md#the-readme-and-product-pages)
+  says. Never enable GitHub Pages on this repo: its project site would be
+  published at `pwrdrvr.com/PwrDisk/` and could shadow those pages.
 - Before changing installation, the desktop entry, app bundle or icon,
   release packaging or the release process, read
   [the packaging guide](docs/agents/packaging.md).

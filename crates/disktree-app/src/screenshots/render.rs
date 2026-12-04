@@ -10,8 +10,13 @@ use gpui_kit::{
     TouchPhase, point, px, size,
 };
 
-use super::scenario::{Scenario, State, Step, Theme};
+use super::scenario::{Scenario, SettingsPane, State, Step, Theme};
 use crate::{legend::ChipId, state::Disktree};
+
+/// Where a release installs PwrDisk on macOS: the path Agents (MCP)'s
+/// commands name in marketing scenarios, in place of this checkout's build.
+const INSTALLED_MAC_EXE: &str =
+    "/Applications/PwrDisk.app/Contents/MacOS/pwrdisk";
 
 pub fn run() -> Result<()> {
     if let Some(expected) = std::env::var_os("PWRDISK_SCREENSHOT_CHECKOUT") {
@@ -92,16 +97,25 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
     let mut pointer = None;
     for step in &scenario.steps {
         match step {
-            Step::Settings => {
+            Step::Settings { pane } => {
+                let pane = pane
+                    .map_or(crate::settings::Pane::General, SettingsPane::pane);
+                let marketing = scenario.marketing;
                 let settings =
                     cx.open_window(size(px(width), px(height)), |_, cx| {
                         cx.new(|cx| {
                             let mut settings =
-                                crate::settings::SettingsWindow::new(
-                                    crate::settings::Pane::General,
-                                    cx,
-                                );
+                                crate::settings::SettingsWindow::new(pane, cx);
                             settings.updates_dir = None;
+                            if marketing {
+                                settings.connect =
+                                    crate::agent::connect_commands(Path::new(
+                                        INSTALLED_MAC_EXE,
+                                    ));
+                                settings.build = Some(
+                                    crate::build_info::BuildInfo::marketing(),
+                                );
+                            }
                             settings
                         })
                     })?;
@@ -421,6 +435,18 @@ fn setup(
                     } else {
                         app.select(Some(crumbs), cx);
                     }
+                }
+                State::Agent { client } => {
+                    // A stand-in link in a fresh temporary folder, never the
+                    // operator's: nothing connects to it, and no poll runs
+                    // to notice that and forget the agent.
+                    let dir = tempfile::tempdir()?;
+                    let listener = disktree_link::Listener::bind_at(
+                        &dir.path().join("link"),
+                    )?;
+                    app.agent = Some(crate::agent::AgentLink::new(listener));
+                    app.note_agent(Some(client), "connected".to_owned());
+                    cx.notify();
                 }
                 State::AgentMark { path } => {
                     // The window's own handling of an agent's mark, with

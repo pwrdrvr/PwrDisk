@@ -62,6 +62,27 @@ impl BuildInfo {
         }
     }
 
+    /// This version as its release installs it, for the product pages'
+    /// screenshots: built from its tag, with no commit, branch or checkout
+    /// of the machine that rendered them.
+    #[cfg(any(test, feature = "screenshots"))]
+    pub fn marketing() -> Self {
+        let version = env!("CARGO_PKG_VERSION").to_owned();
+        Self {
+            tag: Some(format!("v{version}")),
+            version,
+            profile: "release",
+            arch: std::env::consts::ARCH,
+            commit: None,
+            subject: None,
+            commit_time: None,
+            branch: None,
+            dirty: false,
+            checkout: None,
+            built_at: None,
+        }
+    }
+
     #[cfg(test)]
     /// Contrived, for tests: a worktree on a
     /// branch with nothing uncommitted.

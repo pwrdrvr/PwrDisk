@@ -26,7 +26,9 @@ macOS, Windows and Linux.</p>
 
 <br><br>
 
-<img src="assets/screenshot.png" width="100%" alt="PwrDisk scanning a home folder on a 1 TiB disk with 21 GiB free. Each folder is a tile sized by its space and coloured by kind: Projects with its Rust target folders and node_modules, agent worktrees, movies, local AI models, photos, Dropbox, caches and toolchains. Reclaimable space is hatched. The side panel shows the selected Projects folder at 185 GiB, a Worth a look list led by .cache at 69 GiB, and the disk meter.">
+<a href="https://pwrdrvr.com/pwrdisk/"><img src="https://pwrdrvr.com/pwrdisk/screenshots/treemap.webp" width="100%" alt="PwrDisk on an invented 673 GB home folder on a 1 TB disk with 21 GB free. Each folder is a tile sized by its space and coloured by kind: Projects with its build folders and node_modules, agent worktrees, a film, local AI models, photos, Dropbox, caches and toolchains. Caches and build output are hatched. The side panel shows the selected Projects folder at 185 GB, a Worth a look list led by .cache at 69 GB, and the disk meter."></a>
+
+<sub><a href="https://pwrdrvr.com/pwrdisk/">pwrdrvr.com/pwrdisk</a> · <a href="https://pwrdrvr.com/pwrdisk/compare/">how it compares</a></sub>
 
 </div>
 
@@ -54,14 +56,26 @@ delete?" moment.
   system folders, your home folder, mount points or anything outside what you
   scanned. Select a git checkout and it tells you about uncommitted changes,
   stashes and unpushed commits before you mark it.
-- **Fast.** A home directory takes seconds. On Windows, run it as
-  administrator and it reads a whole NTFS drive straight from the file
-  table — about 3.4 seconds for 4 million files.
+- **Fast.** A folder of 2 million files scans in 7.8 to 8.1 seconds on an
+  M5 Max, APFS clones and all ([measured](docs/performance/vs-disktree/README.md)).
+  On Windows, run it as administrator and it reads a whole NTFS drive
+  straight from the file table instead of walking every folder.
 - **Servers too.** Scan a Linux server over SSH, read-only. PwrDisk never
   deletes over SSH; it hands you the list, or a delete script that checks it
   is on the right machine first.
 - **Let an AI agent do the digging.** Claude Code, Codex or any MCP client
   can scan, explain and mark for you. You confirm every removal.
+
+<table>
+  <tr>
+    <td width="50%"><img src="https://pwrdrvr.com/pwrdisk/screenshots/review.webp" alt="Review with nine invented folders marked for the Trash and the disk meter showing the free space they give back."></td>
+    <td width="50%"><img src="https://pwrdrvr.com/pwrdisk/screenshots/agent.webp" alt="Claude Code connected to PwrDisk, with the three folders it marked hatched on the treemap."></td>
+  </tr>
+  <tr>
+    <td>Mark, then review. Nothing goes until you confirm.</td>
+    <td>An agent marks in your window; you decide what goes.</td>
+  </tr>
+</table>
 
 ## Install
 

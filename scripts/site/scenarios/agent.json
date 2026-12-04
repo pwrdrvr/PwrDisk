@@ -1,0 +1,17 @@
+{
+  "size": [1440, 900],
+  "theme": "tokyo_night",
+  "apparent_size": true,
+  "marketing": true,
+  "steps": [
+    {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
+    {"op": "setup", "state": {"type": "agent", "client": "Claude Code"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/storefront/node_modules"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/design-system/node_modules"}},
+    {"op": "setup", "state": {"type": "agent_mark", "path": "Projects/storefront/.next"}},
+    {"op": "setup", "state": {"type": "select", "path": "Projects"}},
+    {"op": "capture", "name": "agent.png"},
+    {"op": "settings", "pane": "agents"},
+    {"op": "capture", "name": "mcp.png"}
+  ]
+}
