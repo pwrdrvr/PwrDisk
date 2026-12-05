@@ -10,8 +10,8 @@ use proptest::prelude::*;
 
 use super::snapshot::{
     CachePolicy, SNAPSHOT_EXTENSION, SnapshotCache, SnapshotMeta,
-    SnapshotOptions, cache_dir_from, estimate_snapshot_bytes, load_snapshot,
-    read_snapshot_header, save_snapshot,
+    SnapshotOptions, cache_dir_from, cache_file_name, estimate_snapshot_bytes,
+    load_snapshot, read_snapshot_header, save_snapshot,
 };
 use super::spill::{
     CONTAINER_FLAG_PERSISTENT, ContainerHeader, FIXED_HEADER_LEN, fault,
@@ -1080,4 +1080,865 @@ fn macos_anon_slabs_and_buf_release_phys_footprint_without_malloc_env() {
         "expected immediate phys_footprint drop >= 40 MiB without MallocLargeCache=0 \
          (before={before}, peak={peak}, after={after}, reclaimed={reclaimed})"
     );
+}
+
+// ── Model-based bug hunt & counted-work scaling audit tests ────────────────
+
+#[test]
+fn cache_path_normalization_matches_path_style_same() {
+    let equivalents = [
+        ("/tmp/pwrdisk-proj", "/tmp/pwrdisk-proj/"),
+        ("/tmp/pwrdisk-proj", "/tmp//pwrdisk-proj/."),
+        ("/tmp/pwrdisk-proj/", "/tmp/./pwrdisk-proj//"),
+        ("/", "///"),
+    ];
+    for (left, right) in equivalents {
+        let lp = Path::new(left);
+        let rp = Path::new(right);
+        assert!(
+            PathStyle::Native.same(lp, rp),
+            "expected PathStyle::Native.same({left:?}, {right:?})"
+        );
+        assert_eq!(
+            cache_file_name(lp, PathStyle::Native),
+            cache_file_name(rp, PathStyle::Native),
+            "cache_file_name must agree with PathStyle::Native.same for {left:?} vs {right:?}"
+        );
+    }
+
+    // End-to-end cache lookup & invalidation across trailing-slash spelling.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache = SnapshotCache::new(temp.path().join("cache"));
+    let mut tree = Tree::build(|b| {
+        let f = b.leaf("a.bin", Facts::entry(NodeKind::File, 4096), None);
+        b.directory("root", Facts::directory(), None, vec![f])
+    });
+    aggregate(&mut tree, Metric::Bytes);
+
+    let meta = sample_meta("/tmp/pwrdisk-proj/");
+    let policy = CachePolicy::default();
+    fault::with(fault::Plan::space(ample_space()), || {
+        cache
+            .save_for_root(&tree, &meta, &policy, meta.scanned_at + 10)
+            .expect("save with trailing slash");
+    });
+
+    assert!(
+        cache
+            .find_for_root(
+                Path::new("/tmp/pwrdisk-proj"),
+                PathStyle::Native,
+                meta.scanned_at + 20,
+                3600,
+            )
+            .is_some(),
+        "find_for_root without trailing slash must find snapshot cached with trailing slash"
+    );
+    assert!(
+        cache
+            .invalidate_root(Path::new("/tmp/pwrdisk-proj"), PathStyle::Native)
+            .expect("invalidate"),
+        "invalidate_root without trailing slash must remove snapshot cached with trailing slash"
+    );
+    assert_eq!(cache.summary(), (0, 0));
+}
+
+#[test]
+fn forged_snapshot_validation_rejects_broken_invariants() {
+    use super::leaves::{
+        BLOCK_HAS_CLASS_OVERRIDE, BLOCK_HAS_EXTRA, BLOCK_HAS_INODES,
+        BLOCK_HAS_LEAF_SHARING, BLOCK_HAS_UNREAD, EncodedName, ExtraBounds,
+        LeafCursor, LeafRecord, ParentClass, encode_block, validate_block,
+    };
+
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Forged leaf block omitting required header summary flags must fail
+    //    `validate_block`.
+    {
+        let mut f_inode = Facts::entry(NodeKind::File, 4096);
+        f_inode.inode = NonZeroU64::new(42).map(|nz| (1, nz));
+        let mut f_cls = Facts::entry(NodeKind::File, 4096);
+        f_cls.category = Category::Cache;
+        let mut f_unread = Facts::entry(NodeKind::File, 4096);
+        f_unread.unread = Unread::Own;
+        let f_extra = Facts::entry(NodeKind::File, 4096);
+
+        let bounds = ExtraBounds {
+            shared: 1,
+            clones: 0,
+            links: 0,
+            full: 0,
+            both: 1,
+        };
+        let cases: [(&str, LeafRecord<'_>, u8); 5] = [
+            (
+                "missing BLOCK_HAS_INODES",
+                LeafRecord {
+                    name: EncodedName::Inline("a"),
+                    facts: f_inode,
+                    extra: Extra::NONE,
+                },
+                BLOCK_HAS_INODES,
+            ),
+            (
+                "missing BLOCK_HAS_CLASS_OVERRIDE",
+                LeafRecord {
+                    name: EncodedName::Inline("b"),
+                    facts: f_cls,
+                    extra: Extra::NONE,
+                },
+                BLOCK_HAS_CLASS_OVERRIDE,
+            ),
+            (
+                "missing BLOCK_HAS_UNREAD",
+                LeafRecord {
+                    name: EncodedName::Inline("c"),
+                    facts: f_unread,
+                    extra: Extra::NONE,
+                },
+                BLOCK_HAS_UNREAD,
+            ),
+            (
+                "missing BLOCK_HAS_EXTRA",
+                LeafRecord {
+                    name: EncodedName::Inline("d"),
+                    facts: f_extra,
+                    extra: Extra::new(records::SHARED, 0),
+                },
+                BLOCK_HAS_EXTRA,
+            ),
+            (
+                "missing BLOCK_HAS_LEAF_SHARING",
+                LeafRecord {
+                    name: EncodedName::Inline("e"),
+                    facts: f_extra,
+                    extra: Extra::new(Extra::SHARING, 0),
+                },
+                BLOCK_HAS_LEAF_SHARING,
+            ),
+        ];
+        for (label, rec, flag_bit) in cases {
+            let mut buf = Vec::new();
+            encode_block(&[rec], ParentClass::DEFAULT, 0, &mut buf);
+            assert_ne!(buf[0] & flag_bit, 0, "encoder must set {label}");
+            validate_block(&buf, 1, 0, bounds).expect("valid block");
+            buf[0] &= !flag_bit;
+            assert!(
+                validate_block(&buf, 1, 0, bounds).is_err(),
+                "validate_block must reject forged block with {label}"
+            );
+        }
+    }
+
+    // 2. `sum_totals` must saturate rather than panic on extreme `EXT_FILES` /
+    //    `EXT_DIRS` sums in a valid leaf block.
+    {
+        let mut r1 = Facts::entry(NodeKind::File, 4096);
+        r1.files = u64::MAX;
+        r1.dirs = u32::MAX;
+        let mut r2 = Facts::entry(NodeKind::File, 4096);
+        r2.files = 5;
+        r2.dirs = 7;
+        let recs = [
+            LeafRecord {
+                name: EncodedName::Inline("x"),
+                facts: r1,
+                extra: Extra::NONE,
+            },
+            LeafRecord {
+                name: EncodedName::Inline("y"),
+                facts: r2,
+                extra: Extra::NONE,
+            },
+        ];
+        let mut buf = Vec::new();
+        encode_block(&recs, ParentClass::DEFAULT, 0, &mut buf);
+        let bounds = ExtraBounds {
+            shared: 0,
+            clones: 0,
+            links: 0,
+            full: 0,
+            both: 0,
+        };
+        validate_block(&buf, 2, 0, bounds).expect("valid extreme block");
+        let (bytes, files, dirs, _, _) = LeafCursor::sum_totals(&buf, 2);
+        assert_eq!(bytes, 8192);
+        assert_eq!(files, u64::MAX);
+        assert_eq!(dirs, u32::MAX);
+    }
+
+    // 3. Forged non-preorder `DirSlot` graph (acyclic: dir 0 -> dir 2 -> dir 1)
+    //    would panic in `reorder` / `dir_runs` if accepted by `validate_store`.
+    {
+        let mut tree = Tree::build(|b| {
+            let f = b.leaf("f.txt", Facts::entry(NodeKind::File, 4096), None);
+            let sub_a = b.directory("a", Facts::directory(), None, vec![f]);
+            let sub_b = b.directory("b", Facts::directory(), None, vec![]);
+            b.directory("root", Facts::directory(), None, vec![sub_a, sub_b])
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        let base_path = temp.path().join("non-preorder-base.pwrdisk");
+        save_snapshot(&tree, &sample_meta("/root"), &base_path, None)
+            .expect("save base");
+        let mut bad = fs::read(&base_path).expect("read");
+        let hdr = ContainerHeader::decode(&bad).expect("hdr");
+        let sections = super::spill::SectionTable::decode(
+            &bad[hdr.sections_offset as usize
+                ..(hdr.sections_offset + hdr.sections_len) as usize],
+        )
+        .expect("sections");
+        let d0 = sections.dirs.offset as usize;
+        let d1 = d0 + size_of::<DirSlot>();
+        let d2 = d0 + 2 * size_of::<DirSlot>();
+        // Set dir 0 -> first_dir = 2, dir_len = 1.
+        bad[d0 + 16..d0 + 20].copy_from_slice(&2_u32.to_le_bytes());
+        let m0 =
+            (u32::from_le_bytes(bad[d0 + 24..d0 + 28].try_into().unwrap())
+                & !0x3FF)
+                | 1;
+        bad[d0 + 24..d0 + 28].copy_from_slice(&m0.to_le_bytes());
+        // Set dir 2 -> first_dir = 1, dir_len = 1 (backward jump!).
+        bad[d2 + 16..d2 + 20].copy_from_slice(&1_u32.to_le_bytes());
+        let m2 =
+            (u32::from_le_bytes(bad[d2 + 24..d2 + 28].try_into().unwrap())
+                & !0x3FF)
+                | 1;
+        bad[d2 + 24..d2 + 28].copy_from_slice(&m2.to_le_bytes());
+        // Set dir 1 -> dir_len = 0.
+        let m1 = u32::from_le_bytes(bad[d1 + 24..d1 + 28].try_into().unwrap())
+            & !0x3FF;
+        bad[d1 + 24..d1 + 28].copy_from_slice(&m1.to_le_bytes());
+        forge_checksums(&mut bad);
+        let err = load_bytes(temp.path(), "non-preorder.pwrdisk", &bad)
+            .expect_err("non-preorder directory layout must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // 4. Forged `store.root != 0` must be rejected so `reorder_compact` never
+    //    treats a non-root slot as the root.
+    {
+        let mut tree = Tree::build(|b| {
+            let sub = b.directory("sub", Facts::directory(), None, vec![]);
+            b.directory("root", Facts::directory(), None, vec![sub])
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        let base_path = temp.path().join("bad-root-base.pwrdisk");
+        save_snapshot(&tree, &sample_meta("/root"), &base_path, None)
+            .expect("save");
+        let mut bad = fs::read(&base_path).expect("read");
+        let hdr = ContainerHeader::decode(&bad).expect("hdr");
+        let trailer_off = hdr.trailer_offset as usize;
+        // First 4 bytes of trailer are `store.root`.
+        bad[trailer_off..trailer_off + 4].copy_from_slice(&1_u32.to_le_bytes());
+        forge_checksums(&mut bad);
+        let err = load_bytes(temp.path(), "nonzero-root.pwrdisk", &bad)
+            .expect_err("non-zero store.root must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // 5. Forged `custom_order` containing duplicate ChildPos entries must be
+    //    rejected.
+    {
+        let mut tree = Tree::build(|b| {
+            let f = b.leaf("f.txt", Facts::entry(NodeKind::File, 4096), None);
+            let sub = b.directory("sub", Facts::directory(), None, vec![]);
+            // Building leaf before dir creates a `custom_order` entry for root.
+            b.directory("root", Facts::directory(), None, vec![f, sub])
+        });
+        // Ensure custom_order exists on root before saving.
+        tree.store
+            .custom_order
+            .insert(0, vec![ChildPos::Dir(0), ChildPos::Dir(0)]);
+        let bad_path = temp.path().join("dup-custom-order.pwrdisk");
+        save_snapshot(&tree, &sample_meta("/root"), &bad_path, None)
+            .expect("save dup custom_order");
+        let err = load_snapshot(&bad_path)
+            .expect_err("duplicate custom_order entry must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // 6. Forged leaf block with skip table where leaf data ends right at
+    //    `data_end` (missing final leaf): `validate_block` must not read the
+    //    skip table as a leaf tag.
+    {
+        let recs: Vec<LeafRecord<'_>> = (0..257_u32)
+            .map(|_| LeafRecord {
+                name: EncodedName::Inline("a"),
+                facts: Facts::entry(NodeKind::File, 4096),
+                extra: Extra::NONE,
+            })
+            .collect();
+        let mut buf = Vec::new();
+        encode_block(&recs, ParentClass::DEFAULT, 0, &mut buf);
+        let bounds = ExtraBounds {
+            shared: 0,
+            clones: 0,
+            links: 0,
+            full: 0,
+            both: 0,
+        };
+        validate_block(&buf, 257, 0, bounds).expect("valid 257-leaf block");
+        // Drop the 257th leaf (3 bytes: tag + inline len 1 + 'a') while keeping
+        // the 4-byte skip checkpoint table intact -> `pos == data_end` on leaf 256.
+        let skip = buf.split_off(buf.len() - 4);
+        buf.truncate(buf.len() - 3);
+        buf.extend_from_slice(&skip);
+        assert!(
+            validate_block(&buf, 257, 0, bounds).is_err(),
+            "truncated leaf block at skip-table boundary must be rejected"
+        );
+    }
+}
+
+#[test]
+fn estimate_snapshot_bytes_upper_bounds_actual_file_size() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Populate `leaves.slot_cap` heavily and use JSON-escaped root path chars.
+    let mut tree = Tree::build(|b| {
+        let mut dirs = Vec::with_capacity(200);
+        for d in 0..200_u32 {
+            let mut leaves = Vec::with_capacity(4);
+            for l in 0..4_u32 {
+                let mut f =
+                    Facts::entry(NodeKind::File, u64::from(l + 1) * 4096);
+                // Distinct large timestamps before reorder -> smaller deltas after.
+                f.modified = 1_700_000_000 + i64::from((3 - l) * 50_000);
+                f.category = Category::Cache;
+                leaves.push(b.leaf(&format!("f-{d}-{l}.dat"), f, None));
+            }
+            dirs.push(b.directory(
+                &format!("d-{d}"),
+                Facts::directory(),
+                None,
+                leaves,
+            ));
+        }
+        b.directory("root", Facts::directory(), None, dirs)
+    });
+    aggregate(&mut tree, Metric::Bytes);
+    // Re-insert synthetic slot_cap entries mimicking many shrunk leaf repacks.
+    let first_loc = tree.store.dirs[1].leaf_loc;
+    let first_len = tree.store.leaves.get(first_loc).len() as u32;
+    let mut tree_with_caps = tree;
+    // Create 1500 distinct valid slot_cap entries by building 1500 dirs and
+    // repacking each leaf block smaller.
+    let mut cap_tree = Tree::build(|b| {
+        let mut dirs = Vec::with_capacity(1500);
+        for d in 0..1500_u32 {
+            let mut f1 = Facts::entry(NodeKind::File, 4096);
+            f1.category = Category::Cache;
+            let mut f2 = Facts::entry(NodeKind::File, 8192);
+            f2.category = Category::Code;
+            dirs.push(b.directory(
+                &format!("dir-{d}"),
+                Facts::directory(),
+                None,
+                vec![b.leaf("a.txt", f1, None), b.leaf("b.txt", f2, None)],
+            ));
+        }
+        b.directory("root", Facts::directory(), None, dirs)
+    });
+    aggregate(&mut cap_tree, Metric::Bytes);
+    crate::classify::classify(&mut cap_tree);
+    let _ = (first_loc, first_len, &mut tree_with_caps);
+
+    // Path containing characters that expand 6x when JSON-escaped (`\u0001`),
+    // plus a tree with enough `slot_cap` entries to exceed the fixed alignment
+    // slack if `slot_cap` is omitted from `estimate_snapshot_bytes`.
+    let escaped_root = format!("/tmp/{}", "\x01\"\\".repeat(200));
+    let meta = sample_meta(&escaped_root);
+    let mut big_cap_tree = build_exhaustive_tree(SpillPolicy::Off);
+    let first_loc = big_cap_tree.store.dirs[1].leaf_loc;
+    let first_len = big_cap_tree.store.leaves.get(first_loc).len() as u32;
+    let mut synthetic_caps = FxHashMap::default();
+    for offset in 0..40_000_u32 {
+        synthetic_caps.insert(BlockLoc(offset), first_len.min(1));
+    }
+    let old_leaves = &big_cap_tree.store.leaves;
+    let chunks = old_leaves.chunks().to_vec();
+    let overflow = old_leaves.overflow().to_vec();
+    big_cap_tree.store.leaves =
+        ChunkedBytes::from_parts(chunks, overflow, synthetic_caps);
+    for (label, t) in [
+        ("repacked", &cap_tree),
+        ("exhaustive", &build_exhaustive_tree(SpillPolicy::Off)),
+        ("many-slot-caps", &big_cap_tree),
+    ] {
+        let path = temp.path().join(format!("{label}.pwrdisk"));
+        let estimated = estimate_snapshot_bytes(t, &meta);
+        let written = save_snapshot(t, &meta, &path, None).expect("save");
+        assert!(
+            written <= estimated,
+            "{label}: actual written bytes ({written}) exceeded estimate_snapshot_bytes ({estimated})"
+        );
+    }
+}
+
+#[test]
+fn loaded_snapshot_supports_resave_reorder_and_deep_chains() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Re-saving an mmap-loaded snapshot and reordering it in-place must
+    //    preserve full lossless fidelity.
+    let mut original = build_exhaustive_tree(SpillPolicy::Off);
+    aggregate(&mut original, Metric::Bytes);
+    crate::sharing::refresh(&mut original);
+    crate::classify::classify(&mut original);
+    let meta = sample_meta("/exhaustive");
+
+    let path1 = temp.path().join("first.pwrdisk");
+    save_snapshot(&original, &meta, &path1, None).expect("save first");
+    let mut loaded1 = load_snapshot(&path1).expect("load first");
+
+    let path2 = temp.path().join("resaved.pwrdisk");
+    save_snapshot(&loaded1.tree, &meta, &path2, None).expect("resave mmap");
+    let loaded2 = load_snapshot(&path2).expect("load resaved");
+    assert_nodes_equal(loaded2.tree.root(), original.root());
+
+    // Reorder the mmap-loaded tree to Metric::Files (as clicking Files in the
+    // toolbar does) and compare against reordering the RAM tree.
+    let mut expected_files = original;
+    reorder(&mut expected_files, Metric::Files);
+    reorder(&mut loaded1.tree, Metric::Files);
+    assert_nodes_equal(loaded1.tree.root(), expected_files.root());
+
+    // 2. Deep directory chain (`depth = 2_000`) saves, loads, validates, and
+    //    traverses without stack overflow.
+    let depth = 2_000_usize;
+    let deep = Tree::build(|b| {
+        let mut cur =
+            b.leaf("bottom.bin", Facts::entry(NodeKind::File, 4096), None);
+        for level in (0..depth).rev() {
+            cur = b.directory(
+                &format!("d{level}"),
+                Facts::directory(),
+                None,
+                vec![cur],
+            );
+        }
+        cur
+    });
+    let deep_path = temp.path().join("deep.pwrdisk");
+    save_snapshot(&deep, &sample_meta("/deep"), &deep_path, None)
+        .expect("save deep");
+    let loaded_deep = load_snapshot(&deep_path).expect("load deep");
+    // Iterative walk to the bottom leaf.
+    let mut node = loaded_deep.tree.root();
+    let mut steps = 0usize;
+    while let Some(child) = node.children().iter().next() {
+        node = child;
+        steps += 1;
+    }
+    assert_eq!(steps, depth);
+    assert_eq!(node.name(), "bottom.bin");
+    assert_eq!(node.bytes, 4096);
+}
+
+#[derive(Clone, Debug)]
+enum CacheOp {
+    Save {
+        root_idx: usize,
+        trailing_slash: bool,
+        scanned_at_delta: i64,
+        max_snapshots: usize,
+        space_ok: bool,
+    },
+    Find {
+        root_idx: usize,
+        trailing_slash: bool,
+        max_age: u64,
+    },
+    Invalidate {
+        root_idx: usize,
+        trailing_slash: bool,
+    },
+    AdvanceClock(i64),
+    InjectCorrupt(usize),
+    InjectTemp {
+        id: usize,
+        stale: bool,
+    },
+    Clear,
+}
+
+fn arb_cache_op() -> impl Strategy<Value = CacheOp> {
+    prop_oneof![
+        4 => (0_usize..5, prop::bool::ANY, -500_i64..500, 1_usize..=4, prop::bool::ANY)
+            .prop_map(|(root_idx, trailing_slash, scanned_at_delta, max_snapshots, space_ok)| {
+                CacheOp::Save {
+                    root_idx,
+                    trailing_slash,
+                    scanned_at_delta,
+                    max_snapshots,
+                    space_ok,
+                }
+            }),
+        3 => (0_usize..5, prop::bool::ANY, prop_oneof![Just(0_u64), Just(600_u64), Just(3600_u64)])
+            .prop_map(|(root_idx, trailing_slash, max_age)| CacheOp::Find {
+                root_idx,
+                trailing_slash,
+                max_age,
+            }),
+        2 => (0_usize..5, prop::bool::ANY)
+            .prop_map(|(root_idx, trailing_slash)| CacheOp::Invalidate {
+                root_idx,
+                trailing_slash,
+            }),
+        2 => (-300_i64..4_000).prop_map(CacheOp::AdvanceClock),
+        1 => (0_usize..3).prop_map(CacheOp::InjectCorrupt),
+        1 => (0_usize..3, prop::bool::ANY).prop_map(|(id, stale)| CacheOp::InjectTemp { id, stale }),
+        1 => Just(CacheOp::Clear),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 24,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn stateful_snapshot_cache_model_matches_oracle(
+        ops in prop::collection::vec(arb_cache_op(), 1..20),
+    ) {
+        use std::collections::BTreeMap;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let cache_dir = temp.path().join("cache");
+        let cache = SnapshotCache::new(cache_dir.clone());
+        let unrelated = cache_dir.join("keep-unrelated.txt");
+
+        let mut tree = Tree::build(|b| {
+            let f = b.leaf("item.dat", Facts::entry(NodeKind::File, 4096), None);
+            b.directory("root", Facts::directory(), None, vec![f])
+        });
+        aggregate(&mut tree, Metric::Bytes);
+
+        // Model maps canonical root index -> (scanned_at, path, bytes).
+        let mut model: BTreeMap<usize, (i64, PathBuf, u64)> = BTreeMap::new();
+        let mut active_temps: Vec<PathBuf> = Vec::new();
+        let mut clock = 1_796_400_000_i64;
+        let real_now = std::time::SystemTime::now();
+        let real_now_unix = i64::try_from(
+            real_now
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs(),
+        )
+        .unwrap();
+
+        let root_path = |idx: usize, trailing: bool| -> PathBuf {
+            if trailing {
+                PathBuf::from(format!("/model/root-{idx}/"))
+            } else {
+                PathBuf::from(format!("/model/root-{idx}"))
+            }
+        };
+
+        let is_exp = |scanned_at: i64, now: i64, max_age: u64| -> bool {
+            if max_age == 0 || scanned_at <= 0 || now <= scanned_at {
+                false
+            } else {
+                now.saturating_sub(scanned_at).unsigned_abs() > max_age
+            }
+        };
+
+        for op in ops {
+            match op {
+                CacheOp::Save {
+                    root_idx,
+                    trailing_slash,
+                    scanned_at_delta,
+                    max_snapshots,
+                    space_ok,
+                } => {
+                    let rpath = root_path(root_idx, trailing_slash);
+                    let mut meta = sample_meta(rpath.to_str().unwrap());
+                    meta.scanned_at = (clock + scanned_at_delta).max(1);
+                    let policy = CachePolicy {
+                        max_total_bytes: 16 * 1024 * 1024,
+                        max_snapshots,
+                        max_age_secs: 3600,
+                        budget: SpillBudget::default(),
+                    };
+                    let space = if space_ok { ample_space() } else { zero_space() };
+                    let res = fault::with(fault::Plan::space(space), || {
+                        cache.save_for_root(&tree, &meta, &policy, clock)
+                    });
+                    if space_ok {
+                        let saved_path = res.expect("save_for_root");
+                        let saved_len = fs::metadata(&saved_path).unwrap().len();
+                        // Ensure unrelated file survives once dir exists.
+                        if !unrelated.exists() {
+                            fs::write(&unrelated, b"keep").unwrap();
+                        }
+                        // Mirror eviction in model:
+                        // 1. Remove expired entries.
+                        model.retain(|&idx, (ts, _, _)| {
+                            idx == root_idx || !is_exp(*ts, clock, policy.max_age_secs)
+                        });
+                        // 2. Evict oldest other roots until count < max_snapshots.
+                        let mut others: Vec<(i64, PathBuf, usize)> = model
+                            .iter()
+                            .filter(|&(&idx, _)| idx != root_idx)
+                            .map(|(&idx, (ts, p, _))| (*ts, p.clone(), idx))
+                            .collect();
+                        others.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                        let mut kept_count = others.len();
+                        for (_, _, evict_idx) in others {
+                            if kept_count < policy.max_snapshots {
+                                break;
+                            }
+                            model.remove(&evict_idx);
+                            kept_count -= 1;
+                        }
+                        model.insert(root_idx, (meta.scanned_at, saved_path, saved_len));
+                        prop_assert!(model.len() <= policy.max_snapshots);
+                        let listed = cache.list();
+                        prop_assert_eq!(listed.len(), model.len());
+                        // Active temp files must still exist!
+                        for tmp in &active_temps {
+                            prop_assert!(
+                                tmp.exists(),
+                                "active temp file {:?} must survive prune_for_incoming",
+                                tmp
+                            );
+                        }
+                    } else {
+                        prop_assert!(res.is_err());
+                    }
+                }
+                CacheOp::Find {
+                    root_idx,
+                    trailing_slash,
+                    max_age,
+                } => {
+                    let rpath = root_path(root_idx, trailing_slash);
+                    let got = cache.find_for_root(
+                        &rpath,
+                        PathStyle::Native,
+                        clock,
+                        max_age,
+                    );
+                    let expected_ts = model
+                        .get(&root_idx)
+                        .filter(|(ts, _, _)| !is_exp(*ts, clock, max_age))
+                        .map(|(ts, _, _)| *ts);
+                    prop_assert_eq!(got.map(|c| c.header.scanned_at), expected_ts);
+                }
+                CacheOp::Invalidate {
+                    root_idx,
+                    trailing_slash,
+                } => {
+                    let rpath = root_path(root_idx, trailing_slash);
+                    let removed = cache
+                        .invalidate_root(&rpath, PathStyle::Native)
+                        .expect("invalidate");
+                    let had = model.remove(&root_idx).is_some();
+                    prop_assert_eq!(removed, had);
+                }
+                CacheOp::AdvanceClock(delta) => {
+                    clock = (clock + delta).max(10_000);
+                }
+                CacheOp::InjectCorrupt(id) => {
+                    if cache_dir.is_dir() {
+                        let corrupt = cache_dir.join(format!("corrupt-{id}.{SNAPSHOT_EXTENSION}"));
+                        fs::write(&corrupt, b"not-a-valid-snapshot").unwrap();
+                    }
+                }
+                CacheOp::InjectTemp { id, stale } => {
+                    if cache_dir.is_dir() {
+                        let tmp = cache_dir.join(format!(".writing-model-{id}.tmp"));
+                        let f = fs::File::create(&tmp).unwrap();
+                        if stale {
+                            let old = real_now
+                                .checked_sub(std::time::Duration::from_hours(4))
+                                .unwrap();
+                            f.set_modified(old).unwrap();
+                            active_temps.retain(|p| p != &tmp);
+                        } else {
+                            // Ensure `clock` isn't artificially >1h ahead of mtime.
+                            if clock <= real_now_unix + 3000 {
+                                active_temps.push(tmp);
+                            }
+                        }
+                    }
+                }
+                CacheOp::Clear => {
+                    let report = cache.clear().expect("clear");
+                    prop_assert!(report.removed_files >= model.len());
+                    model.clear();
+                    active_temps.clear();
+                    prop_assert_eq!(cache.summary(), (0, 0));
+                }
+            }
+            if unrelated.exists() {
+                prop_assert!(unrelated.is_file());
+            }
+        }
+    }
+}
+
+#[test]
+fn scaling_audit_snapshot_save_load_and_cache_work_bounds() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // 1. Wide fan-out (1 dir with n = 1_000, 2_000, 4_000 leaves).
+    let mut wide_sizes = Vec::new();
+    for &n in &[1_000_u32, 2_000, 4_000] {
+        let mut tree = Tree::build(|b| {
+            let mut leaves = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                leaves.push(b.leaf(
+                    &format!("file-{i:06}.bin"),
+                    Facts::entry(NodeKind::File, u64::from(i % 16) * 4096),
+                    None,
+                ));
+            }
+            b.directory("wide", Facts::directory(), None, leaves)
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        let meta = sample_meta("/wide");
+        let path = temp.path().join(format!("wide-{n}.pwrdisk"));
+        let est = estimate_snapshot_bytes(&tree, &meta);
+        let written =
+            save_snapshot(&tree, &meta, &path, None).expect("save wide");
+        assert!(written <= est, "wide-{n}: written {written} > est {est}");
+        let loaded = load_snapshot(&path).expect("load wide");
+        assert_eq!(loaded.tree.root().children().len(), n as usize);
+        wide_sizes.push(written);
+    }
+    // Check linear byte growth across 4x leaf count (subtracting fixed alignment overhead).
+    let wide_growth = wide_sizes[2] as f64 / wide_sizes[0] as f64;
+    assert!(
+        wide_growth <= 5.0,
+        "wide fan-out snapshot size grew super-linearly: {wide_sizes:?} (ratio {wide_growth:.2})"
+    );
+
+    // 2. Deep directory chain (n = 250, 500, 1_000 nested dirs).
+    let mut deep_sizes = Vec::new();
+    for &n in &[250_usize, 500, 1_000] {
+        let mut tree = Tree::build(|b| {
+            let mut cur =
+                b.leaf("leaf.dat", Facts::entry(NodeKind::File, 4096), None);
+            for d in (0..n).rev() {
+                cur = b.directory(
+                    &format!("lvl-{d}"),
+                    Facts::directory(),
+                    None,
+                    vec![cur],
+                );
+            }
+            cur
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        let meta = sample_meta("/deep");
+        let path = temp.path().join(format!("deep-{n}.pwrdisk"));
+        let est = estimate_snapshot_bytes(&tree, &meta);
+        let written =
+            save_snapshot(&tree, &meta, &path, None).expect("save deep");
+        assert!(written <= est, "deep-{n}: written {written} > est {est}");
+        let loaded = load_snapshot(&path).expect("load deep");
+        assert_eq!(loaded.header.total_dirs, n as u64);
+        deep_sizes.push(written);
+    }
+    let deep_growth = deep_sizes[2] as f64 / deep_sizes[0] as f64;
+    assert!(
+        deep_growth <= 5.0,
+        "deep chain snapshot size grew super-linearly: {deep_sizes:?} (ratio {deep_growth:.2})"
+    );
+
+    // 3. Sharing sparse->dense transition (n = 500, 1_000, 2_000 dirs with clones).
+    let mut share_sizes = Vec::new();
+    for &n in &[500_u32, 1_000, 2_000] {
+        let mut tree = Tree::build(|b| {
+            let mut subdirs = Vec::with_capacity(n as usize);
+            for i in 0..n {
+                let leaf = b.leaf(
+                    "clone.dat",
+                    Facts::entry(NodeKind::File, 4096),
+                    Some(Allocation {
+                        bytes: 4096,
+                        identity: None,
+                        links: 1,
+                        followed: false,
+                        clone: Some(CloneInfo {
+                            device: 1,
+                            id: u64::from(i % 10) + 1,
+                            references: 3,
+                            private_bytes: Some(if i % 2 == 0 {
+                                0
+                            } else {
+                                1024
+                            }),
+                            data_bytes: 4096,
+                        }),
+                    }),
+                );
+                subdirs.push(b.directory(
+                    &format!("sub-{i}"),
+                    Facts::directory(),
+                    None,
+                    vec![leaf],
+                ));
+            }
+            b.directory("root", Facts::directory(), None, subdirs)
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        crate::sharing::refresh(&mut tree);
+        let meta = sample_meta("/share");
+        let path = temp.path().join(format!("share-{n}.pwrdisk"));
+        let est = estimate_snapshot_bytes(&tree, &meta);
+        let written =
+            save_snapshot(&tree, &meta, &path, None).expect("save share");
+        assert!(written <= est, "share-{n}: written {written} > est {est}");
+        let loaded = load_snapshot(&path).expect("load share");
+        assert_eq!(loaded.tree.root().children().len(), n as usize);
+        share_sizes.push(written);
+    }
+    let share_growth = share_sizes[2] as f64 / share_sizes[0] as f64;
+    assert!(
+        share_growth <= 5.0,
+        "sharing snapshot size grew super-linearly: {share_sizes:?} (ratio {share_growth:.2})"
+    );
+
+    // 4. SnapshotCache O(1) header lookup and O(k) listing across k = 4, 8, 16 roots.
+    let cache_dir = temp.path().join("scale-cache");
+    let cache = SnapshotCache::new(cache_dir);
+    let mut small = Tree::build(|b| {
+        let f = b.leaf("a.dat", Facts::entry(NodeKind::File, 4096), None);
+        b.directory("root", Facts::directory(), None, vec![f])
+    });
+    aggregate(&mut small, Metric::Bytes);
+    let policy = CachePolicy {
+        max_snapshots: 32,
+        max_total_bytes: 256 * 1024 * 1024,
+        ..CachePolicy::default()
+    };
+    for &k in &[4_u32, 8, 16] {
+        for i in 0..k {
+            let mut m = sample_meta(&format!("/scale/root-{i}"));
+            m.scanned_at = 1_796_400_000 + i64::from(i);
+            fault::with(fault::Plan::space(ample_space()), || {
+                cache
+                    .save_for_root(&small, &m, &policy, 1_796_400_100)
+                    .expect("save cache entry");
+            });
+        }
+        assert_eq!(cache.summary().0, k as usize);
+        assert_eq!(cache.list().len(), k as usize);
+        assert!(
+            cache
+                .find_for_root(
+                    Path::new("/scale/root-0"),
+                    PathStyle::Native,
+                    1_796_400_100,
+                    3600,
+                )
+                .is_some()
+        );
+    }
 }

@@ -517,14 +517,16 @@ pub struct Disktree {
     /// returned, so a fast cold-start scan waits for it before auto-saving a
     /// Usage History report.
     pub(crate) space_refresh_in_flight: Option<u64>,
-    /// Opt-in per-root scan snapshot cache (off by default).
+    /// Per-root scan snapshot cache (on by default).
     pub cache_snapshots: bool,
     /// Where the scan-cache choice is remembered; `None` keeps it session-only.
     pub snapshot_settings_path: Option<PathBuf>,
-    /// OS user cache directory for opt-in scan snapshots (`0700`/`0600`).
+    /// OS user cache directory for per-root scan snapshots (`0700`/`0600`).
     pub snapshots_dir: Option<PathBuf>,
     /// Set while the displayed tree comes from a saved or cached snapshot.
     pub snapshot_origin: Option<crate::snapshot_store::SnapshotOrigin>,
+    /// Monotonic counter invalidating stale background snapshot opens.
+    pub(crate) snapshot_open_seq: u64,
     /// Whether the staleness warning toast was already shown for this snapshot.
     pub(crate) cached_mark_warned: bool,
     pub removal_settings_dir: Option<PathBuf>,
@@ -1086,6 +1088,7 @@ impl Disktree {
             snapshot_settings_path,
             snapshots_dir,
             snapshot_origin: None,
+            snapshot_open_seq: 0,
             cached_mark_warned: false,
             removal_settings_dir: crate::updater::settings_dir(),
             power_menu: None,

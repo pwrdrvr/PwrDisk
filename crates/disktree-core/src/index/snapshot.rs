@@ -155,7 +155,8 @@ pub struct LoadedSnapshot {
     pub tree: Tree,
 }
 
-/// Estimate the on-disk byte size of saving `tree` with `meta` before writing.
+/// Conservative upper bound on the on-disk byte size of saving `tree` with
+/// `meta` before writing.
 #[must_use]
 pub fn estimate_snapshot_bytes(tree: &Tree, meta: &SnapshotMeta) -> u64 {
     let store = &tree.store;
@@ -183,16 +184,26 @@ pub fn estimate_snapshot_bytes(tree: &Tree, meta: &SnapshotMeta) -> u64 {
         + (store.names.ids().len() * size_of::<u32>()) as u64
         + (store.allocations.shared().len() * size_of::<SharedClone>()) as u64
         + (store.allocations.clones().len() * size_of::<PartialClone>()) as u64;
-    let trailer_est = (store.sharings.bytes().0
-        + store.dir_sharings.bytes().0
+    let sharings_est = store.sharings.simple().len() * 8
+        + store.sharings.compact().len() * 28
+        + store.sharings.full().len() * 64;
+    let dir_sharings_est = match &store.dir_sharings {
+        DirSharings::Empty => 0,
+        DirSharings::Sparse(entries) => entries.len() * 8,
+        DirSharings::Dense(refs) => refs.len() * 4,
+    };
+    let trailer_est = (128
+        + sharings_est
+        + dir_sharings_est
         + store.allocations.links().len() * 13
-        + store.allocations.full().len() * 88
+        + store.allocations.full().len() * 72
         + store
             .leaves
             .overflow()
             .iter()
             .map(|b| b.len() + 4)
             .sum::<usize>()
+        + store.leaves.slot_cap().len() * 8
         + store
             .names
             .strings()
@@ -207,30 +218,34 @@ pub fn estimate_snapshot_bytes(tree: &Tree, meta: &SnapshotMeta) -> u64 {
             .iter()
             .map(|s| s.len() + 4)
             .sum::<usize>()
-        + store.both.len() * 160
+        + store.dir_allocs.len() * 8
+        + store.both.len() * 136
         + store.large_bytes.len() * 8
-        + (store.dir_allocs.len()
-            + store.large_files.len()
-            + store.large_dirs.len()
-            + store.large_modified.len()
-            + store.wide_dirs.len()
-            + store.wide_leaves.len())
-            * 16
+        + store.large_files.len() * 12
+        + store.large_dirs.len() * 8
+        + store.large_modified.len() * 12
+        + store.wide_dirs.len() * 8
+        + store.wide_leaves.len() * 8
         + store
             .custom_order
             .values()
             .map(|v| v.len() * 5 + 8)
             .sum::<usize>()) as u64;
-    // Fixed header + metadata + up to 4x 64 KiB section alignments + section table.
+    // Count 64 KiB alignment padding only for non-empty POD sections, and allow
+    // up to 6x expansion for JSON-escaped root characters.
+    let aligned_sections = usize::from(!store.dirs.is_empty())
+        + usize::from(!store.names.ids().is_empty())
+        + usize::from(!store.allocations.clones().is_empty())
+        + usize::from(!store.allocations.shared().is_empty());
     let overhead = FIXED_HEADER_LEN as u64
-        + meta.root.as_os_str().len() as u64
+        + meta.root.as_os_str().len().saturating_mul(6) as u64
         + 1024
-        + (4 * REGION_ALIGN) as u64
+        + (aligned_sections * REGION_ALIGN) as u64
         + ((store.leaves.chunks().len()
             + store.names.strings().chunks().len()
             + store.names.dir_inline().chunks().len())
             * 16) as u64
-        + 256;
+        + 128;
     bulk_bytes
         .saturating_add(trailer_est)
         .saturating_add(overhead)
@@ -1700,8 +1715,8 @@ fn validate_sharing_ref(
 
 fn validate_store(store: &Store) -> io::Result<()> {
     let dir_count = store.dirs.len();
-    if dir_count == 0 || (store.root as usize) >= dir_count {
-        return Err(invalid("snapshot root directory index out of bounds"));
+    if dir_count == 0 || store.root != 0 {
+        return Err(invalid("snapshot root directory index must be 0"));
     }
 
     // 1. Validate every dictionary ID locator in `names.ids`.
@@ -1879,7 +1894,7 @@ fn validate_store(store: &Store) -> io::Result<()> {
         })
         .map_err(invalid)?;
 
-    // 6. Validate `custom_order` entries against actual `(dir_len, leaf_len)`.
+    // 6. Validate `custom_order` entries are a true permutation of `(dir_len, leaf_len)`.
     for (&dir_idx, entries) in &store.custom_order {
         if (dir_idx as usize) >= dir_count {
             return Err(invalid("custom_order directory index out of bounds"));
@@ -1893,42 +1908,68 @@ fn validate_store(store: &Store) -> io::Result<()> {
         if entries.len() != expected_len {
             return Err(invalid("custom_order entry count mismatch"));
         }
+        let mut seen = vec![0_u64; expected_len.div_ceil(64)];
         for &pos in entries {
-            match pos {
-                ChildPos::Dir(i) if i < dir_len => {}
-                ChildPos::Leaf(i) if i < leaf_len => {}
+            let bit_idx = match pos {
+                ChildPos::Dir(i) if i < dir_len => i as usize,
+                ChildPos::Leaf(i) if i < leaf_len => {
+                    dir_len as usize + i as usize
+                }
                 _ => {
                     return Err(invalid(
                         "custom_order child index out of bounds",
                     ));
                 }
+            };
+            let word = bit_idx >> 6;
+            let mask = 1_u64 << (bit_idx & 63);
+            if seen[word] & mask != 0 {
+                return Err(invalid("duplicate entry in custom_order"));
             }
+            seen[word] |= mask;
         }
     }
 
-    // 7. Verify tree acyclicity and disjoint parent ownership from `root`
-    //    using a compact bitset (1 bit per dir) so traversal can never loop.
-    let mut visited = vec![0_u64; dir_count.div_ceil(64)];
-    let mut mark_visited = |id: u32| -> bool {
-        let word = (id as usize) >> 6;
-        let bit = 1_u64 << (id & 63);
-        let already = (visited[word] & bit) != 0;
-        visited[word] |= bit;
-        !already
-    };
-    mark_visited(store.root);
-    let mut stack = vec![store.root];
-    while let Some(dir_idx) = stack.pop() {
+    // 7. Verify preorder contiguous-run layout, acyclicity, and disjoint parent
+    //    ownership from `root = 0` iteratively so parallel passes (`reorder`,
+    //    `aggregate`, `classify`) and traversal can never panic or loop.
+    let mut stack: Vec<(u32, usize, usize)> = vec![(0, 1, dir_count)];
+    let mut active: Vec<(u32, usize)> = Vec::new();
+    while let Some((dir_idx, run_start, run_end)) = stack.pop() {
         let slot = &dirs_slice[dir_idx as usize];
-        let dlen = store.dir_len(dir_idx, slot);
+        let dlen = store.dir_len(dir_idx, slot) as usize;
+        if dlen == 0 {
+            continue;
+        }
+        let first_dir = slot.first_dir as usize;
+        let children_end = first_dir
+            .checked_add(dlen)
+            .ok_or_else(|| invalid("child directory range overflow"))?;
+        if first_dir < run_start || children_end > run_end {
+            return Err(invalid(
+                "snapshot directory children violate preorder run layout",
+            ));
+        }
+        active.clear();
         for offset in 0..dlen {
-            let child = slot.first_dir + offset;
-            if !mark_visited(child) {
+            let child_idx = slot.first_dir + offset as u32;
+            let child_slot = &dirs_slice[child_idx as usize];
+            if store.dir_len(child_idx, child_slot) > 0 {
+                active.push((child_idx, child_slot.first_dir as usize));
+            }
+        }
+        if active.len() > 1 && !active.is_sorted_by_key(|&(_, f)| f) {
+            active.sort_unstable_by_key(|&(_, f)| f);
+        }
+        for (i, &(child_idx, child_first)) in active.iter().enumerate() {
+            let child_run_end =
+                active.get(i + 1).map_or(run_end, |&(_, next_f)| next_f);
+            if child_first < children_end || child_first >= child_run_end {
                 return Err(invalid(
-                    "snapshot directory graph contains a cycle or shared parent",
+                    "snapshot directory subtrees overlap or are out of order",
                 ));
             }
-            stack.push(child);
+            stack.push((child_idx, child_first, child_run_end));
         }
     }
 
@@ -2013,21 +2054,40 @@ pub fn cache_dir_from(
 
 /// Deterministic filename for one `(path_style, root)` inside the cache
 /// directory so newer scans of the same root replace the previous cache entry.
+///
+/// For [`PathStyle::Native`], hashing follows `root.components()` so equivalent
+/// spellings accepted by [`PathStyle::same`] (such as trailing slashes or
+/// redundant separators) map to the exact same cache key.
 #[must_use]
 pub fn cache_file_name(root: &Path, path_style: PathStyle) -> String {
     use std::fmt::Write as _;
     let mut hasher = Sha256::new();
-    hasher.update(match path_style {
-        PathStyle::Native => b"native\0".as_slice(),
-        PathStyle::Posix => b"posix\0".as_slice(),
-    });
-    hasher.update(root.to_string_lossy().as_bytes());
+    let slug = match path_style {
+        PathStyle::Native => {
+            hasher.update(b"native\0".as_slice());
+            let mut slug_source = String::new();
+            for comp in root.components() {
+                let raw = comp.as_os_str();
+                hasher.update(raw.as_encoded_bytes());
+                hasher.update([0_u8]);
+                if !slug_source.is_empty() {
+                    slug_source.push('-');
+                }
+                slug_source.push_str(&raw.to_string_lossy());
+            }
+            root_slug(&slug_source)
+        }
+        PathStyle::Posix => {
+            hasher.update(b"posix\0".as_slice());
+            hasher.update(root.as_os_str().as_encoded_bytes());
+            root_slug(&root.to_string_lossy())
+        }
+    };
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(16);
     for b in &digest[..8] {
         let _ = write!(hex, "{b:02x}");
     }
-    let slug = root_slug(&root.to_string_lossy());
     format!("{slug}-{hex}.{SNAPSHOT_EXTENSION}")
 }
 
@@ -2264,8 +2324,9 @@ impl SnapshotCache {
                 }
             }
         }
-        // Sort oldest first so eviction drops the stalest entries.
-        kept.sort_by_key(|&(_, _, scanned_at)| scanned_at);
+        // Sort oldest first with deterministic path tiebreak so eviction drops
+        // the stalest entries consistently regardless of filesystem order.
+        kept.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)));
         let mut total_bytes: u64 = kept.iter().map(|&(_, b, _)| b).sum();
         let mut count = kept.len();
         for (path, bytes, _) in kept {

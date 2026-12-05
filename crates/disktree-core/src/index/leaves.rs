@@ -811,7 +811,7 @@ impl<'t> LeafCursor<'t> {
             }
 
             if tag & RARE_BIT == 0 {
-                total_files += 1;
+                total_files = total_files.saturating_add(1);
             } else {
                 let ext = block[pos];
                 pos += 1;
@@ -831,9 +831,10 @@ impl<'t> LeafCursor<'t> {
                     files = get_varint_u64(block, &mut pos);
                 }
                 if ext & EXT_DIRS != 0 {
-                    total_dirs += get_varint_u32(block, &mut pos);
+                    total_dirs = total_dirs
+                        .saturating_add(get_varint_u32(block, &mut pos));
                 }
-                total_files += files;
+                total_files = total_files.saturating_add(files);
             }
 
             if tag & EXTRA_BIT != 0 {
@@ -1048,6 +1049,7 @@ pub(super) fn validate_block(
     let mut pos = data_start;
     let mut prev_mod = base_mod;
     let mut prev_extra_idx = 0_u32;
+    let mut required_flags = 0_u8;
 
     for leaf_i in 0..leaf_len {
         if with_skip && leaf_i > 0 && (leaf_i & (SKIP_STRIDE - 1)) == 0 {
@@ -1064,7 +1066,7 @@ pub(super) fn validate_block(
             prev_mod = base_mod;
             prev_extra_idx = 0;
         }
-        let &tag = block.get(pos).ok_or("truncated leaf tag")?;
+        let &tag = block[..data_end].get(pos).ok_or("truncated leaf tag")?;
         pos += 1;
 
         // 1. Size.
@@ -1196,10 +1198,15 @@ pub(super) fn validate_block(
                 .get(pos)
                 .ok_or("truncated leaf rare flags")?;
             pos += 1;
-            if ((ext & EXT_UNREAD_MASK) >> EXT_UNREAD_SHIFT) > 2 {
+            let unread_tag = (ext & EXT_UNREAD_MASK) >> EXT_UNREAD_SHIFT;
+            if unread_tag > 2 {
                 return Err("invalid leaf unread tag");
             }
+            if unread_tag != 0 {
+                required_flags |= BLOCK_HAS_UNREAD;
+            }
             if ext & EXT_CLASS_OVERRIDE != 0 {
+                required_flags |= BLOCK_HAS_CLASS_OVERRIDE;
                 let &cls = block[..data_end]
                     .get(pos)
                     .ok_or("truncated leaf class override")?;
@@ -1212,6 +1219,7 @@ pub(super) fn validate_block(
                 }
             }
             if ext & EXT_INODE != 0 {
+                required_flags |= BLOCK_HAS_INODES;
                 let _dev = try_get_varint_u64(&block[..data_end], &mut pos)?;
                 let _ino = try_get_varint_u64(&block[..data_end], &mut pos)?;
             }
@@ -1225,11 +1233,15 @@ pub(super) fn validate_block(
 
         // 5. Extra (zigzag delta-coded index + 3-bit tag).
         if tag & EXTRA_BIT != 0 {
+            required_flags |= BLOCK_HAS_EXTRA;
             let packed = try_get_varint_u64(&block[..data_end], &mut pos)?;
             if packed >> 35 != 0 {
                 return Err("leaf extra varint exceeds 35 bits");
             }
             let etag = (packed & 0x7) as u32;
+            if etag == Extra::SHARING || etag == Extra::BOTH {
+                required_flags |= BLOCK_HAS_LEAF_SHARING;
+            }
             let zz = (packed >> 3) as u32;
             let delta = (zz >> 1).cast_signed() ^ -((zz & 1).cast_signed());
             let idx = prev_extra_idx
@@ -1242,6 +1254,9 @@ pub(super) fn validate_block(
         }
     }
 
+    if (flags & required_flags) != required_flags {
+        return Err("leaf block header missing required summary flag");
+    }
     if pos != data_end {
         return Err("trailing bytes in packed leaf block");
     }

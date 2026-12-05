@@ -17420,3 +17420,183 @@ fn snapshot_load_refuses_during_active_removal_and_resets_per_tree_state(
     assert!(read(&view, cx, |app| app.accessible_progress.is_none()));
     assert!(read(&view, cx, |app| app.space_baseline.is_none()));
 }
+
+#[gpui_kit::test]
+fn open_snapshot_async_ignores_stale_completion_after_root_change_or_newer_open(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::snapshot::{
+        SnapshotMeta, SnapshotOptions, save_snapshot,
+    };
+
+    cx.update(init);
+    let root_a = fixture();
+    let root_b = fixture();
+    let root_c = fixture();
+    let snap_dir = tempfile::tempdir().expect("tempdir");
+    let snap_b = snap_dir.path().join("b.pwrdisk");
+    let snap_c = snap_dir.path().join("c.pwrdisk");
+    let missing_snap = snap_dir.path().join("does-not-exist.pwrdisk");
+
+    let opts = ScanOptions::default();
+    for (root, path) in [(root_b.path(), &snap_b), (root_c.path(), &snap_c)] {
+        let tree = disktree_core::scan::scan(root, opts.clone()).expect("scan");
+        save_snapshot(
+            &tree,
+            &SnapshotMeta {
+                root: root.to_path_buf(),
+                path_style: PathStyle::Native,
+                options: SnapshotOptions::from(&opts),
+                scanned_at: crate::state::now_seconds() - 60,
+                scan_elapsed_ms: Some(5),
+                unreadable: 0,
+            },
+            path,
+            None,
+        )
+        .expect("save");
+    }
+
+    let (view, cx) = view_over(root_a.path(), cx);
+
+    // 1. Start an async open of `snap_b`, then immediately switch roots to
+    //    `root_c` before background tasks complete. The stale async open must
+    //    NOT clobber `root_c`.
+    update(&view, cx, |app, cx| {
+        app.open_snapshot_async(snap_b.clone(), false, cx);
+        app.set_root_live(root_c.path().to_path_buf(), cx);
+    });
+    cx.run_until_parked();
+    finish_scan(&view, cx);
+
+    assert_eq!(
+        read(&view, cx, |app| app.root_path.clone()),
+        root_c.path().to_path_buf(),
+        "stale open_snapshot_async must not clobber a newer root switch"
+    );
+    assert!(
+        !read(&view, cx, Disktree::is_cached_snapshot),
+        "live scan of root_c must stay live, not overwritten by stale snap_b"
+    );
+
+    // 2. Start an async open of a missing/broken file, then immediately start
+    //    a newer open of `snap_b`. The stale error must not flash after `snap_b`
+    //    succeeds, and `snap_b` must remain installed.
+    update(&view, cx, |app, cx| {
+        app.clear_notice(cx);
+        app.open_snapshot_async(missing_snap.clone(), false, cx);
+        app.open_snapshot_async(snap_b.clone(), false, cx);
+    });
+    cx.run_until_parked();
+
+    assert_eq!(
+        read(&view, cx, |app| app.root_path.clone()),
+        root_b.path().to_path_buf(),
+        "newer open_snapshot_async must win over an earlier one"
+    );
+    assert!(
+        read(&view, cx, |app| app.notice().is_none()),
+        "stale failed open_snapshot_async must not surface an error banner"
+    );
+}
+
+#[gpui_kit::test]
+fn stateful_snapshot_ui_and_mcp_lifecycle_model(cx: &mut TestAppContext) {
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::snapshot::{
+        CachePolicy, SnapshotCache, SnapshotMeta, SnapshotOptions,
+    };
+
+    cx.update(init);
+    let root_a = fixture();
+    let root_b = fixture();
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+
+    // Seed cache for `root_b` using a trailing-slash path spelling.
+    let opts = options();
+    let tree_b =
+        disktree_core::scan::scan(root_b.path(), opts.clone()).expect("scan b");
+    let cache = SnapshotCache::new(cache_dir.path().to_path_buf());
+    let mut root_b_slash = root_b.path().as_os_str().to_os_string();
+    root_b_slash.push(std::path::MAIN_SEPARATOR_STR);
+    let root_b_slash = PathBuf::from(root_b_slash);
+    let meta_b = SnapshotMeta {
+        root: root_b_slash,
+        path_style: PathStyle::Native,
+        options: SnapshotOptions::from(&opts),
+        scanned_at: crate::state::now_seconds() - 180,
+        scan_elapsed_ms: Some(12),
+        unreadable: 0,
+    };
+    let policy = CachePolicy {
+        budget: disktree_core::tree::SpillBudget {
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            max_free_divisor: 1,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    cache
+        .save_for_root(&tree_b, &meta_b, &policy, crate::state::now_seconds())
+        .expect("seed cache with trailing slash");
+
+    let (view, cx) = view_over(root_a.path(), cx);
+    update(&view, cx, |app, _| {
+        app.snapshots_dir = Some(cache_dir.path().to_path_buf());
+        app.cache_snapshots = true;
+    });
+
+    // 1. Switch to `root_b` (without trailing slash) -> must rehydrate cached
+    //    snapshot despite trailing-slash difference!
+    update(&view, cx, |app, cx| {
+        app.set_root(root_b.path().to_path_buf(), cx);
+    });
+    assert!(
+        read(&view, cx, Disktree::is_cached_snapshot),
+        "set_root without trailing slash must rehydrate cache saved with trailing slash"
+    );
+
+    // 2. Toggle Size -> Files -> Size on the mmap-loaded cached snapshot:
+    //    must reorder cleanly in place while staying in cached snapshot mode.
+    update(&view, cx, |app, cx| app.set_mode(1, cx));
+    assert_eq!(
+        read(&view, cx, |app| app.options.metric),
+        disktree_core::tree::Metric::Files
+    );
+    assert!(read(&view, cx, Disktree::is_cached_snapshot));
+    update(&view, cx, |app, cx| app.set_mode(0, cx));
+    assert_eq!(
+        read(&view, cx, |app| app.options.metric),
+        disktree_core::tree::Metric::Bytes
+    );
+    assert!(read(&view, cx, Disktree::is_cached_snapshot));
+
+    // 3. Invalidating the cached snapshot (as removal does) must delete the
+    //    entry even when originally saved with a trailing slash.
+    update(&view, cx, |app, _| app.invalidate_cached_snapshot());
+    assert_eq!(
+        cache.summary().0,
+        0,
+        "invalidate_cached_snapshot must remove cache entry across path spellings"
+    );
+
+    // 4. Switching to Sizes::Allocated (flipping apparent_size) from a cached
+    //    snapshot forces a live rescan and clears cached provenance.
+    cache
+        .save_for_root(&tree_b, &meta_b, &policy, crate::state::now_seconds())
+        .expect("re-seed cache");
+    update(&view, cx, |app, cx| {
+        app.set_root(root_b.path().to_path_buf(), cx);
+    });
+    assert!(read(&view, cx, Disktree::is_cached_snapshot));
+    update(&view, cx, |app, cx| {
+        app.set_sizes(crate::toolbar::Sizes::Allocated, cx);
+    });
+    finish_scan(&view, cx);
+    assert!(
+        !read(&view, cx, Disktree::is_cached_snapshot),
+        "switching to Sizes::Allocated must rescan live and clear snapshot_origin"
+    );
+}

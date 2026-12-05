@@ -288,18 +288,24 @@ impl Disktree {
                     );
                     return;
                 }
-                Self::open_snapshot_async(path, false, cx);
+                this.open_snapshot_async(path, false, cx);
             });
         })
         .detach();
     }
 
     /// Load and validate a snapshot off the UI thread and rehydrate the window.
+    /// Ignores stale completions if another root switch, scan, or newer open
+    /// superseded this request before loading finished.
     pub fn open_snapshot_async(
+        &mut self,
         path: PathBuf,
         cached: bool,
         cx: &Context<'_, Self>,
     ) {
+        let expected_scan_epoch = self.scan_epoch;
+        self.snapshot_open_seq = self.snapshot_open_seq.wrapping_add(1);
+        let open_seq = self.snapshot_open_seq;
         let load_path = path.clone();
         let loaded = cx
             .background_executor()
@@ -307,6 +313,11 @@ impl Disktree {
         cx.spawn(async move |this, cx| {
             let result = loaded.await;
             let _ = this.update(cx, |this, cx| {
+                if this.scan_epoch != expected_scan_epoch
+                    || this.snapshot_open_seq != open_seq
+                {
+                    return;
+                }
                 if this.run.is_some() || this.screen == Screen::Running {
                     this.say(
                         "A removal is running. Wait for it to finish before \
