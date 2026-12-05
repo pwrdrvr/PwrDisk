@@ -7,6 +7,16 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.28.1
+
+- macOS capacity - Keep the Finder-style Available estimate visible as
+  files are written, and refresh it after a removal. Show free space and
+  purgeable storage separately in the disk meter, Usage History, usage
+  reports and agent output.
+- Scan storage - Add an experimental disk spill option to disktree-core
+  and its benchmark tools. It limits writes and falls back to memory
+  when scratch space runs low. Desktop scans keep using memory by default.
+
 ## v0.28.0
 
 - Scan memory - Store large scan trees more compactly while keeping every
