@@ -58,6 +58,9 @@ pub struct Side {
     pub bytes: u64,
     /// Free space this user could write, sampled after the scan.
     pub available: Option<u64>,
+    /// OS available capacity including purgeable storage, when sampled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reclaimable_available: Option<u64>,
 }
 
 /// A folder in both reports.
@@ -244,6 +247,11 @@ fn side(report: &Report, scope: usize) -> Side {
             .volume
             .space_after
             .map(|space| space.available),
+        reclaimable_available: report
+            .header
+            .volume
+            .space_after
+            .and_then(|space| space.reclaimable_available()),
     }
 }
 
@@ -467,6 +475,18 @@ pub fn render(diff: &Diff, limit: usize) -> String {
         let _ = writeln!(
             text,
             "Free space after each scan: {} -> {} ({})",
+            human_bytes(x),
+            human_bytes(y),
+            signed(i128::from(y) - i128::from(x)),
+        );
+    }
+    if let (Some(x), Some(y)) = (
+        diff.before.reclaimable_available,
+        diff.after.reclaimable_available,
+    ) {
+        let _ = writeln!(
+            text,
+            "Available space (incl. purgeable) after each scan: {} -> {} ({})",
             human_bytes(x),
             human_bytes(y),
             signed(i128::from(y) - i128::from(x)),

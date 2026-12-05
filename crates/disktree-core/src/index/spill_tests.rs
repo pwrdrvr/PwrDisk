@@ -285,7 +285,9 @@ fn open_failure_and_missing_dir_fall_back_to_ram() {
     let oracle = build_rich_tree(SpillPolicy::Off, 20);
 
     let budget_open = permissive_budget(0, 64 * 1024 * 1024, true);
-    let failed_open = fault::with(fault::Plan::fail_open(), || {
+    let mut plan = fault::Plan::fail_open();
+    plan.space = Some(ample_space());
+    let failed_open = fault::with(plan, || {
         build_rich_tree(SpillPolicy::Bounded(budget_open), 20)
     });
     assert_eq!(failed_open.spill_stats().bytes_written, 0);
@@ -495,13 +497,25 @@ fn full_two_stage_spill_supports_clone_reorder_absorb_and_treemap() {
     assert_trees_equal(copy.root(), oracle.root());
 
     // Absorbing a spilled tree whole into another build preserves all data.
-    let wrapped_spilled = Tree::build_with_spill(
-        SpillPolicy::Bounded(permissive_budget(1024, 64 * 1024 * 1024, true)),
-        |builder| {
-            let sub = builder.copy_named(tree.root(), "imported");
-            builder.directory("outer", Facts::directory(), None, vec![sub])
-        },
-    );
+    let wrapped_spilled =
+        fault::with(fault::Plan::space(ample_space()), || {
+            Tree::build_with_spill(
+                SpillPolicy::Bounded(permissive_budget(
+                    1024,
+                    64 * 1024 * 1024,
+                    true,
+                )),
+                |builder| {
+                    let sub = builder.copy_named(tree.root(), "imported");
+                    builder.directory(
+                        "outer",
+                        Facts::directory(),
+                        None,
+                        vec![sub],
+                    )
+                },
+            )
+        });
     let wrapped_oracle = Tree::build(|builder| {
         let sub = builder.copy_named(oracle.root(), "imported");
         builder.directory("outer", Facts::directory(), None, vec![sub])

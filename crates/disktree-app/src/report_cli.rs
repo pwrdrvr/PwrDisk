@@ -95,7 +95,7 @@ pub fn report(
     let root = parsed.root;
     let options = parsed.options;
 
-    let started = crate::scan_report::Started::now(&root);
+    let started = crate::scan_report::Started::now_refreshed(&root);
     let clock = started.clock;
     eprintln!(
         "Scanning {} read-only. A whole volume can take minutes.",
@@ -127,7 +127,7 @@ pub fn report(
         &root,
         options,
         &started,
-        &crate::scan_report::Ended::now(&root, &started),
+        &crate::scan_report::Ended::now_refreshed(&root, &started),
         handle.progress.snapshot(),
     );
     let report = usage_report::build(&tree, &capture, threshold);

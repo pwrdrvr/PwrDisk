@@ -710,12 +710,14 @@ PwrDisk; the app does not request elevation or install a privileged helper.
 
 What is different from Linux:
 
-- **Available space** is the macOS headline: its native estimate includes
-  purgeable storage. The footnote separates **free now** from **purgeable**;
-  those purgeable bytes are still occupied until macOS releases them.
-  If the native estimate is unavailable, the headline falls back to **free**.
-  The bar partitions physical capacity: Used + Free equals Total before
-  rounding. On APFS
+- **Available space** is the macOS headline across the disk meter, narrow
+  status bar, Usage History, agent prompts and MCP reports: its native
+  estimate includes purgeable storage. The footnote separates **free now**
+  from **purgeable**; those purgeable bytes are still occupied until macOS
+  releases them. If the native estimate is unavailable, the headline falls
+  back to **free**. The bar partitions physical capacity (with purgeable
+  storage shown as a lighter band at the edge of occupied space): Used + Free
+  equals Total before rounding. On APFS
   this includes every volume sharing the container, plus filesystem
   metadata. The startup meter separately breaks down System + Data and
   other used space (Preboot, Recovery, VM and other container allocation).

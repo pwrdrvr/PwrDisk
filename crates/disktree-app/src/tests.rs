@@ -16459,3 +16459,172 @@ fn the_menu_saves_a_report_of_a_scan_no_chooser_started(
             .is_some_and(|(said, _)| said.contains("already saved"))
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn macos_compact_bar_semantics_and_usage_history_match_finder_available(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::size::human_bytes;
+    use disktree_core::space::{NativeSpace, SpaceInfo};
+    use gpui_kit::AppContext as _;
+
+    cx.update(init);
+    let temp = fixture();
+    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = reports.path().join("usage-reports");
+    let (view, cx) = view_over(temp.path(), cx);
+    let macos_space = SpaceInfo {
+        total: 2_000_000_000_000,
+        free: 36_000_000_000,
+        available: 36_000_000_000,
+        native: Some(NativeSpace {
+            used: Some(1_930_000_000_000),
+            available: Some(155_000_000_000),
+        }),
+    };
+    update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir.clone());
+        app.space = Some(macos_space);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(macos_space);
+        }
+        cx.notify();
+    });
+
+    let avail = human_bytes(155_000_000_000);
+    let free = human_bytes(36_000_000_000);
+    let purge = human_bytes(119_000_000_000);
+
+    // Accessibility summary reports macOS available + purgeable caveat.
+    let summary = update(&view, cx, |app, _| app.accessibility_status());
+    assert!(summary.contains(&format!("{avail} available")), "{summary}");
+    assert!(summary.contains(&format!("{free} free now")), "{summary}");
+    assert!(summary.contains(&format!("{purge} purgeable")), "{summary}");
+
+    // Narrow window hides the side panel and shows the compact space banner
+    // with macOS available + purgeable caveat.
+    cx.simulate_resize(gpui_kit::size(px(640.), px(720.)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("side-panel").is_none(),
+        "narrow window folds the side panel into the compact bar"
+    );
+    let compact_label = read(&view, cx, crate::views::compact_space_for_test);
+    assert!(
+        compact_label.contains(&format!("{avail} available")),
+        "{compact_label}"
+    );
+    assert!(
+        compact_label.contains(&format!("{free} free now")),
+        "{compact_label}"
+    );
+    assert!(
+        compact_label.contains(&format!("{purge} purgeable")),
+        "{compact_label}"
+    );
+
+    // Usage History row reports macOS available + purgeable caveat.
+    cx.dispatch_action(crate::app_menu::SaveUsageReport);
+    cx.run_until_parked();
+    let history = cx.update(|_, cx| {
+        cx.new(|cx| crate::usage_history::UsageHistory::new(Some(dir), cx))
+    });
+    let row_label = history
+        .read_with(cx, |view, _| view.row_capacity_summary_for_test(0))
+        .expect("row summary");
+    assert!(
+        row_label.contains(&format!("{avail} available")),
+        "{row_label}"
+    );
+    assert!(row_label.contains(&format!("{free} free")), "{row_label}");
+    assert!(
+        row_label.contains(&format!("{purge} purgeable")),
+        "{row_label}"
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn fast_cold_start_scan_waits_for_in_flight_space_probe_before_saving_report(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::space::{NativeSpace, SpaceInfo};
+    use disktree_core::usage_report::library;
+
+    cx.update(init);
+    let temp = fixture();
+    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = reports.path().join("usage-reports");
+    let (view, cx) = view_over(temp.path(), cx);
+
+    let raw_only = SpaceInfo {
+        total: 2_000_000_000_000,
+        free: 36_000_000_000,
+        available: 36_000_000_000,
+        native: None,
+    };
+    let with_native = SpaceInfo {
+        native: Some(NativeSpace {
+            used: Some(1_930_000_000_000),
+            available: Some(155_000_000_000),
+        }),
+        ..raw_only
+    };
+
+    // Simulate a fast cold-start scan landing while the initial space probe
+    // is still in flight: auto-save waits rather than freezing raw-only space.
+    let (path, epoch) = update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir.clone());
+        app.space = Some(raw_only);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(raw_only);
+            landed.written = false;
+        }
+        let epoch = app.scan_epoch;
+        app.report_wanted = Some(epoch);
+        app.space_refresh_in_flight = Some(epoch);
+        app.save_pending_report(cx);
+        (app.root_path.clone(), epoch)
+    });
+    cx.run_until_parked();
+    assert!(
+        library::list(&dir).0.is_empty(),
+        "auto-save waits while the cold-start probe is in flight"
+    );
+
+    // Once the background probe finishes, it backfills `ended.space_after`
+    // and flushes the pending report with macOS Available capacity included.
+    update(&view, cx, |app, cx| {
+        app.finish_space_refresh(&path, epoch, Some(with_native), cx);
+    });
+    cx.run_until_parked();
+    let (saved, unreadable) = library::list(&dir);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0]
+            .header
+            .volume
+            .space_after
+            .and_then(|space| space.reclaimable_available()),
+        Some(155_000_000_000)
+    );
+
+    // If a probe completes without native availability, the report still saves.
+    let dir2 = reports.path().join("usage-reports-fallback");
+    update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir2.clone());
+        app.space = Some(raw_only);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(raw_only);
+            landed.written = false;
+        }
+        app.report_wanted = Some(epoch);
+        app.space_refresh_in_flight = Some(epoch);
+        app.save_pending_report(cx);
+        app.finish_space_refresh(&path, epoch, Some(raw_only), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(library::list(&dir2).0.len(), 1);
+}

@@ -11,6 +11,7 @@
 use std::path::{Path, PathBuf};
 
 use disktree_core::size::{human_bytes, human_count};
+use disktree_core::space::SpaceInfo;
 use disktree_core::usage_report::diff::{
     self, Bound, Changed, Diff, OneSided, signed,
 };
@@ -195,6 +196,19 @@ impl UsageHistory {
     #[cfg(test)]
     pub const fn comparison(&self) -> Option<&Comparison> {
         self.comparison.as_ref()
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn row_capacity_summary_for_test(
+        &self,
+        index: usize,
+    ) -> Option<String> {
+        let header = &self.reports.get(index)?.header;
+        let (headline, caveat) = row_capacity(header.volume.space_after);
+        Some(caveat.map_or_else(
+            || headline.clone(),
+            |caveat| format!("{headline} ({caveat})"),
+        ))
     }
 
     fn report(&self, path: Option<&PathBuf>) -> Option<&Saved> {
@@ -569,7 +583,8 @@ impl UsageHistory {
         let is_before = self.before.as_ref() == Some(&report.path);
         let is_after = self.after.as_ref() == Some(&report.path);
         let refusal = self.refusal(report);
-        let free = header.volume.space_after.map(|space| space.available);
+        let (capacity_headline, capacity_caveat) =
+            row_capacity(header.volume.space_after);
         let detail = format!(
             "{} folders from {} \u{00b7} {} sizes{}",
             human_count(header.totals.records),
@@ -609,17 +624,20 @@ impl UsageHistory {
                 .font_weight(FontWeight::BOLD)
                 .child(label)
         };
+        let aria_capacity =
+            header.volume.space_after.map_or_else(String::new, |_| {
+                capacity_caveat.as_ref().map_or_else(
+                    || format!("; {capacity_headline}"),
+                    |caveat| format!("; {capacity_headline} ({caveat})"),
+                )
+            });
         div()
             .id(("history-row", index))
             .debug_selector(move || format!("history-row-{index}"))
             .role(Role::ListItem)
             .aria_label(format!(
-                "Report captured {when}; {detail}; {} listed{}{}{}",
+                "Report captured {when}; {detail}; {} listed{aria_capacity}{}{}",
                 human_bytes(header.totals.bytes),
-                free.map_or_else(String::new, |free| format!(
-                    "; {} free",
-                    human_bytes(free)
-                )),
                 if is_before { "; Before" } else { "" },
                 if is_after { "; After" } else { "" },
             ))
@@ -691,14 +709,55 @@ impl UsageHistory {
                 format!("{} listed", human_bytes(header.totals.bytes)),
                 theme.bright,
             ))
-            .child(lane(
-                free.map_or_else(
-                    || "free unknown".to_owned(),
-                    |free| format!("{} free", human_bytes(free)),
-                ),
+            .child(capacity_lane(
+                capacity_headline,
+                capacity_caveat,
                 theme.secondary,
             ))
     }
+}
+
+/// The capacity headline and optional purgeable caveat for one saved report.
+fn row_capacity(space: Option<SpaceInfo>) -> (String, Option<String>) {
+    let Some(space) = space else {
+        return ("free unknown".to_owned(), None);
+    };
+    let (amount, scope) = widgets::capacity_figure(space);
+    let headline = format!("{} {scope}", human_bytes(amount));
+    let caveat = if cfg!(target_os = "macos") {
+        space
+            .purgeable()
+            .filter(|&bytes| bytes > 0)
+            .map(|purgeable| {
+                format!(
+                    "{} free \u{00b7} \u{2248} {} purgeable",
+                    human_bytes(space.available),
+                    human_bytes(purgeable)
+                )
+            })
+    } else {
+        None
+    };
+    (headline, caveat)
+}
+
+/// Right-aligned capacity column that stacks the purgeable caveat below the
+/// macOS available figure without clipping.
+fn capacity_lane(headline: String, caveat: Option<String>, color: Hsla) -> Div {
+    div()
+        .min_w(size::SHARE_LANE)
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .items_end()
+        .child(div().whitespace_nowrap().text_color(color).child(headline))
+        .children(caveat.map(|note| {
+            div()
+                .text_size(text::CAPTION)
+                .whitespace_nowrap()
+                .text_color(color)
+                .child(note)
+        }))
 }
 
 /// What an empty list says, and how to fill it.
@@ -754,6 +813,8 @@ fn local_time(seconds: i64) -> String {
 pub struct Summary {
     pub free_before: Option<u64>,
     pub free_after: Option<u64>,
+    pub available_before: Option<u64>,
+    pub available_after: Option<u64>,
     pub listed: i128,
     pub unlisted: Option<u64>,
 }
@@ -770,6 +831,8 @@ impl Summary {
         Self {
             free_before: diff.before.available,
             free_after: diff.after.available,
+            available_before: diff.before.reclaimable_available,
+            available_after: diff.after.reclaimable_available,
             listed,
             unlisted: taken
                 .map(|taken| taken - listed)
@@ -968,17 +1031,39 @@ fn compare_body(
 }
 
 fn summary_figures(summary: &Summary, theme: &Theme, cx: &App) -> Div {
+    let available = if cfg!(target_os = "macos") {
+        summary.available_before.zip(summary.available_after)
+    } else {
+        None
+    };
     let free = match (summary.free_before, summary.free_after) {
         (Some(before), Some(after)) => Some((before, after)),
         _ => None,
+    };
+    let free_label = if available.is_some() {
+        "Free now (excl. purgeable)"
+    } else {
+        "Free space after each scan"
     };
     div()
         .flex()
         .flex_wrap()
         .gap(space::XL)
+        .children(available.map(|(before, after)| {
+            widgets::figure(
+                "Available after each scan",
+                format!(
+                    "{} \u{2192} {}",
+                    human_bytes(before),
+                    human_bytes(after)
+                ),
+                theme.bright,
+                cx,
+            )
+        }))
         .children(free.map(|(before, after)| {
             widgets::figure(
-                "Free space after each scan",
+                free_label,
                 format!(
                     "{} \u{2192} {}",
                     human_bytes(before),

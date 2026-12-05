@@ -100,12 +100,28 @@ pub fn agent_prompt_for(
         );
     }
     if let Some(space) = space {
-        let _ = writeln!(
-            prompt,
-            "\nThe volume has {} available of {}.",
-            human_bytes(space.available),
-            human_bytes(space.total),
-        );
+        let (available, _) = space.headline();
+        if cfg!(target_os = "macos")
+            && let Some(purgeable) =
+                space.purgeable().filter(|&bytes| bytes > 0)
+        {
+            let _ = writeln!(
+                prompt,
+                "\nThe volume has {} available ({} free now, \u{2248} {} \
+                 purgeable) of {}.",
+                human_bytes(available),
+                human_bytes(space.display_available()),
+                human_bytes(purgeable),
+                human_bytes(space.total),
+            );
+        } else {
+            let _ = writeln!(
+                prompt,
+                "\nThe volume has {} available of {}.",
+                human_bytes(space.available),
+                human_bytes(space.total),
+            );
+        }
     }
     prompt.push_str(
         "\nPlease remove them for me, carefully:\n\
@@ -552,5 +568,37 @@ mod tests {
         );
         assert!(prompt.contains("git status"));
         assert!(prompt.contains("Do not delete anything else"));
+    }
+
+    #[test]
+    fn macos_prompt_headlines_available_with_purgeable_caveat() {
+        let targets = [target("/Users/me/cache", 1_000_000, true)];
+        let space = SpaceInfo {
+            total: 2_000_000_000_000,
+            free: 36_000_000_000,
+            available: 36_000_000_000,
+            native: Some(crate::space::NativeSpace {
+                used: Some(1_930_000_000_000),
+                available: Some(155_000_000_000),
+            }),
+        };
+        let prompt = agent_prompt(&targets, Path::new("/"), Some(space));
+        if cfg!(target_os = "macos") {
+            let expected_avail = crate::size::human_bytes(155_000_000_000);
+            let expected_free = crate::size::human_bytes(36_000_000_000);
+            let expected_purge = crate::size::human_bytes(119_000_000_000);
+            assert!(
+                prompt.contains(&format!("{expected_avail} available")),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("{expected_free} free now")),
+                "{prompt}"
+            );
+            assert!(
+                prompt.contains(&format!("{expected_purge} purgeable")),
+                "{prompt}"
+            );
+        }
     }
 }

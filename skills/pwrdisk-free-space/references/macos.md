@@ -92,10 +92,11 @@ separately, and do not propose worktrees just to release clone groups.
   it expires. `tmutil listlocalsnapshots /` lists them. Deleting one
   (`tmutil deletelocalsnapshots`) is the user's decision; give the command,
   do not run it.
-- **Available includes purgeable space.** PwrDisk's macOS headline uses the
-  native important-usage estimate; the footnote separates free-now blocks
-  from purgeable storage. Without a valid native estimate it falls back to
-  a free-space headline. Finder Info can retain an older estimate until
+- **Available includes purgeable space.** PwrDisk's macOS headline across the
+  window, Usage History, exported prompts and MCP reports uses the native
+  important-usage estimate; the caveat separates free-now blocks from
+  purgeable storage. Without a valid native estimate it falls back to a
+  free-space headline. Finder Info can retain an older estimate until
   reopened. Raw free-block counters still drive the physical bar, removal
   guards and measured recovery. Availability projections never add already
   purgeable bytes twice. Do not treat a changing estimate as recovery from
