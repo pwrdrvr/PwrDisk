@@ -55,7 +55,7 @@ use crate::sharing::{Allocation, CloneInfo, Estimate, Sharing};
 use crate::tree::{Metric, NodeKind};
 
 /// File extension for PwrDisk compact scan snapshots.
-pub const SNAPSHOT_EXTENSION: &str = "pwrsnap";
+pub const SNAPSHOT_EXTENSION: &str = "pwrdisk";
 
 /// Default maximum total bytes retained in the opt-in scan snapshot cache
 /// (2 GiB, matching `DEFAULT_MAX_WRITE_BYTES`).
@@ -2113,7 +2113,7 @@ impl SnapshotCache {
         found
     }
 
-    /// Count and total bytes of all `.pwrsnap` files currently in the cache.
+    /// Count and total bytes of all `.pwrdisk` files currently in the cache.
     #[must_use]
     pub fn summary(&self) -> (usize, u64) {
         let Ok(entries) = fs::read_dir(&self.dir) else {
@@ -2282,7 +2282,7 @@ impl SnapshotCache {
         }
     }
 
-    /// Delete every cached `.pwrsnap` and temporary `.writing-*.tmp` file in
+    /// Delete every cached `.pwrdisk` and temporary `.writing-*.tmp` file in
     /// this cache directory, leaving any unrelated files untouched.
     pub fn clear(&self) -> io::Result<ClearReport> {
         let entries = match fs::read_dir(&self.dir) {

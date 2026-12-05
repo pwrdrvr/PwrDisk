@@ -602,7 +602,7 @@ fn setup(
                     );
                     let tree = app.tree.clone().context("no fixture tree")?;
                     let snap_path =
-                        Path::new("/Volumes/Fixtures/cached-demo.pwrsnap");
+                        Path::new("/Volumes/Fixtures/cached-demo.pwrdisk");
                     let meta = disktree_core::snapshot::SnapshotMeta {
                         root: app.root_path.clone(),
                         path_style: app.path_style(),

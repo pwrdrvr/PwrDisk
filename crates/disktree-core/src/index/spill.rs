@@ -65,7 +65,7 @@ const SPACE_RECHECK_BYTES: usize = 32 * 1024 * 1024;
 pub(super) const REGION_ALIGN: usize = 64 * 1024;
 
 /// Magic header identifying a PwrDisk compact spill / snapshot container.
-pub(super) const CONTAINER_MAGIC: [u8; 8] = *b"PWRDSNP\0";
+pub(super) const CONTAINER_MAGIC: [u8; 8] = *b"PWRDISK\0";
 
 /// Binary container format version.
 pub(super) const CONTAINER_VERSION: u32 = 1;

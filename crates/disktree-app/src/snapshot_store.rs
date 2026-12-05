@@ -45,7 +45,7 @@ impl Global for Saved {}
 /// session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotOrigin {
-    /// Path of the `.pwrsnap` file backing this tree.
+    /// Path of the `.pwrdisk` file backing this tree.
     pub path: PathBuf,
     /// Unix seconds when the snapshot was originally scanned.
     pub scanned_at: i64,

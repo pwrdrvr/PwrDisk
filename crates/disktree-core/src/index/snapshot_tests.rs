@@ -290,7 +290,7 @@ fn exhaustive_tree_round_trips_losslessly_from_ram_and_spilled() {
     let meta = sample_meta("/Users/tester/workspace");
 
     // 1. Save from an all-in-RAM tree and reload.
-    let path_ram = temp.path().join("from-ram.pwrsnap");
+    let path_ram = temp.path().join("from-ram.pwrdisk");
     let written = save_snapshot(&oracle, &meta, &path_ram, None).expect("save");
     assert!(written > FIXED_HEADER_LEN as u64);
 
@@ -349,7 +349,7 @@ fn exhaustive_tree_round_trips_losslessly_from_ram_and_spilled() {
         t
     });
     assert!(spilled.spill_stats().spilled_bytes() > 0);
-    let path_spilled = temp.path().join("from-spilled.pwrsnap");
+    let path_spilled = temp.path().join("from-spilled.pwrdisk");
     save_snapshot(&spilled, &meta, &path_spilled, None).expect("save spilled");
     let loaded_spilled = load_snapshot(&path_spilled).expect("load spilled");
     assert_nodes_equal(loaded_spilled.tree.root(), oracle.root());
@@ -379,7 +379,7 @@ fn solo_leaf_root_and_custom_order_round_trip() {
             }),
         )
     });
-    let path = temp.path().join("solo.pwrsnap");
+    let path = temp.path().join("solo.pwrdisk");
     let meta = sample_meta("/tmp/single.bin");
     save_snapshot(&solo, &meta, &path, None).expect("save solo");
     let loaded = load_snapshot(&path).expect("load solo");
@@ -393,7 +393,7 @@ fn solo_leaf_root_and_custom_order_round_trip() {
         let f2 = b.leaf("f2", Facts::entry(NodeKind::File, 20), None);
         b.directory("root", Facts::directory(), None, vec![d1, f1, d2, f2])
     });
-    let path2 = temp.path().join("custom.pwrsnap");
+    let path2 = temp.path().join("custom.pwrdisk");
     save_snapshot(&custom, &meta, &path2, None).expect("save custom");
     let loaded2 = load_snapshot(&path2).expect("load custom");
     assert_nodes_equal(loaded2.tree.root(), custom.root());
@@ -440,7 +440,7 @@ fn truncated_and_checksum_corrupted_files_return_clean_io_error() {
     let temp = tempfile::tempdir().expect("tempdir");
     let tree = build_exhaustive_tree(SpillPolicy::Off);
     let meta = sample_meta("/root");
-    let valid_path = temp.path().join("valid.pwrsnap");
+    let valid_path = temp.path().join("valid.pwrdisk");
     save_snapshot(&tree, &meta, &valid_path, None).expect("save");
     let valid = fs::read(&valid_path).expect("read");
 
@@ -457,7 +457,7 @@ fn truncated_and_checksum_corrupted_files_return_clean_io_error() {
         valid.len() / 2,
         valid.len() - 1,
     ] {
-        let err = load_bytes(temp.path(), "trunc.pwrsnap", &valid[..cut])
+        let err = load_bytes(temp.path(), "trunc.pwrdisk", &valid[..cut])
             .expect_err(&format!("expected error for cut={cut}"));
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -475,7 +475,7 @@ fn truncated_and_checksum_corrupted_files_return_clean_io_error() {
     ] {
         let mut bad = valid.clone();
         bad[pos] ^= 0x55;
-        let err = load_bytes(temp.path(), "flip.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "flip.pwrdisk", &bad)
             .expect_err(&format!("expected error for flip at {pos}"));
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -502,7 +502,7 @@ fn truncated_and_checksum_corrupted_files_return_clean_io_error() {
         let mut bad = valid.clone();
         mutate(&mut bad);
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), &format!("{label}.pwrsnap"), &bad)
+        let err = load_bytes(temp.path(), &format!("{label}.pwrdisk"), &bad)
             .expect_err(label);
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -525,7 +525,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
     aggregate(&mut tree, Metric::Bytes);
 
     let meta = sample_meta("/root");
-    let valid_path = temp.path().join("base.pwrsnap");
+    let valid_path = temp.path().join("base.pwrdisk");
     save_snapshot(&tree, &meta, &valid_path, None).expect("save");
     let valid = fs::read(&valid_path).expect("read");
     let hdr = ContainerHeader::decode(&valid).expect("header");
@@ -543,7 +543,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         bad[off] = 0xFF;
         bad[off + 1] = 0xFE;
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-utf8-inline.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-utf8-inline.pwrdisk", &bad)
             .expect_err("invalid UTF-8 in dir_inline must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -555,7 +555,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         let off = sections.dict_str_chunks[0].offset as usize;
         bad[off] = 0xFF;
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-utf8-dict.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-utf8-dict.pwrdisk", &bad)
             .expect_err("invalid UTF-8 in dict_strings must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -568,7 +568,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         let bogus_bytes = (3_u32 << 30) | 0x3E7;
         bad[dir0 + 4..dir0 + 8].copy_from_slice(&bogus_bytes.to_le_bytes());
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-compact-bytes.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-compact-bytes.pwrdisk", &bad)
             .expect_err("out-of-bounds CompactBytes overflow must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -584,7 +584,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         meta_word = (meta_word & !0x3FF) | 1;
         bad[dir1 + 24..dir1 + 28].copy_from_slice(&meta_word.to_le_bytes());
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "cycle.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "cycle.pwrdisk", &bad)
             .expect_err("cyclic directory graph must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -597,7 +597,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         bad[dir1 + 20..dir1 + 24]
             .copy_from_slice(&(0x7FFF_FFFF_u32).to_le_bytes());
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-leaf-loc.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-leaf-loc.pwrdisk", &bad)
             .expect_err("out-of-bounds leaf_loc must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -609,7 +609,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
         // `modified` at bytes 12..16.
         bad[dir0 + 12..dir0 + 16].copy_from_slice(&u32::MAX.to_le_bytes());
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-modified.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-modified.pwrdisk", &bad)
             .expect_err("missing large_modified must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -624,7 +624,7 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
             *b = 0xFF;
         }
         forge_checksums(&mut bad);
-        let err = load_bytes(temp.path(), "bad-leaf-block.pwrsnap", &bad)
+        let err = load_bytes(temp.path(), "bad-leaf-block.pwrdisk", &bad)
             .expect_err("corrupted packed leaf block must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
@@ -716,7 +716,7 @@ proptest! {
         crate::classify::classify(&mut tree);
 
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("prop.pwrsnap");
+        let path = temp.path().join("prop.pwrdisk");
         let mut meta = sample_meta("/root");
         meta.path_style = style;
         meta.options.metric = metric;
@@ -740,7 +740,7 @@ proptest! {
         });
         aggregate(&mut tree, Metric::Bytes);
         let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("base.pwrsnap");
+        let path = temp.path().join("base.pwrdisk");
         save_snapshot(&tree, &sample_meta("/root"), &path, None).expect("save");
         let mut bytes = fs::read(&path).expect("read");
         let cut = bytes.len() * truncate_pct / 100;
@@ -754,7 +754,7 @@ proptest! {
         if forge && bytes.len() >= FIXED_HEADER_LEN {
             forge_checksums(&mut bytes);
         }
-        let fuzzed = temp.path().join("fuzzed.pwrsnap");
+        let fuzzed = temp.path().join("fuzzed.pwrdisk");
         fs::write(&fuzzed, &bytes).expect("write");
         // Must either load a valid traversable tree or return a clean Err.
         if let Ok(loaded) = load_snapshot(&fuzzed) {
@@ -944,7 +944,7 @@ fn save_snapshot_preserves_existing_parent_dir_permissions() {
 
     let tree = build_exhaustive_tree(SpillPolicy::Off);
     let meta = sample_meta("/root");
-    let dest = shared_dir.join("export.pwrsnap");
+    let dest = shared_dir.join("export.pwrdisk");
     save_snapshot(&tree, &meta, &dest, None).expect("save snapshot");
 
     let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode();

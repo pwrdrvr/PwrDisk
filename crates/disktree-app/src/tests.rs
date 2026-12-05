@@ -16641,7 +16641,7 @@ fn cached_snapshot_rehydrates_with_age_indicator_and_mcp_cached_status(
     cx.update(init);
     let temp = fixture();
     let snap_dir = tempfile::tempdir().expect("tempdir");
-    let snap_path = snap_dir.path().join("fixture.pwrsnap");
+    let snap_path = snap_dir.path().join("fixture.pwrdisk");
 
     let (view, cx) = view_over(temp.path(), cx);
     let scanned_at = crate::state::now_seconds() - 7_200;
@@ -16718,7 +16718,7 @@ fn marking_on_cached_snapshot_warns_and_preserves_live_preflight(
     cx.update(init);
     let temp = fixture();
     let snap_dir = tempfile::tempdir().expect("tempdir");
-    let snap_path = snap_dir.path().join("cached.pwrsnap");
+    let snap_path = snap_dir.path().join("cached.pwrdisk");
 
     let (view, cx) = view_over(temp.path(), cx);
     let scanned_at = crate::state::now_seconds() - 10_800;
@@ -16808,7 +16808,7 @@ fn rescan_selected_directory_replaces_cached_snapshot_with_live_scan(
     cx.update(init);
     let temp = fixture();
     let snap_dir = tempfile::tempdir().expect("tempdir");
-    let snap_path = snap_dir.path().join("cached.pwrsnap");
+    let snap_path = snap_dir.path().join("cached.pwrdisk");
 
     let (view, cx) = view_over(temp.path(), cx);
     read(&view, cx, |app| {
@@ -16937,7 +16937,7 @@ fn settings_scan_cache_defaults_off_and_clears_cached_snapshots(
     });
     assert!(!crate::snapshot_store::load(&setting_path).expect("load off"));
 
-    // Clear cached snapshots control removes the `.pwrsnap` file.
+    // Clear cached snapshots control removes the `.pwrdisk` file.
     win.update(|_, cx| {
         view.update(cx, crate::settings::SettingsWindow::clear_snapshot_cache);
     });
@@ -17113,7 +17113,7 @@ fn snapshot_load_refuses_during_active_removal_and_resets_per_tree_state(
     let root_a = fixture();
     let root_b = fixture();
     let snap_dir = tempfile::tempdir().expect("tempdir");
-    let snap_path = snap_dir.path().join("other.pwrsnap");
+    let snap_path = snap_dir.path().join("other.pwrdisk");
 
     let opts = ScanOptions::default();
     let tree_b =
