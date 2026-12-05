@@ -198,7 +198,7 @@ impl UsageHistory {
         self.comparison.as_ref()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos"))]
     pub fn row_capacity_summary_for_test(
         &self,
         index: usize,

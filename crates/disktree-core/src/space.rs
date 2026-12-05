@@ -232,12 +232,15 @@ pub fn refresh_display_space_info(path: &Path) -> io::Result<SpaceInfo> {
 
 /// Drop any cached macOS purgeable estimate for `path`'s volume so the next
 /// refresh asks the OS afresh (for example after an explicit removal).
+#[cfg(target_os = "macos")]
 pub fn invalidate_display_space_cache(path: &Path) {
-    #[cfg(target_os = "macos")]
     crate::macos::invalidate_space_cache(path);
-    #[cfg(not(target_os = "macos"))]
-    let _ = path;
 }
+
+/// Drop any cached macOS purgeable estimate for `path`'s volume; a no-op
+/// off macOS.
+#[cfg(not(target_os = "macos"))]
+pub const fn invalidate_display_space_cache(_path: &Path) {}
 
 fn display_space(path: &Path, refresh: bool) -> io::Result<SpaceInfo> {
     #[cfg(not(target_os = "macos"))]

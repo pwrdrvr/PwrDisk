@@ -1193,7 +1193,7 @@ fn compact_space(app: &Disktree) -> String {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub fn compact_space_for_test(app: &Disktree) -> String {
     compact_space(app)
 }
