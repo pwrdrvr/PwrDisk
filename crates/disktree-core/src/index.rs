@@ -40,6 +40,9 @@ mod leaves;
 mod names;
 mod records;
 mod sharings;
+mod spill;
+#[cfg(test)]
+mod spill_tests;
 
 use compact::{BlockLoc, ChunkedBytes, CompactBytes, CompactTime};
 use leaves::{
@@ -55,6 +58,12 @@ use records::Records;
 #[cfg(test)]
 pub(crate) use records::kept_whole;
 use sharings::{SharingRef, SharingTable, all_shared_summary, is_all_shared};
+use spill::{Buf, SpillPod, SpillState, Stage2Targets, write_zero_pad_pod};
+pub use spill::{
+    DEFAULT_MAX_FREE_DIVISOR, DEFAULT_MAX_WRITE_BYTES, DEFAULT_MIN_FREE_BYTES,
+    DEFAULT_MIN_FREE_PERCENT, DEFAULT_MIN_SPILL_BYTES, SpillBudget,
+    SpillFallback, SpillPolicy, SpillStats,
+};
 
 /// The longest name a tree holds.
 ///
@@ -264,6 +273,21 @@ struct DirSlot {
     /// Bit-packed `dir_len`, `leaf_len`, `unread`, `category`, `reclaim` and
     /// inline `sharing_mode`.
     meta: u32,
+}
+
+const _: () = assert!(size_of::<DirSlot>() == 28);
+
+// SAFETY: `DirSlot` consists of seven `u32`-layout fields (28 bytes total,
+// alignment 4) with zero padding and all bytes initialized.
+#[allow(unsafe_code, reason = "DirSlot is 28 bytes with zero padding")]
+unsafe impl SpillPod for DirSlot {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
 }
 
 const FILES_LO_OVERFLOW: u32 = u16::MAX as u32;
@@ -602,7 +626,7 @@ impl DirSharings {
 /// Everything a tree owns.
 #[derive(Default)]
 struct Store {
-    dirs: Vec<DirSlot>,
+    dirs: Buf<DirSlot>,
     leaves: ChunkedBytes,
     names: NameDict,
     allocations: Records,
@@ -640,12 +664,13 @@ struct Store {
     root_kind: NodeKind,
     /// Inode of a 1-node leaf-root tree, if set.
     root_inode: Option<(u64, NonZeroU64)>,
+    spill: SpillState,
 }
 
 impl Clone for Store {
     fn clone(&self) -> Self {
         let ((dirs, leaves), (names, (allocations, sharings))) = rayon::join(
-            || rayon::join(|| copied(&self.dirs), || self.leaves.clone()),
+            || rayon::join(|| self.dirs.par_clone(), || self.leaves.clone()),
             || {
                 rayon::join(
                     || self.names.clone(),
@@ -679,6 +704,7 @@ impl Clone for Store {
             root: self.root,
             root_kind: self.root_kind,
             root_inode: self.root_inode,
+            spill: self.spill.clone(),
         }
     }
 }
@@ -860,7 +886,7 @@ impl Store {
             self.root_inode = facts.inode;
         }
         let old_parent = self.dirs[dir_idx as usize].parent_class();
-        let slot = &mut self.dirs[dir_idx as usize];
+        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
         slot.bytes = CompactBytes::replace(
             slot.bytes,
             facts.bytes,
@@ -929,7 +955,7 @@ impl Store {
                 let mut buf = Vec::with_capacity(raw.len());
                 encode_block(&recs, new_parent, sorted_flags, &mut buf);
                 let new_loc = self.leaves.replace(slot_copy.leaf_loc, &buf);
-                self.dirs[dir_idx as usize].leaf_loc = new_loc;
+                self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
             }
         }
     }
@@ -1026,7 +1052,8 @@ impl Store {
                 if mode == SHARING_TABLE {
                     self.dir_sharings.set(dir_idx, SharingRef::NONE, dir_count);
                 }
-                self.dirs[dir_idx as usize].set_sharing_mode(SHARING_NONE);
+                self.dirs.make_mut_slice()[dir_idx as usize]
+                    .set_sharing_mode(SHARING_NONE);
             }
             Some(value) => {
                 if is_all_shared(&value, facts.files, facts.bytes) {
@@ -1037,7 +1064,8 @@ impl Store {
                             dir_count,
                         );
                     }
-                    self.dirs[dir_idx as usize].set_sharing_mode(SHARING_ALL);
+                    self.dirs.make_mut_slice()[dir_idx as usize]
+                        .set_sharing_mode(SHARING_ALL);
                     return;
                 }
                 let existing = self.dir_sharings.get(dir_idx);
@@ -1047,7 +1075,8 @@ impl Store {
                     self.sharings.replace(existing, value, facts.bytes)
                 };
                 self.dir_sharings.set(dir_idx, r, dir_count);
-                self.dirs[dir_idx as usize].set_sharing_mode(SHARING_TABLE);
+                self.dirs.make_mut_slice()[dir_idx as usize]
+                    .set_sharing_mode(SHARING_TABLE);
             }
         }
     }
@@ -1122,7 +1151,7 @@ impl Store {
         let mut buf = Vec::new();
         encode_block(&recs, parent, sorted_flags, &mut buf);
         let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
-        self.dirs[dir_idx as usize].leaf_loc = new_loc;
+        self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
     }
 
     /// Clear stored sharing from multiple leaves in one directory in a single
@@ -1191,7 +1220,7 @@ impl Store {
         let mut buf = Vec::with_capacity(old_block.len());
         encode_block(&recs, parent, sorted_flags, &mut buf);
         let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
-        self.dirs[dir_idx as usize].leaf_loc = new_loc;
+        self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
     }
 
     /// Reorder `self.dirs` in place so every subtree's directories are one
@@ -1267,12 +1296,12 @@ impl Store {
         remap_map(&mut self.wide_leaves, &target, reached);
         remap_map(&mut self.custom_order, &target, reached);
         self.dir_sharings.remap_relayout(&target, reached);
-        for slot in &mut self.dirs {
+        for slot in self.dirs.make_mut_slice() {
             if slot.dir_len_raw() > 0 {
                 slot.first_dir = target[slot.first_dir as usize];
             }
         }
-        permute(&mut self.dirs, &mut target, 0);
+        permute(self.dirs.make_mut_slice(), &mut target, 0);
         self.dirs.truncate(reached as usize);
         if self.dirs.capacity() - self.dirs.len() > 64 * 1024 {
             self.dirs.shrink_to_fit();
@@ -2116,7 +2145,8 @@ impl<'t> NodeMut<'t> {
             encode_block(&recs, parent, 0, &mut buf);
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
     }
 
@@ -2402,6 +2432,17 @@ pub struct Builder {
     names: Mutex<NameDict>,
     allocations: Mutex<Records>,
     both: Mutex<Vec<(Allocation, Sharing)>>,
+    spill: SpillPolicy,
+}
+
+impl Builder {
+    fn with_spill(policy: SpillPolicy) -> Self {
+        Self {
+            leaves: Mutex::new(ChunkedBytes::for_policy(&policy)),
+            spill: policy,
+            ..Self::default()
+        }
+    }
 }
 
 impl fmt::Debug for Builder {
@@ -2755,10 +2796,10 @@ impl Builder {
             let mut all = Vec::new();
             if packed.len > 0 {
                 // Unpack into `PendingLeaf`s and delegate.
-                let leaves_guard = lock_mu(&self.leaves);
-                let block = leaves_guard.get(packed.loc);
+                let mut leaves_guard = lock_mu(&self.leaves);
+                let block = leaves_guard.get_maybe_staged(packed.loc);
                 let mut cursor =
-                    LeafCursor::new(block, packed.len, ParentClass::DEFAULT);
+                    LeafCursor::new(&block, packed.len, ParentClass::DEFAULT);
                 while let Some((_, rec)) = cursor.next_leaf() {
                     let (interned, owned) = match rec.name {
                         EncodedName::Dict(id) => {
@@ -3131,7 +3172,15 @@ impl Tree {
     /// let _second = Tree::build(|_| smuggled.take().unwrap());
     /// ```
     pub fn build(build: impl for<'h> FnOnce(&'h Builder) -> Built<'h>) -> Self {
-        let builder = Builder::default();
+        Self::build_with_spill(SpillPolicy::Off, build)
+    }
+
+    /// [`Self::build`] with an explicit [`SpillPolicy`].
+    pub fn build_with_spill(
+        policy: SpillPolicy,
+        build: impl for<'h> FnOnce(&'h Builder) -> Built<'h>,
+    ) -> Self {
+        let builder = Builder::with_spill(policy);
         let root = build(&builder).kind;
         Self::finish(builder, root)
     }
@@ -3140,12 +3189,21 @@ impl Tree {
     pub fn try_build<E>(
         build: impl for<'h> FnOnce(&'h Builder) -> Result<Built<'h>, E>,
     ) -> Result<Self, E> {
-        let builder = Builder::default();
+        Self::try_build_with_spill(SpillPolicy::Off, build)
+    }
+
+    /// [`Self::try_build`] with an explicit [`SpillPolicy`].
+    pub fn try_build_with_spill<E>(
+        policy: SpillPolicy,
+        build: impl for<'h> FnOnce(&'h Builder) -> Result<Built<'h>, E>,
+    ) -> Result<Self, E> {
+        let builder = Builder::with_spill(policy);
         let root = build(&builder)?.kind;
         Ok(Self::finish(builder, root))
     }
 
     fn finish(builder: Builder, root: BuiltKind) -> Self {
+        let mut spill = SpillState::new(builder.spill);
         let mut dir_build = builder
             .dirs
             .into_inner()
@@ -3226,13 +3284,14 @@ impl Tree {
         // memory never overlaps with `relayout`'s target vector.
         names.seal();
         allocations.seal();
+        leaves.finish_stage1(&mut spill);
         leaves.seal();
         #[cfg(target_os = "macos")]
         crate::macos::release_unused_memory();
 
         let pending_sharings = std::mem::take(&mut dir_build.dir_sharings);
         let mut store = Store {
-            dirs: dir_build.dirs,
+            dirs: Buf::from(dir_build.dirs),
             leaves,
             names,
             allocations,
@@ -3252,6 +3311,7 @@ impl Tree {
             root: root_id,
             root_kind,
             root_inode,
+            spill,
         };
         if !pending_sharings.is_empty() {
             let dir_count = store.dirs.len();
@@ -3260,10 +3320,12 @@ impl Tree {
             for (dir_id, sharing) in pending_sharings {
                 let facts = store.dir_facts(dir_id);
                 if is_all_shared(&sharing, facts.files, facts.bytes) {
-                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_ALL);
+                    store.dirs.make_mut_slice()[dir_id as usize]
+                        .set_sharing_mode(SHARING_ALL);
                 } else {
                     let r = store.sharings.push(sharing, facts.bytes);
-                    store.dirs[dir_id as usize].set_sharing_mode(SHARING_TABLE);
+                    store.dirs.make_mut_slice()[dir_id as usize]
+                        .set_sharing_mode(SHARING_TABLE);
                     entries.push((dir_id, r));
                 }
             }
@@ -3307,6 +3369,50 @@ impl Tree {
 
     pub fn storage_bytes(&self) -> StorageBytes {
         self.store.bytes()
+    }
+
+    /// Stage 2 spill: write sealed cold buffers (`dirs`, remaining `leaves`
+    /// tail chunks, `names` chunks + `ids`, and clone allocation tables) once
+    /// sequentially to one unlinked scratch file and map them read-only if
+    /// they fit inside the remaining write budget and free-space floor.
+    pub fn seal_cold_buffers(&mut self) {
+        let total_used = self.store.bytes().used as u64;
+        let Store {
+            dirs,
+            leaves,
+            names,
+            allocations,
+            spill,
+            ..
+        } = &mut self.store;
+        let (dict_strings, dir_inline_strings, dict_ids) =
+            names.stage2_parts_mut();
+        let (shared, clones) = allocations.stage2_parts_mut();
+        spill::seal_stage2(
+            spill,
+            total_used,
+            &mut Stage2Targets {
+                dirs,
+                leaves: leaves.chunks_mut(),
+                dict_strings,
+                dir_inline_strings,
+                dict_ids,
+                shared,
+                clones,
+            },
+        );
+    }
+
+    /// Accounting for ephemeral disk spilling performed on this tree.
+    pub fn spill_stats(&self) -> SpillStats {
+        SpillStats {
+            bytes_written: self.store.spill.bytes_written,
+            names_spilled_bytes: self.store.names.spilled_bytes(),
+            nodes_spilled_bytes: self.store.dirs.spilled_bytes()
+                + self.store.leaves.spilled_bytes(),
+            allocations_spilled_bytes: self.store.allocations.spilled_bytes(),
+            fallback: self.store.spill.fallback,
+        }
     }
 
     /// Stable address of this tree's primary directory buffer, for tests that
@@ -3366,7 +3472,9 @@ impl Tree {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         let dir_count = self.store.dirs.len();
-        for (idx, slot) in self.store.dirs.iter_mut().enumerate() {
+        for (idx, slot) in
+            self.store.dirs.make_mut_slice().iter_mut().enumerate()
+        {
             let word =
                 collector.all_shared[idx >> 6].load(AtomicOrdering::Relaxed);
             let mode = if (word & (1_u64 << (idx & 63))) != 0 {
@@ -3381,18 +3489,18 @@ impl Tree {
             DirSharings::Empty
         } else if entries.len() * 2 >= dir_count && dir_count >= 1024 {
             let mut dense = vec![SharingRef::NONE; dir_count];
+            let dirs = self.store.dirs.make_mut_slice();
             for (dir_idx, r) in entries {
-                self.store.dirs[dir_idx as usize]
-                    .set_sharing_mode(SHARING_TABLE);
+                dirs[dir_idx as usize].set_sharing_mode(SHARING_TABLE);
                 dense[dir_idx as usize] = r;
             }
             DirSharings::Dense(dense)
         } else {
             entries.sort_unstable_by_key(|&(id, _)| id);
             entries.shrink_to_fit();
+            let dirs = self.store.dirs.make_mut_slice();
             for &(dir_idx, _) in &entries {
-                self.store.dirs[dir_idx as usize]
-                    .set_sharing_mode(SHARING_TABLE);
+                dirs[dir_idx as usize].set_sharing_mode(SHARING_TABLE);
             }
             DirSharings::Sparse(entries)
         };
@@ -3489,8 +3597,10 @@ impl Tree {
                 overflows: &overflows,
                 perms: &perms,
             };
-            let (root, region) =
-                dirs.split_first_mut().expect("a tree has a root");
+            let (root, region) = dirs
+                .make_mut_slice()
+                .split_first_mut()
+                .expect("a tree has a root");
             agg_dir(root, 0, region, 1, 0, &ctx);
         }
 
@@ -3512,14 +3622,15 @@ impl Tree {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
         let ov = overflows
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         for (dir_idx, bytes) in ov.bytes {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            let slot = &mut self.store.dirs[dir_idx as usize];
+            let slot = &mut self.store.dirs.make_mut_slice()[dir_idx as usize];
             slot.bytes = CompactBytes::replace(
                 slot.bytes,
                 bytes,
@@ -3528,17 +3639,19 @@ impl Tree {
         }
         for (dir_idx, files) in ov.files {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            self.store.dirs[dir_idx as usize].set_files_raw(FILES_LO_OVERFLOW);
+            self.store.dirs.make_mut_slice()[dir_idx as usize]
+                .set_files_raw(FILES_LO_OVERFLOW);
             self.store.large_files.insert(dir_idx, files);
         }
         for (dir_idx, dirs) in ov.dirs {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            self.store.dirs[dir_idx as usize].set_dirs_raw(DIRS_LO_OVERFLOW);
+            self.store.dirs.make_mut_slice()[dir_idx as usize]
+                .set_dirs_raw(DIRS_LO_OVERFLOW);
             self.store.large_dirs.insert(dir_idx, dirs);
         }
         for (dir_idx, modified) in ov.modified {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            self.store.dirs[dir_idx as usize].modified =
+            self.store.dirs.make_mut_slice()[dir_idx as usize].modified =
                 CompactTime::from_raw(CompactTime::OVERFLOW);
             self.store.large_modified.insert(dir_idx, modified);
         }
@@ -3588,8 +3701,10 @@ impl Tree {
                 updates: &updates,
                 perms: &perms,
             };
-            let (root, region) =
-                dirs.split_first_mut().expect("a tree has a root");
+            let (root, region) = dirs
+                .make_mut_slice()
+                .split_first_mut()
+                .expect("a tree has a root");
             reorder_dir(root, 0, region, 1, 0, &ctx);
         }
         let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
@@ -3609,7 +3724,8 @@ impl Tree {
             let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
         self.store.order = ChildOrder::for_metric(metric);
         self.store.custom_order.clear();
@@ -3671,7 +3787,8 @@ impl Tree {
                 wide_leaves,
                 ..
             } = &mut self.store;
-            let (root, region) = dirs.split_first_mut().expect("root");
+            let (root, region) =
+                dirs.make_mut_slice().split_first_mut().expect("root");
             let dlen = dir_len_of(0, root, wide_dirs) as usize;
             let llen = leaf_len_of(0, root, wide_leaves);
             let (block, rest) = region.split_at_mut(dlen);
@@ -3744,7 +3861,8 @@ impl Tree {
         for (dir_idx, bytes) in repacked {
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
 
         // Bottom-up reclaim guard: clear a directory's reclaim when any child
@@ -3759,7 +3877,8 @@ impl Tree {
                 wide_leaves,
                 ..
             } = &mut self.store;
-            let (root, region) = dirs.split_first_mut().expect("root");
+            let (root, region) =
+                dirs.make_mut_slice().split_first_mut().expect("root");
             clear_protected_reclaim(
                 root,
                 0,
@@ -3778,7 +3897,8 @@ impl Tree {
         for (dir_idx, bytes) in clear_repacks {
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
     }
 
@@ -3905,7 +4025,8 @@ impl Tree {
             encode_block(&recs, parent, 0, &mut buf);
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
         if let Some(pos) = new_positions {
             self.store.custom_order.insert(dir_idx, pos);
@@ -4113,7 +4234,8 @@ impl Tree {
             encode_block(&recs, parent, 0, &mut buf);
             let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
             let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs[dir_idx as usize].leaf_loc = new_loc;
+            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
+                new_loc;
         }
         if let Some(pos) = new_positions {
             self.store.custom_order.insert(dir_idx, pos);
@@ -4121,7 +4243,7 @@ impl Tree {
     }
 
     /// Records in each side table, for measuring what they cost.
-    pub const fn side_records(&self) -> (usize, usize, usize) {
+    pub fn side_records(&self) -> (usize, usize, usize) {
         (
             self.store.allocations.len(),
             self.store.sharings.len(),

@@ -16,6 +16,7 @@ use std::hash::{Hash as _, Hasher as _};
 use rustc_hash::FxHasher;
 
 use super::Facts;
+use super::spill::{Buf, SpillPod, write_zero_pad_pod};
 use crate::sharing::{Allocation, CloneInfo};
 
 /// The tags of [`super::Extra`] that name one of these tables.
@@ -87,6 +88,21 @@ pub(super) struct SharedClone {
     references: u32,
 }
 
+const _: () = assert!(size_of::<SharedClone>() == 16);
+
+// SAFETY: `SharedClone` has fields `(u64, u32, u32)` = 16 bytes with zero
+// padding and all bytes initialized.
+#[allow(unsafe_code, reason = "SharedClone is 16 bytes with zero padding")]
+unsafe impl SpillPod for SharedClone {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
+
 /// A clone with one name whose private blocks are some, or unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct PartialClone {
@@ -95,6 +111,21 @@ pub(super) struct PartialClone {
     private: u64,
     device: u32,
     references: u32,
+}
+
+const _: () = assert!(size_of::<PartialClone>() == 24);
+
+// SAFETY: `PartialClone` has fields `(u64, u64, u32, u32)` = 24 bytes with
+// zero padding and all bytes initialized.
+#[allow(unsafe_code, reason = "PartialClone is 24 bytes with zero padding")]
+unsafe impl SpillPod for PartialClone {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
 }
 
 /// Shared records [`Records::reuse`] remembers while a tree is built:
@@ -323,8 +354,8 @@ const fn clone_of(facts: &Facts, info: CloneInfo) -> Allocation {
 /// Every allocation of a tree, one table for each record.
 #[derive(Default)]
 pub(super) struct Records {
-    shared: Vec<SharedClone>,
-    clones: Vec<PartialClone>,
+    shared: Buf<SharedClone>,
+    clones: Buf<PartialClone>,
     links: Vec<Linked>,
     full: Vec<Allocation>,
     /// Where each shared record is, while the tree is built: files of a
@@ -458,12 +489,12 @@ impl Records {
         }
     }
 
-    pub(super) const fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
     /// Where each table of a store appended to this one will start.
-    pub(super) const fn starts(&self) -> Starts {
+    pub(super) fn starts(&self) -> Starts {
         Starts {
             shared: self.shared.len(),
             clones: self.clones.len(),
@@ -492,7 +523,12 @@ impl Records {
     pub(super) fn par_copy(&self) -> Self {
         use super::copied;
         let ((shared, clones), (links, full)) = rayon::join(
-            || rayon::join(|| copied(&self.shared), || copied(&self.clones)),
+            || {
+                rayon::join(
+                    || self.shared.par_clone(),
+                    || self.clones.par_clone(),
+                )
+            },
             || rayon::join(|| copied(&self.links), || copied(&self.full)),
         );
         Self {
@@ -508,8 +544,18 @@ impl Records {
         }
     }
 
+    pub(super) const fn stage2_parts_mut(
+        &mut self,
+    ) -> (&mut Buf<SharedClone>, &mut Buf<PartialClone>) {
+        (&mut self.shared, &mut self.clones)
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        self.shared.spilled_bytes() + self.clones.spilled_bytes()
+    }
+
     /// Records kept, in all tables.
-    pub(super) const fn len(&self) -> usize {
+    pub(super) fn len(&self) -> usize {
         self.shared.len()
             + self.clones.len()
             + self.links.len()
@@ -517,7 +563,7 @@ impl Records {
     }
 
     /// Bytes the records fill, and bytes the tables have room for.
-    pub(super) const fn bytes(&self) -> (usize, usize) {
+    pub(super) fn bytes(&self) -> (usize, usize) {
         (
             self.shared.len() * size_of::<SharedClone>()
                 + self.clones.len() * size_of::<PartialClone>()

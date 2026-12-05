@@ -669,23 +669,23 @@ fn scan_percentage_is_bounded_and_rejects_incompatible_totals(
         for incompatible in [
             ScanOptions {
                 apparent_size: true,
-                ..allocated
+                ..allocated.clone()
             },
             ScanOptions {
                 one_filesystem: false,
-                ..allocated
+                ..allocated.clone()
             },
             ScanOptions {
                 include_hidden: false,
-                ..allocated
+                ..allocated.clone()
             },
             ScanOptions {
                 follow_links: true,
-                ..allocated
+                ..allocated.clone()
             },
             ScanOptions {
                 max_depth: Some(1),
-                ..allocated
+                ..allocated.clone()
             },
         ] {
             app.options = incompatible;
@@ -5803,7 +5803,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
     };
     let blocks = ScanOptions {
         apparent_size: false,
-        ..changed
+        ..changed.clone()
     };
     // Private weights are a Sizes choice, not a scan option: they come
     // back on the command line too, and under apparent sizes, which have
