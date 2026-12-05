@@ -40,6 +40,9 @@ mod leaves;
 mod names;
 mod records;
 mod sharings;
+pub mod snapshot;
+#[cfg(test)]
+mod snapshot_tests;
 mod spill;
 #[cfg(test)]
 mod spill_tests;
@@ -722,21 +725,6 @@ pub(super) fn copied<T: Copy + Send + Sync>(source: &[T]) -> Vec<T> {
     let mut copy = Vec::with_capacity(source.len());
     copy.par_extend(source.par_iter().copied());
     copy
-}
-
-/// Reserve room in `vec` with ~1.25× growth instead of 2× doubling, cutting
-/// peak allocation headroom on multi-million-directory scans.
-fn reserve_quarter<T>(vec: &mut Vec<T>, additional: usize) {
-    let needed = vec.len() + additional;
-    if needed <= vec.capacity() {
-        return;
-    }
-    let next = if needed < 4096 {
-        needed.next_power_of_two()
-    } else {
-        needed.max(vec.len() + vec.len() / 4)
-    };
-    vec.reserve_exact(next - vec.len());
 }
 
 /// Move directories to their destinations without another directory buffer.
@@ -2411,7 +2399,7 @@ fn recycle_scratch(mut scratch: LeafScratch) {
 /// Build-time directory buffers behind their own mutex.
 #[derive(Default)]
 struct DirBuild {
-    dirs: Vec<DirSlot>,
+    dirs: Buf<DirSlot>,
     dir_allocs: FxHashMap<u32, Extra>,
     dir_sharings: FxHashMap<u32, Sharing>,
     large_bytes: Vec<u64>,
@@ -2829,7 +2817,7 @@ impl Builder {
         } else {
             let mut d = lock_mu(&self.dirs);
             let first = Store::index(d.dirs.len());
-            reserve_quarter(&mut d.dirs, subdirs.len());
+            d.dirs.reserve_quarter(subdirs.len());
             for (offset, child) in subdirs.into_iter().enumerate() {
                 let BuiltKind::Dir(child) = child.kind else {
                     unreachable!()
@@ -2983,7 +2971,7 @@ impl Builder {
         } else {
             let mut d = lock_mu(&self.dirs);
             let first = Store::index(d.dirs.len());
-            reserve_quarter(&mut d.dirs, child_dirs.len());
+            d.dirs.reserve_quarter(child_dirs.len());
             for (offset, child) in child_dirs.into_iter().enumerate() {
                 let child_id = first + offset as u32;
                 Self::commit_dir_metadata(&mut d, child_id, &child);
@@ -3291,7 +3279,7 @@ impl Tree {
 
         let pending_sharings = std::mem::take(&mut dir_build.dir_sharings);
         let mut store = Store {
-            dirs: Buf::from(dir_build.dirs),
+            dirs: dir_build.dirs,
             leaves,
             names,
             allocations,
@@ -3418,6 +3406,25 @@ impl Tree {
             allocations_spilled_bytes: self.store.allocations.spilled_bytes(),
             fallback: self.store.spill.fallback,
         }
+    }
+
+    /// Save this tree atomically to `path` in the unified compact snapshot
+    /// format. See [`snapshot::save_snapshot`].
+    pub fn save_snapshot(
+        &self,
+        meta: &snapshot::SnapshotMeta,
+        path: &std::path::Path,
+        budget: Option<&SpillBudget>,
+    ) -> std::io::Result<u64> {
+        snapshot::save_snapshot(self, meta, path, budget)
+    }
+
+    /// Load and validate a snapshot from `path` via read-only memory mapping.
+    /// See [`snapshot::load_snapshot`].
+    pub fn load_snapshot(
+        path: &std::path::Path,
+    ) -> std::io::Result<snapshot::LoadedSnapshot> {
+        snapshot::load_snapshot(path)
     }
 
     /// Stable address of this tree's primary directory buffer, for tests that

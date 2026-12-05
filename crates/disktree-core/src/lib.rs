@@ -38,6 +38,7 @@ pub mod scan_threads;
 pub mod sharing;
 pub mod size;
 pub mod size_preferences;
+pub use index::snapshot;
 pub mod space;
 #[cfg(test)]
 mod test_clones;

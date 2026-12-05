@@ -485,11 +485,11 @@ pub struct Disktree {
     /// The directory the tree was scanned from.
     pub root_path: PathBuf,
     pub remote: Option<String>,
-    remote_disk: bool,
+    pub(crate) remote_disk: bool,
     pub remote_scan: Option<disktree_core::remote::RemoteScan>,
     pub remote_progress: disktree_core::remote_progress::Progress,
     pub scan_preview: Option<Arc<disktree_core::scan_preview::Preview>>,
-    preview_updated: Option<Instant>,
+    pub(crate) preview_updated: Option<Instant>,
     remote_platform: String,
     pub remote_identity: Option<disktree_core::identity::HostIdentity>,
     pub home: Option<PathBuf>,
@@ -517,6 +517,16 @@ pub struct Disktree {
     /// returned, so a fast cold-start scan waits for it before auto-saving a
     /// Usage History report.
     pub(crate) space_refresh_in_flight: Option<u64>,
+    /// Opt-in per-root scan snapshot cache (off by default).
+    pub cache_snapshots: bool,
+    /// Where the scan-cache choice is remembered; `None` keeps it session-only.
+    pub snapshot_settings_path: Option<PathBuf>,
+    /// OS user cache directory for opt-in scan snapshots (`0700`/`0600`).
+    pub snapshots_dir: Option<PathBuf>,
+    /// Set while the displayed tree comes from a saved or cached snapshot.
+    pub snapshot_origin: Option<crate::snapshot_store::SnapshotOrigin>,
+    /// Whether the staleness warning toast was already shown for this snapshot.
+    pub(crate) cached_mark_warned: bool,
     pub removal_settings_dir: Option<PathBuf>,
     /// The Power Efficiency menu, when open: the row the arrow keys are on,
     /// as an index into [`crate::power::PowerEfficiency::ALL`].
@@ -772,6 +782,7 @@ pub struct Disktree {
     /// Settings › Safety saved: read the policy again before the next
     /// mark is judged.
     _on_safety: gpui_kit::Subscription,
+    _on_snapshot_setting: gpui_kit::Subscription,
     _on_spill: gpui_kit::Subscription,
     /// Moves focus off a control that stopped being drawn (see
     /// [`Disktree::refocus_lost`]). Registered on the first frame, the
@@ -810,7 +821,7 @@ pub struct Disktree {
     /// Whether the directory the panel describes is a checkout, by path.
     /// Finding out is a `stat`, and the panel draws on every frame, so it
     /// is asked again only when the selection or the tree changes.
-    checkout: Option<(PathBuf, bool)>,
+    pub(crate) checkout: Option<(PathBuf, bool)>,
     /// The device the scanned volume is mounted from.
     pub device: Option<String>,
     /// Whether macOS lets this process read everything: asked once, since a
@@ -906,6 +917,12 @@ pub struct Disktree {
     pub agent: Option<crate::agent::AgentLink>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartMode {
+    Choose,
+    Open { fresh: bool },
+}
+
 impl Disktree {
     #[cfg(any(test, all(feature = "screenshots", target_os = "macos")))]
     pub fn new(
@@ -925,7 +942,35 @@ impl Disktree {
         remote_disk: bool,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::build(root_path, options, depth, remote, remote_disk, true, cx)
+        Self::build(
+            root_path,
+            options,
+            depth,
+            remote,
+            remote_disk,
+            StartMode::Open { fresh: false },
+            cx,
+        )
+    }
+
+    /// Open `root_path` bypassing any cached snapshot on launch (`--fresh`).
+    pub fn open_fresh(
+        root_path: PathBuf,
+        options: ScanOptions,
+        depth: u32,
+        remote: Option<String>,
+        remote_disk: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::build(
+            root_path,
+            options,
+            depth,
+            remote,
+            remote_disk,
+            StartMode::Open { fresh: true },
+            cx,
+        )
     }
 
     /// Startup without a scan: discovering roots is not consent to walk one.
@@ -935,7 +980,15 @@ impl Disktree {
         remote: Option<String>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::build(PathBuf::new(), options, depth, remote, false, false, cx)
+        Self::build(
+            PathBuf::new(),
+            options,
+            depth,
+            remote,
+            false,
+            StartMode::Choose,
+            cx,
+        )
     }
 
     fn build(
@@ -944,9 +997,10 @@ impl Disktree {
         depth: u32,
         remote: Option<String>,
         remote_disk: bool,
-        start: bool,
+        mode: StartMode,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let start = !matches!(mode, StartMode::Choose);
         let local = remote.is_none();
         let home = if local { std::env::home_dir() } else { None };
         let space = if local && start {
@@ -968,6 +1022,21 @@ impl Disktree {
         } else {
             crate::recent_roots::settings_path()
         };
+        let snapshot_settings_path = if cfg!(any(test, feature = "screenshots"))
+        {
+            None
+        } else {
+            crate::snapshot_store::settings_path()
+        };
+        let snapshots_dir = if cfg!(any(test, feature = "screenshots")) {
+            None
+        } else {
+            disktree_core::snapshot::default_cache_dir()
+        };
+        let cache_snapshots =
+            snapshot_settings_path.as_deref().is_none_or(|path| {
+                crate::snapshot_store::load(path).unwrap_or(true)
+            });
         let mut tree = Self {
             root_path,
             remote,
@@ -1013,6 +1082,11 @@ impl Disktree {
             report_started: None,
             report_landed: None,
             space_refresh_in_flight: None,
+            cache_snapshots,
+            snapshot_settings_path,
+            snapshots_dir,
+            snapshot_origin: None,
+            cached_mark_warned: false,
             removal_settings_dir: crate::updater::settings_dir(),
             power_menu: None,
             sizes_menu: None,
@@ -1213,6 +1287,11 @@ impl Disktree {
                     cx.notify();
                 },
             ),
+            _on_snapshot_setting: cx
+                .observe_global::<crate::snapshot_store::Saved>(|this, cx| {
+                    this.reload_snapshot_cache_setting();
+                    cx.notify();
+                }),
             _on_spill: cx.observe_global::<crate::spill::Saved>(|this, cx| {
                 this.options.spill =
                     cx.global::<crate::spill::Saved>().0.clone();
@@ -1232,10 +1311,16 @@ impl Disktree {
             tree.file_table = file_table_readable(&tree.root_path);
             disktree_core::removal::prime_mount_points();
         }
-        if start {
-            tree.start_scan(cx);
-        } else {
-            tree.open_volumes(cx);
+        match mode {
+            StartMode::Open { fresh } => {
+                let root = tree.root_path.clone();
+                if !(local && !fresh && tree.try_rehydrate_cached(&root, cx)) {
+                    tree.start_scan(cx);
+                }
+            }
+            StartMode::Choose => {
+                tree.open_volumes(cx);
+            }
         }
         Self::start_space_ticker(cx);
         tree
@@ -1276,10 +1361,20 @@ impl Disktree {
         app
     }
 
-    /// Scan a different root from scratch. Marks are kept; a mark outside
-    /// the new root is shown as kept back, never removed.
+    /// Scan a different root from scratch (rehydrating from the opt-in cache
+    /// first if enabled and a fresh cached snapshot exists). Marks are kept; a
+    /// mark outside the new root is shown as kept back, never removed.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<'_, Self>) {
         // Accepting a new source removes its originating chooser control.
+        self.overlay_return = None;
+        if self.remote.is_none() && self.try_rehydrate_cached(&root, cx) {
+            return;
+        }
+        self.set_root_live(root, cx);
+    }
+
+    /// Scan `root` live from disk, bypassing any cached snapshot.
+    pub fn set_root_live(&mut self, root: PathBuf, cx: &mut Context<'_, Self>) {
         self.overlay_return = None;
         if self.remote.is_some() {
             self.root_path = root;
@@ -1299,14 +1394,32 @@ impl Disktree {
         self.start_scan(cx);
     }
 
+    /// Replace the active tree with a validated snapshot and refresh derived
+    /// panels while keeping `self.scanned_at` set to the snapshot's timestamp.
+    pub(crate) fn replace_tree_from_snapshot(
+        &mut self,
+        tree: Arc<Tree>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        discard(self.tree.replace(tree));
+        self.cache = None;
+        self.scans_done += 1;
+        self.rebuild_insights();
+        self.refresh_shares(cx);
+        self.refresh_legend(cx);
+        self.keep_selection_valid();
+        self.prune_history();
+        self.select_largest(cx);
+    }
+
     /// Go up to `above`, a directory containing the scanned root.
     ///
     /// Memoized: the tree already measured is handed to the walk and reused
     /// where it is reached, so only what is new at the wider level is read,
     /// and the current view stays on screen until the wider tree lands.
     pub fn widen_to(&mut self, above: PathBuf, cx: &mut Context<'_, Self>) {
-        if self.remote.is_some() {
-            self.set_root(above, cx);
+        if self.remote.is_some() || self.snapshot_origin.is_some() {
+            self.set_root_live(above, cx);
             return;
         }
         let Some(tree) = self.tree.clone() else {
@@ -2209,6 +2322,8 @@ impl Disktree {
         self.report_started = None;
         // The tree it was of is discarded below.
         self.report_landed = None;
+        self.snapshot_origin = None;
+        self.cached_mark_warned = false;
         self.progress = ScanSnapshot::default();
         self.scan_error = None;
         self.remote_progress =
@@ -2452,6 +2567,8 @@ impl Disktree {
                     self.path_style(),
                 );
                 discard(self.tree.replace(Arc::new(node)));
+                self.snapshot_origin = None;
+                self.cached_mark_warned = false;
                 self.report_landed();
                 self.scans_done += 1;
                 self.removed.clear();
@@ -2489,6 +2606,7 @@ impl Disktree {
         // After the walk is put away: a report is of a finished scan. A
         // failed one cleared the request above.
         self.save_pending_report(cx);
+        self.maybe_cache_landed_scan(cx);
         cx.notify();
         false
     }
@@ -3313,7 +3431,7 @@ impl Disktree {
 
     /// After the layout changes under a still pointer, its hover is stale
     /// until the pointer moves again.
-    fn forget_hover(&mut self) {
+    pub(crate) fn forget_hover(&mut self) {
         self.clear_hover();
         self.pointer_active = false;
     }
@@ -3546,6 +3664,12 @@ impl Disktree {
                     Status::Neutral,
                     cx,
                 );
+            }
+            if !self.cached_mark_warned
+                && let Some(warning) = self.snapshot_staleness_warning()
+            {
+                self.cached_mark_warned = true;
+                self.say(warning, Status::Warning, cx);
             }
         }
         cx.notify();
@@ -4829,6 +4953,11 @@ impl Disktree {
             invalidate_display_space_cache(&self.root_path);
             // What went stays drawn, as removed, until a scan: a rescan
             // of a whole disk takes minutes and is asked for, never implied.
+            if !removed.is_empty()
+                || self.removal_mode == RemovalMode::OwnerCleanup
+            {
+                self.invalidate_cached_snapshot();
+            }
             if self.removal_mode == RemovalMode::OwnerCleanup {
                 // Owner success does not mean the cache directory vanished.
                 // Partial failure can change it too. A fresh tree is required.

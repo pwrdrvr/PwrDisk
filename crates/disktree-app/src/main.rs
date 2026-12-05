@@ -57,6 +57,7 @@ mod screenshots;
 mod scroll_bar;
 mod semantics;
 mod settings;
+mod snapshot_store;
 mod spill;
 mod state;
 #[cfg(test)]
@@ -94,6 +95,7 @@ struct Args {
     remote_disk: bool,
     check: bool,
     choose_root: bool,
+    fresh: bool,
     options: ScanOptions,
     depth: u32,
     power: Option<power::PowerEfficiency>,
@@ -154,6 +156,8 @@ options:
       --thread-system-cpu-percent N
                         best-effort host CPU budget; 0 disables it (80)
       --metric files    rank by file count instead of bytes
+      --fresh           bypass cached snapshot on launch and run a live scan
+                        (alias: --no-cache)
       --disk-spill      spill cold scan tables to unlinked temporary files
                         (up to 2 GiB; uses system temp unless --spill-dir is given)
       --no-disk-spill   keep all scan tables in RAM (overrides Settings)
@@ -417,6 +421,15 @@ fn run() -> Result<()> {
                                     args.remote.clone(),
                                     cx,
                                 )
+                            } else if args.fresh {
+                                Disktree::open_fresh(
+                                    root_for_app.clone(),
+                                    options.clone(),
+                                    depth,
+                                    args.remote.clone(),
+                                    args.remote_disk,
+                                    cx,
+                                )
                             } else {
                                 Disktree::open(
                                     root_for_app.clone(),
@@ -572,6 +585,7 @@ fn parse_args_with_saved(
             .with_context(|| need.to_owned())
     };
     let mut check = false;
+    let mut fresh = false;
     let mut args = args.peekable();
     let remote = if args.peek().is_some_and(|arg| arg == "ssh") {
         args.next();
@@ -612,6 +626,7 @@ fn parse_args_with_saved(
             "-X" | "--cross-filesystems" => options.one_filesystem = false,
             "-D" | "--disk" => disk = true,
             "--check" => check = true,
+            "--fresh" | "--no-cache" => fresh = true,
             "-d" | "--depth" => {
                 let value = text(args.next(), "--depth needs a number")?;
                 depth = value.parse().context("--depth needs a number")?;
@@ -756,6 +771,7 @@ fn parse_args_with_saved(
             remote_disk: disk,
             check,
             choose_root,
+            fresh,
             power,
             sizes,
             options,
@@ -796,6 +812,7 @@ fn parse_args_with_saved(
         remote_disk: false,
         check,
         choose_root,
+        fresh,
         options,
         depth: depth.clamp(1, 6),
         power,
@@ -1015,6 +1032,17 @@ mod argument_tests {
             &parse_args(arguments(&[])).expect("parses"),
             None
         ));
+    }
+
+    #[test]
+    fn fresh_and_no_cache_flags_bypass_startup_cache() {
+        let default = parse_args(arguments(&[])).expect("default");
+        assert!(!default.fresh);
+        let fresh = parse_args(arguments(&["--fresh"])).expect("--fresh");
+        assert!(fresh.fresh);
+        let no_cache =
+            parse_args(arguments(&["--no-cache"])).expect("--no-cache");
+        assert!(no_cache.fresh);
     }
 
     // APFS rejects these filename bytes; Linux filesystems permit them.

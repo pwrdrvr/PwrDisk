@@ -317,8 +317,15 @@ fn run(
     let view = cx.update(|cx| {
         cx.new(|cx| {
             // No initial scan or window: supply the tree measured above.
-            let mut app =
-                Disktree::build(root, options, 3, None, false, false, cx);
+            let mut app = Disktree::build(
+                root,
+                options,
+                3,
+                None,
+                false,
+                StartMode::Choose,
+                cx,
+            );
             app.close_volumes(cx);
             app.awaiting_root = false;
             app.tree = Some(Arc::new(tree));
