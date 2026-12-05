@@ -1428,6 +1428,7 @@ name = "disktree-core"
 version = "0.28.1"
 dependencies = [
  "chrono",
+ "crc32fast",
  "libc",
  "proptest",
  "rayon",

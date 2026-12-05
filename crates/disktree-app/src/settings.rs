@@ -234,6 +234,15 @@ pub struct SettingsWindow {
     /// opens, whenever Safety is shown and after a pick is saved, never
     /// while drawing, which runs on every frame.
     pub safety: Result<crate::safety::Policy, String>,
+    /// Where the scan-cache preference is saved (`None` in tests unless
+    /// explicitly configured).
+    pub snapshot_settings_path: Option<PathBuf>,
+    /// Where cached scan snapshots live (`None` in tests unless configured).
+    pub snapshots_dir: Option<PathBuf>,
+    /// Whether per-root scan snapshot caching is enabled (on by default).
+    pub cache_snapshots: bool,
+    /// `(count, total_bytes)` of cached snapshots currently on disk.
+    pub cache_summary: (usize, u64),
     /// The saved disk-spill choice, as General shows it: read when the window
     /// opens, whenever General is shown and after a pick is saved, never
     /// while drawing.
@@ -263,6 +272,25 @@ impl SettingsWindow {
     pub fn new(pane: Pane, cx: &Context<'_, Self>) -> Self {
         let installed = updater::installed_version();
         let updates_dir = updater::settings_dir();
+        let snapshot_settings_path = if cfg!(any(test, feature = "screenshots"))
+        {
+            None
+        } else {
+            crate::snapshot_store::settings_path()
+        };
+        let snapshots_dir = if cfg!(any(test, feature = "screenshots")) {
+            None
+        } else {
+            disktree_core::snapshot::default_cache_dir()
+        };
+        let cache_snapshots =
+            snapshot_settings_path.as_deref().is_none_or(|path| {
+                crate::snapshot_store::load(path).unwrap_or(true)
+            });
+        let cache_summary = snapshots_dir.as_deref().map_or((0, 0), |dir| {
+            disktree_core::snapshot::SnapshotCache::new(dir.to_path_buf())
+                .summary()
+        });
         // Screenshot runs and headless tests must never read the operator's
         // saved spill preference or leak a scratch folder path.
         let spill_reload_enabled = !cfg!(any(test, feature = "screenshots"));
@@ -276,6 +304,10 @@ impl SettingsWindow {
             pane,
             updates_row: updater::selection().resolve(&installed).index(),
             safety: crate::safety::load_policy(updates_dir.as_deref()),
+            snapshot_settings_path,
+            snapshots_dir,
+            cache_snapshots,
+            cache_summary,
             spill,
             spill_dir_available,
             spill_session_only: false,
@@ -311,6 +343,9 @@ impl SettingsWindow {
             } else {
                 self.spill_dir_available = Self::probe_spill_dir(&self.spill);
             }
+        }
+        if pane == Pane::General {
+            self.refresh_snapshot_cache();
         }
         cx.notify();
     }
@@ -697,6 +732,66 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    pub fn refresh_snapshot_cache(&mut self) {
+        self.cache_snapshots =
+            self.snapshot_settings_path.as_deref().is_none_or(|path| {
+                crate::snapshot_store::load(path).unwrap_or(true)
+            });
+        self.cache_summary =
+            self.snapshots_dir.as_deref().map_or((0, 0), |dir| {
+                disktree_core::snapshot::SnapshotCache::new(dir.to_path_buf())
+                    .summary()
+            });
+    }
+
+    pub fn set_cache_snapshots(
+        &mut self,
+        on: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.cache_snapshots = on;
+        self.note = self
+            .snapshot_settings_path
+            .as_deref()
+            .and_then(|path| crate::snapshot_store::save(path, on).err())
+            .map(|error| {
+                format!("Scan snapshot caching could not be saved: {error}")
+            });
+        cx.set_global(crate::snapshot_store::Saved);
+        cx.notify();
+    }
+
+    pub fn clear_snapshot_cache(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(dir) = self.snapshots_dir.clone() else {
+            self.cache_summary = (0, 0);
+            self.note =
+                Some("No snapshot cache folder is configured.".to_owned());
+            cx.notify();
+            return;
+        };
+        let cache = disktree_core::snapshot::SnapshotCache::new(dir);
+        match cache.clear() {
+            Ok(report) => {
+                self.cache_summary = cache.summary();
+                self.note = Some(if report.removed_files == 0 {
+                    "No cached snapshots to clear.".to_owned()
+                } else {
+                    format!(
+                        "Cleared {} cached snapshot{} ({}).",
+                        report.removed_files,
+                        if report.removed_files == 1 { "" } else { "s" },
+                        sizes::human_bytes(report.removed_bytes),
+                    )
+                });
+            }
+            Err(error) => {
+                self.note =
+                    Some(format!("Could not clear cached snapshots: {error}"));
+            }
+        }
+        cx.notify();
+    }
+
     /// Save the disk-spill mode for subsequent scans; a failed save is
     /// session-only.
     pub fn pick_disk_spill(
@@ -772,7 +867,6 @@ impl SettingsWindow {
         })
         .detach();
     }
-
     fn general(
         &self,
         theme: &Theme,
@@ -808,6 +902,47 @@ impl SettingsWindow {
         } else {
             "Platform default on Windows and Linux: Binary."
         };
+        let cache_entity = cx.entity().downgrade();
+        let cache_toggle = div()
+            .debug_selector(|| "snapshot-cache-toggle".into())
+            .child(button_group(
+                "snapshot-cache-toggle",
+                vec![
+                    ChoiceItem::new("off", "Off"),
+                    ChoiceItem::new("on", "On"),
+                ],
+                Some(usize::from(self.cache_snapshots)),
+                move |index, window, cx| {
+                    let _ = cache_entity.update(cx, |this, cx| {
+                        this.set_cache_snapshots(index == 1, cx);
+                        window.focus(&this.focus, cx);
+                    });
+                },
+                window,
+                cx,
+            ));
+        let (cached_count, cached_bytes) = self.cache_summary;
+        let cache_status = if cached_count == 0 {
+            "No cached snapshots on disk.".to_owned()
+        } else {
+            format!(
+                "{cached_count} cached snapshot{} ({}) under OS cache directory.",
+                if cached_count == 1 { "" } else { "s" },
+                sizes::human_bytes(cached_bytes),
+            )
+        };
+        let clear_btn = button(
+            "clear-snapshot-cache",
+            "Clear cached snapshots",
+            ButtonVariant::Outline,
+            cx,
+        )
+        .debug_selector(|| "clear-snapshot-cache".into())
+        .semantic_disabled(cached_count == 0)
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.clear_snapshot_cache(cx);
+            window.focus(&this.focus, cx);
+        }));
         let spill_current = &self.spill;
         let spill_picked = spill_current.as_ref().ok().and_then(|settings| {
             crate::spill::SpillMode::ALL
@@ -944,6 +1079,32 @@ impl SettingsWindow {
                                 "Binary: 1 KiB = 1,024 bytes; MiB, GiB, TiB."
                                     .to_owned(),
                             ),
+                        ],
+                        theme,
+                    )),
+            )
+            .child(
+                card("Scan cache", None, theme)
+                    .child(field(
+                        "Cache scan snapshots",
+                        Some(
+                            "On by default. Caches compact read-only mmap \
+                             snapshots in your OS cache folder for faster \
+                             startup, respecting free-space and retention \
+                             limits.",
+                        ),
+                        vec![cache_toggle.into_any_element()],
+                        theme,
+                    ))
+                    .child(field(
+                        "Cached snapshots",
+                        Some(
+                            "Excluded from Time Machine / APFS snapshots on \
+                             macOS.",
+                        ),
+                        vec![
+                            value_text(cache_status),
+                            clear_btn.into_any_element(),
                         ],
                         theme,
                     )),

@@ -12,8 +12,10 @@ use std::num::NonZeroU64;
 
 use super::compact::{
     get_varint_u32, get_varint_u64, put_varint_u32, put_varint_u64,
+    try_get_varint_u32, try_get_varint_u64,
 };
 use super::names::{LeafName, NameDict};
+use super::records;
 use super::{Extra, Facts, MAX_NAME_BYTES, Unread};
 use crate::classify::{Category, Reclaim};
 use crate::tree::NodeKind;
@@ -809,7 +811,7 @@ impl<'t> LeafCursor<'t> {
             }
 
             if tag & RARE_BIT == 0 {
-                total_files += 1;
+                total_files = total_files.saturating_add(1);
             } else {
                 let ext = block[pos];
                 pos += 1;
@@ -829,9 +831,10 @@ impl<'t> LeafCursor<'t> {
                     files = get_varint_u64(block, &mut pos);
                 }
                 if ext & EXT_DIRS != 0 {
-                    total_dirs += get_varint_u32(block, &mut pos);
+                    total_dirs = total_dirs
+                        .saturating_add(get_varint_u32(block, &mut pos));
                 }
-                total_files += files;
+                total_files = total_files.saturating_add(files);
             }
 
             if tag & EXTRA_BIT != 0 {
@@ -949,6 +952,315 @@ const fn pack_class(category: Category, reclaim: Option<Reclaim>) -> u8 {
 
 const fn unpack_class(byte: u8) -> (Category, Option<Reclaim>) {
     (decode_category(byte & 0x0F), decode_reclaim(byte >> 4))
+}
+
+/// Table lengths used to validate `Extra` references during snapshot load.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ExtraBounds {
+    pub(super) shared: usize,
+    pub(super) clones: usize,
+    pub(super) links: usize,
+    pub(super) full: usize,
+    pub(super) both: usize,
+}
+
+impl ExtraBounds {
+    pub(super) const fn validate_raw(
+        self,
+        raw: u32,
+    ) -> Result<(), &'static str> {
+        if raw == 0 {
+            return Ok(());
+        }
+        let tag = raw >> Extra::SHIFT;
+        let idx = (raw & ((1 << Extra::SHIFT) - 1)) as usize;
+        self.validate_tag_index(tag, idx)
+    }
+
+    pub(super) const fn validate_tag_index(
+        self,
+        tag: u32,
+        idx: usize,
+    ) -> Result<(), &'static str> {
+        if idx >= (1 << Extra::SHIFT) {
+            return Err("extra index exceeds 29-bit limit");
+        }
+        let limit = match tag {
+            records::SHARED => self.shared,
+            records::CLONE => self.clones,
+            records::LINK => self.links,
+            records::FULL => self.full,
+            Extra::SHARING | Extra::BOTH => self.both,
+            _ => return Err("invalid extra tag"),
+        };
+        if idx < limit {
+            Ok(())
+        } else {
+            Err("extra index out of bounds")
+        }
+    }
+}
+
+/// Fully validate one packed leaf block from an untrusted snapshot file so
+/// subsequent `LeafCursor` / `sum_totals` / `get_at` calls can never panic or
+/// expose invalid UTF-8.
+pub(super) fn validate_block(
+    block: &[u8],
+    leaf_len: u32,
+    dict_len: usize,
+    extra_bounds: ExtraBounds,
+) -> Result<(), &'static str> {
+    if leaf_len == 0 {
+        return Ok(());
+    }
+    if block.is_empty() {
+        return Err("non-empty leaf directory has empty block");
+    }
+    let flags = block[0];
+    let (base_mod, data_start) = if flags & BLOCK_HAS_BASE_MOD != 0 {
+        if block.len() < 5 {
+            return Err("truncated leaf block header");
+        }
+        let base = u32::from_le_bytes(
+            block[1..5].try_into().map_err(|_| "truncated base_mod")?,
+        );
+        (i64::from(base), 5usize)
+    } else {
+        (0_i64, 1usize)
+    };
+
+    let with_skip = leaf_len > SKIP_STRIDE;
+    let num_checkpoints = if with_skip {
+        ((leaf_len - 1) / SKIP_STRIDE) as usize
+    } else {
+        0
+    };
+    let skip_bytes = num_checkpoints
+        .checked_mul(4)
+        .ok_or("skip table size overflow")?;
+    if data_start
+        .checked_add(skip_bytes)
+        .is_none_or(|min_len| min_len > block.len())
+    {
+        return Err("leaf block too short for skip table");
+    }
+    let data_end = block.len() - skip_bytes;
+
+    let mut pos = data_start;
+    let mut prev_mod = base_mod;
+    let mut prev_extra_idx = 0_u32;
+    let mut required_flags = 0_u8;
+
+    for leaf_i in 0..leaf_len {
+        if with_skip && leaf_i > 0 && (leaf_i & (SKIP_STRIDE - 1)) == 0 {
+            let cp_idx = (leaf_i / SKIP_STRIDE - 1) as usize;
+            let cp_off = data_end + cp_idx * 4;
+            let expected_pos = u32::from_le_bytes(
+                block[cp_off..cp_off + 4]
+                    .try_into()
+                    .map_err(|_| "truncated skip checkpoint")?,
+            ) as usize;
+            if expected_pos != pos {
+                return Err("leaf block skip checkpoint mismatch");
+            }
+            prev_mod = base_mod;
+            prev_extra_idx = 0;
+        }
+        let &tag = block[..data_end].get(pos).ok_or("truncated leaf tag")?;
+        pos += 1;
+
+        // 1. Size.
+        match tag & SIZE_MASK {
+            SIZE_ZERO | SIZE_4K_ONE => {}
+            SIZE_4K_U8 => {
+                if pos >= data_end {
+                    return Err("truncated 4k leaf size");
+                }
+                pos += 1;
+            }
+            _ => {
+                let _ = try_get_varint_u64(&block[..data_end], &mut pos)?;
+            }
+        }
+
+        // 2. Modified.
+        let modified = match tag & MOD_MASK {
+            MOD_SAME => prev_mod,
+            MOD_I8 => {
+                let &b = block[..data_end]
+                    .get(pos)
+                    .ok_or("truncated i8 modified delta")?;
+                pos += 1;
+                prev_mod
+                    .checked_add(i64::from(b.cast_signed()))
+                    .ok_or("modified i8 delta overflow")?
+            }
+            MOD_I16 => {
+                let slice = block[..data_end]
+                    .get(pos..pos + 2)
+                    .ok_or("truncated i16 modified delta")?;
+                pos += 2;
+                let d = i16::from_le_bytes([slice[0], slice[1]]);
+                prev_mod
+                    .checked_add(i64::from(d))
+                    .ok_or("modified i16 delta overflow")?
+            }
+            _ => {
+                let slice = block[..data_end]
+                    .get(pos..pos + 4)
+                    .ok_or("truncated u32 modified timestamp")?;
+                pos += 4;
+                let raw = u32::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3],
+                ]);
+                if raw == u32::MAX {
+                    let full = block[..data_end]
+                        .get(pos..pos + 8)
+                        .ok_or("truncated i64 modified timestamp")?;
+                    pos += 8;
+                    i64::from_le_bytes(
+                        full.try_into().map_err(|_| "truncated i64")?,
+                    )
+                } else {
+                    i64::from(raw)
+                }
+            }
+        };
+        if modified != 0 {
+            prev_mod = modified;
+        }
+
+        // 3. Name.
+        match tag & NAME_MASK {
+            NAME_DICT_U16 => {
+                let slice = block[..data_end]
+                    .get(pos..pos + 2)
+                    .ok_or("truncated u16 dict id")?;
+                pos += 2;
+                let id = usize::from(u16::from_le_bytes([slice[0], slice[1]]));
+                if id >= dict_len {
+                    return Err("leaf u16 dict id out of bounds");
+                }
+            }
+            NAME_DICT_U24 => {
+                let slice = block[..data_end]
+                    .get(pos..pos + 3)
+                    .ok_or("truncated u24 dict id")?;
+                pos += 3;
+                let id = u32::from_le_bytes([slice[0], slice[1], slice[2], 0])
+                    as usize;
+                if id >= dict_len {
+                    return Err("leaf u24 dict id out of bounds");
+                }
+            }
+            NAME_INLINE => {
+                let &first = block[..data_end]
+                    .get(pos)
+                    .ok_or("truncated inline leaf name length")?;
+                pos += 1;
+                let len = if first < 255 {
+                    first as usize
+                } else {
+                    let slice = block[..data_end]
+                        .get(pos..pos + 2)
+                        .ok_or("truncated extended inline leaf name length")?;
+                    pos += 2;
+                    usize::from(u16::from_le_bytes([slice[0], slice[1]]))
+                };
+                if len > MAX_NAME_BYTES {
+                    return Err("inline leaf name exceeds MAX_NAME_BYTES");
+                }
+                let text_bytes = block[..data_end]
+                    .get(pos..pos + len)
+                    .ok_or("truncated inline leaf name bytes")?;
+                if std::str::from_utf8(text_bytes).is_err() {
+                    return Err("invalid UTF-8 in inline leaf name");
+                }
+                pos += len;
+            }
+            _ => {
+                let slice = block[..data_end]
+                    .get(pos..pos + 4)
+                    .ok_or("truncated u32 dict id")?;
+                pos += 4;
+                let id = u32::from_le_bytes([
+                    slice[0], slice[1], slice[2], slice[3],
+                ]) as usize;
+                if id >= dict_len {
+                    return Err("leaf u32 dict id out of bounds");
+                }
+            }
+        }
+
+        // 4. Rare flags.
+        if tag & RARE_BIT != 0 {
+            let &ext = block[..data_end]
+                .get(pos)
+                .ok_or("truncated leaf rare flags")?;
+            pos += 1;
+            let unread_tag = (ext & EXT_UNREAD_MASK) >> EXT_UNREAD_SHIFT;
+            if unread_tag > 2 {
+                return Err("invalid leaf unread tag");
+            }
+            if unread_tag != 0 {
+                required_flags |= BLOCK_HAS_UNREAD;
+            }
+            if ext & EXT_CLASS_OVERRIDE != 0 {
+                required_flags |= BLOCK_HAS_CLASS_OVERRIDE;
+                let &cls = block[..data_end]
+                    .get(pos)
+                    .ok_or("truncated leaf class override")?;
+                pos += 1;
+                if (cls & 0x0F) > 14 {
+                    return Err("invalid leaf category tag");
+                }
+                if (cls >> 4) > 7 {
+                    return Err("invalid leaf reclaim tag");
+                }
+            }
+            if ext & EXT_INODE != 0 {
+                required_flags |= BLOCK_HAS_INODES;
+                let _dev = try_get_varint_u64(&block[..data_end], &mut pos)?;
+                let _ino = try_get_varint_u64(&block[..data_end], &mut pos)?;
+            }
+            if ext & EXT_FILES != 0 {
+                let _files = try_get_varint_u64(&block[..data_end], &mut pos)?;
+            }
+            if ext & EXT_DIRS != 0 {
+                let _dirs = try_get_varint_u32(&block[..data_end], &mut pos)?;
+            }
+        }
+
+        // 5. Extra (zigzag delta-coded index + 3-bit tag).
+        if tag & EXTRA_BIT != 0 {
+            required_flags |= BLOCK_HAS_EXTRA;
+            let packed = try_get_varint_u64(&block[..data_end], &mut pos)?;
+            if packed >> 35 != 0 {
+                return Err("leaf extra varint exceeds 35 bits");
+            }
+            let etag = (packed & 0x7) as u32;
+            if etag == Extra::SHARING || etag == Extra::BOTH {
+                required_flags |= BLOCK_HAS_LEAF_SHARING;
+            }
+            let zz = (packed >> 3) as u32;
+            let delta = (zz >> 1).cast_signed() ^ -((zz & 1).cast_signed());
+            let idx = prev_extra_idx
+                .cast_signed()
+                .checked_add(delta)
+                .ok_or("leaf extra delta overflow")?
+                .cast_unsigned();
+            extra_bounds.validate_tag_index(etag, idx as usize)?;
+            prev_extra_idx = idx;
+        }
+    }
+
+    if (flags & required_flags) != required_flags {
+        return Err("leaf block header missing required summary flag");
+    }
+    if pos != data_end {
+        return Err("trailing bytes in packed leaf block");
+    }
+    Ok(())
 }
 
 #[cfg(test)]

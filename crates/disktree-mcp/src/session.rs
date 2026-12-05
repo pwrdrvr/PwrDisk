@@ -2096,15 +2096,28 @@ impl Session {
         }
         match &self.window {
             Some(state) => {
-                let tree = match &state.tree {
-                    Some(tree) => format!(
-                        " ({} \u{00b7} {} files \u{00b7} scanned {} \u{00b7} {})",
-                        human_bytes(tree.bytes),
-                        human_count(tree.files),
-                        age(now(), tree.scanned_at),
-                        scan_context(tree),
-                    ),
-                    None => String::new(),
+                let (tree, cached_notice) = match &state.tree {
+                    Some(tree) => {
+                        let source = if tree.cached {
+                            "cached snapshot"
+                        } else {
+                            "live scan"
+                        };
+                        let summary = format!(
+                            " ({} \u{00b7} {} files \u{00b7} {source} \u{00b7} scanned {} \u{00b7} {})",
+                            human_bytes(tree.bytes),
+                            human_count(tree.files),
+                            age(now(), tree.scanned_at),
+                            scan_context(tree),
+                        );
+                        let notice = if tree.cached {
+                            "Cached snapshot: figures may be stale; call pwrdisk_scan for a live scan. Removal preflight still re-verifies targets on disk.\n"
+                        } else {
+                            ""
+                        };
+                        (summary, notice)
+                    }
+                    None => (String::new(), ""),
                 };
                 let awaiting = state
                     .awaiting_approval
@@ -2113,7 +2126,7 @@ impl Session {
                     .unwrap_or_default();
                 format!(
                     "Window: open on {}{tree}, {} screen{}{} (PwrDisk {}). Its tree is \
-                     what pwrdisk_ls and pwrdisk_find read.\n{awaiting}{}{}",
+                     what pwrdisk_ls and pwrdisk_find read.\n{cached_notice}{awaiting}{}{}",
                     self.show(&state.root),
                     state.screen,
                     if state.scanning { ", scanning" } else { "" },
@@ -3155,6 +3168,7 @@ impl ScanFacts {
                 unreadable: scan.unreadable,
                 apparent_size: scan.options.apparent_size,
                 include_hidden: scan.options.include_hidden,
+                cached: false,
             },
             space: scan.space.map(|space| Space {
                 total: space.total,
@@ -4942,6 +4956,7 @@ mod tests {
                     unreadable: self.unreadable,
                     apparent_size: self.options.apparent_size,
                     include_hidden: self.options.include_hidden,
+                    cached: false,
                 }),
                 insights: vec![Insight {
                     path: self.root.join(".cache"),
@@ -6820,5 +6835,57 @@ mod tests {
         assert!(window.asked().is_empty());
         assert!(window.marks().is_empty());
         assert_eq!(session.marks().len(), 1);
+    }
+
+    #[test]
+    fn status_reports_cached_snapshot_vs_live_scan() {
+        let mut session = Session::standalone();
+        session.window = Some(State {
+            version: VERSION,
+            app_version: "0.28.0".into(),
+            root: PathBuf::from("/tmp/root"),
+            current: PathBuf::from("/tmp/root"),
+            screen: "explore".into(),
+            scanning: false,
+            scanned: true,
+            marks: vec![],
+            estimate: None,
+            space: None,
+            removal: None,
+            removal_operation: None,
+            awaiting_approval: None,
+            removals: None,
+            tree: Some(TreeSummary {
+                bytes: 1_000_000,
+                files: 42,
+                dirs: 5,
+                scanned_at: now() - 7200,
+                elapsed_ms: 500,
+                unreadable: 0,
+                apparent_size: false,
+                include_hidden: true,
+                cached: true,
+            }),
+            insights: vec![],
+            remote: None,
+        });
+        let cached_status = session.status();
+        assert!(cached_status.contains("cached snapshot"), "{cached_status}");
+        assert!(
+            cached_status.contains("Cached snapshot: figures may be stale"),
+            "{cached_status}"
+        );
+
+        session
+            .window
+            .as_mut()
+            .unwrap()
+            .tree
+            .as_mut()
+            .unwrap()
+            .cached = false;
+        let live_status = session.status();
+        assert!(live_status.contains("live scan"), "{live_status}");
+        assert!(!live_status.contains("Cached snapshot:"), "{live_status}");
     }
 }

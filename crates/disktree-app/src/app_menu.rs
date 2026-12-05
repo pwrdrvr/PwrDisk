@@ -49,6 +49,10 @@ mod menu_actions {
             Rescan,
             /// Save a usage report of the scan on screen.
             SaveUsageReport,
+            /// Save a compact reloadable scan snapshot of the tree on screen.
+            SaveSnapshot,
+            /// Open a saved scan snapshot via read-only memory mapping.
+            OpenSnapshot,
             /// Choose a directory to scan.
             OpenFolder,
             /// The local and SSH source chooser.
@@ -212,9 +216,11 @@ pub fn install(cx: &mut App) {
 /// Actions the main window answers. Chosen while another PwrDisk window is
 /// in front, each brings the main window forward and dispatches there, so
 /// File › Rescan from the Logs window still rescans.
-const MAIN_WINDOW_ACTIONS: [fn(&mut App); 13] = [
+const MAIN_WINDOW_ACTIONS: [fn(&mut App); 15] = [
     |cx| forward_to_main::<Rescan>(cx),
     |cx| forward_to_main::<SaveUsageReport>(cx),
+    |cx| forward_to_main::<SaveSnapshot>(cx),
+    |cx| forward_to_main::<OpenSnapshot>(cx),
     |cx| forward_to_main::<OpenFolder>(cx),
     |cx| forward_to_main::<ChooseSource>(cx),
     |cx| forward_to_main::<ShowInFinder>(cx),
@@ -386,6 +392,9 @@ pub fn menus(platform: Platform) -> Vec<Menu> {
             crate::usage_history::OpenUsageHistory,
         ),
         MenuItem::separator(),
+        MenuItem::action("Save Scan Snapshot\u{2026}", SaveSnapshot),
+        MenuItem::action("Open Scan Snapshot\u{2026}", OpenSnapshot),
+        MenuItem::separator(),
     ];
     if !mac {
         file.push(MenuItem::action("Settings\u{2026}", settings::OpenSettings));
@@ -549,6 +558,9 @@ mod tests {
                 "---",
                 "Save Usage Report",
                 "Usage History…",
+                "---",
+                "Save Scan Snapshot…",
+                "Open Scan Snapshot…",
                 "---",
                 "Close Window"
             ]

@@ -240,9 +240,9 @@ const UNKNOWN: u64 = u64::MAX;
 /// take from the node, and how many names it has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Linked {
-    bytes: u64,
-    links: u32,
-    followed: bool,
+    pub(super) bytes: u64,
+    pub(super) links: u32,
+    pub(super) followed: bool,
 }
 
 /// The identity sharing reads: only a file with more than one name is
@@ -531,6 +531,41 @@ impl Records {
             },
             || rayon::join(|| copied(&self.links), || copied(&self.full)),
         );
+        Self {
+            shared,
+            clones,
+            links,
+            full,
+            reuse: ReuseTable {
+                slots: Vec::new(),
+                count: 0,
+                sealed: true,
+            },
+        }
+    }
+
+    pub(super) const fn shared(&self) -> &Buf<SharedClone> {
+        &self.shared
+    }
+
+    pub(super) const fn clones(&self) -> &Buf<PartialClone> {
+        &self.clones
+    }
+
+    pub(super) fn links(&self) -> &[Linked] {
+        &self.links
+    }
+
+    pub(super) fn full(&self) -> &[Allocation] {
+        &self.full
+    }
+
+    pub(super) const fn from_parts(
+        shared: Buf<SharedClone>,
+        clones: Buf<PartialClone>,
+        links: Vec<Linked>,
+        full: Vec<Allocation>,
+    ) -> Self {
         Self {
             shared,
             clones,

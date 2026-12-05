@@ -15,7 +15,17 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// The path rules of the machine a tree was scanned on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum PathStyle {
     /// This machine's own rules.
     #[default]

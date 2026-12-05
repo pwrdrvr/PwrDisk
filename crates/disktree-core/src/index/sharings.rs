@@ -13,9 +13,9 @@ use crate::sharing::{Estimate, Sharing};
 /// Two-bit tier tag packed into the top bits of a [`SharingRef`].
 const TAG_SHIFT: u32 = 30;
 const INDEX_MASK: u32 = (1 << TAG_SHIFT) - 1;
-const SIMPLE: u32 = 1;
-const COMPACT: u32 = 2;
-const FULL: u32 = 3;
+pub(super) const SIMPLE: u32 = 1;
+pub(super) const COMPACT: u32 = 2;
+pub(super) const FULL: u32 = 3;
 
 /// Reference to one entry in [`SharingTable`], or `NONE` (0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -23,6 +23,14 @@ pub(super) struct SharingRef(u32);
 
 impl SharingRef {
     pub(super) const NONE: Self = Self(0);
+
+    pub(super) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
 
     fn new(tag: u32, index: usize) -> Self {
         let index = u32::try_from(index)
@@ -36,11 +44,11 @@ impl SharingRef {
         self.0 == 0
     }
 
-    const fn tag(self) -> u32 {
+    pub(super) const fn tag(self) -> u32 {
         self.0 >> TAG_SHIFT
     }
 
-    const fn index(self) -> usize {
+    pub(super) const fn index(self) -> usize {
         (self.0 & INDEX_MASK) as usize
     }
 }
@@ -48,24 +56,24 @@ impl SharingRef {
 /// Directory containing a mix of plain files and wholly shared clones with no
 /// internal duplicates, unknown private sizes, or partial estimates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SimpleSharing {
-    files: u32,
-    bytes: CompactBytes,
+pub(super) struct SimpleSharing {
+    pub(super) files: u32,
+    pub(super) bytes: CompactBytes,
 }
 
 /// General sharing record whose counters fit in 32 bits and byte totals fit
 /// inline in [`CompactBytes`] (up to 4 TiB for 4 KiB-aligned sizes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CompactSharing {
-    files: u32,
-    bytes: CompactBytes,
-    private_bytes: CompactBytes,
-    duplicate_bytes: CompactBytes,
-    lower: CompactBytes,
-    upper: CompactBytes,
+pub(super) struct CompactSharing {
+    pub(super) files: u32,
+    pub(super) bytes: CompactBytes,
+    pub(super) private_bytes: CompactBytes,
+    pub(super) duplicate_bytes: CompactBytes,
+    pub(super) lower: CompactBytes,
+    pub(super) upper: CompactBytes,
     /// Bits 0..3: `groups_truncated | (has_estimate << 1) | (partial << 2)`.
     /// Bits 3..32: `unknown_files` (up to 536M).
-    flags_and_unknown: u32,
+    pub(super) flags_and_unknown: u32,
 }
 
 const FLAG_TRUNCATED: u32 = 1 << 0;
@@ -323,6 +331,30 @@ impl SharingTable {
             }
             FULL => Some(self.full[r.index()]),
             _ => None,
+        }
+    }
+
+    pub(super) fn simple(&self) -> &[SimpleSharing] {
+        &self.simple
+    }
+
+    pub(super) fn compact(&self) -> &[CompactSharing] {
+        &self.compact
+    }
+
+    pub(super) fn full(&self) -> &[Sharing] {
+        &self.full
+    }
+
+    pub(super) const fn from_parts(
+        simple: Vec<SimpleSharing>,
+        compact: Vec<CompactSharing>,
+        full: Vec<Sharing>,
+    ) -> Self {
+        Self {
+            simple,
+            compact,
+            full,
         }
     }
 
