@@ -16543,3 +16543,88 @@ fn macos_compact_bar_semantics_and_usage_history_match_finder_available(
         "{row_label}"
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn fast_cold_start_scan_waits_for_in_flight_space_probe_before_saving_report(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::space::{NativeSpace, SpaceInfo};
+    use disktree_core::usage_report::library;
+
+    cx.update(init);
+    let temp = fixture();
+    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = reports.path().join("usage-reports");
+    let (view, cx) = view_over(temp.path(), cx);
+
+    let raw_only = SpaceInfo {
+        total: 2_000_000_000_000,
+        free: 36_000_000_000,
+        available: 36_000_000_000,
+        native: None,
+    };
+    let with_native = SpaceInfo {
+        native: Some(NativeSpace {
+            used: Some(1_930_000_000_000),
+            available: Some(155_000_000_000),
+        }),
+        ..raw_only
+    };
+
+    // Simulate a fast cold-start scan landing while the initial space probe
+    // is still in flight: auto-save waits rather than freezing raw-only space.
+    let (path, epoch) = update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir.clone());
+        app.space = Some(raw_only);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(raw_only);
+            landed.written = false;
+        }
+        let epoch = app.scan_epoch;
+        app.report_wanted = Some(epoch);
+        app.space_refresh_in_flight = Some(epoch);
+        app.save_pending_report(cx);
+        (app.root_path.clone(), epoch)
+    });
+    cx.run_until_parked();
+    assert!(
+        library::list(&dir).0.is_empty(),
+        "auto-save waits while the cold-start probe is in flight"
+    );
+
+    // Once the background probe finishes, it backfills `ended.space_after`
+    // and flushes the pending report with macOS Available capacity included.
+    update(&view, cx, |app, cx| {
+        app.finish_space_refresh(&path, epoch, Some(with_native), cx);
+    });
+    cx.run_until_parked();
+    let (saved, unreadable) = library::list(&dir);
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved[0]
+            .header
+            .volume
+            .space_after
+            .and_then(|space| space.reclaimable_available()),
+        Some(155_000_000_000)
+    );
+
+    // If a probe completes without native availability, the report still saves.
+    let dir2 = reports.path().join("usage-reports-fallback");
+    update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir2.clone());
+        app.space = Some(raw_only);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(raw_only);
+            landed.written = false;
+        }
+        app.report_wanted = Some(epoch);
+        app.space_refresh_in_flight = Some(epoch);
+        app.save_pending_report(cx);
+        app.finish_space_refresh(&path, epoch, Some(raw_only), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(library::list(&dir2).0.len(), 1);
+}

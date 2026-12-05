@@ -246,9 +246,22 @@ impl Disktree {
     /// A local scan ended: write the report the chooser armed for it, if
     /// it did and the scan can give one.
     pub(crate) fn save_pending_report(&mut self, cx: &Context<'_, Self>) {
-        if self.report_wanted.take() == Some(self.scan_epoch)
-            && self.report_refusal().is_none()
+        if self.report_wanted != Some(self.scan_epoch) || self.is_indexing() {
+            return;
+        }
+        // On a cold macOS start, a fast scan can land while the initial
+        // CacheDelete probe is still in flight; let that probe finish so the
+        // saved Usage History report records macOS Available capacity.
+        if cfg!(target_os = "macos")
+            && self.space_refresh_in_flight == Some(self.scan_epoch)
+            && self
+                .space
+                .is_none_or(|space| space.reclaimable_available().is_none())
         {
+            return;
+        }
+        self.report_wanted = None;
+        if self.report_refusal().is_none() {
             self.write_report(cx);
         }
     }

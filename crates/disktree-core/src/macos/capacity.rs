@@ -165,18 +165,29 @@ struct Sample {
 }
 
 enum Entry {
-    InFlight { previous: Option<ProbeSample> },
+    InFlight {
+        generation: u64,
+        previous: Option<ProbeSample>,
+    },
     Ready(Sample),
 }
 
+struct SamplerState {
+    next_generation: u64,
+    entries: BTreeMap<MountedVolume, Entry>,
+}
+
 struct CapacitySampler {
-    samples: Mutex<BTreeMap<MountedVolume, Entry>>,
+    samples: Mutex<SamplerState>,
 }
 
 impl CapacitySampler {
     const fn new() -> Self {
         Self {
-            samples: Mutex::new(BTreeMap::new()),
+            samples: Mutex::new(SamplerState {
+                next_generation: 0,
+                entries: BTreeMap::new(),
+            }),
         }
     }
 
@@ -189,11 +200,11 @@ impl CapacitySampler {
         clock: impl Fn() -> Instant,
         probe: &mut impl CapacityProbe,
     ) -> Option<u64> {
-        {
-            let mut samples = self.samples.lock().ok()?;
+        let generation = {
+            let mut state = self.samples.lock().ok()?;
             let now = clock();
-            let previous = match samples.get(&volume) {
-                Some(Entry::InFlight { previous }) => {
+            let previous = match state.entries.get(&volume) {
+                Some(Entry::InFlight { previous, .. }) => {
                     return previous
                         .map(|sample| reconcile(raw_available, total, sample));
                 }
@@ -210,32 +221,54 @@ impl CapacitySampler {
             if !refresh {
                 return None;
             }
-            samples.retain(|_, entry| match entry {
+            state.entries.retain(|_, entry| match entry {
                 Entry::InFlight { .. } => true,
                 Entry::Ready(sample) => {
                     now.duration_since(sample.at) < REFRESH_INTERVAL
                 }
             });
+            state.next_generation = state.next_generation.wrapping_add(1);
+            let generation = state.next_generation;
             // Keep the reservation for the entire call without blocking
             // readers or refreshes of other volumes.
-            samples.insert(volume.clone(), Entry::InFlight { previous });
-        }
+            state.entries.insert(
+                volume.clone(),
+                Entry::InFlight {
+                    generation,
+                    previous,
+                },
+            );
+            generation
+        };
         let probed = probe.important_available(&volume);
-        self.samples.lock().ok()?.insert(
+        let mut state = self.samples.lock().ok()?;
+        let still_current = matches!(
+            state.entries.get(&volume),
+            Some(Entry::InFlight {
+                generation: active,
+                ..
+            }) if *active == generation
+        );
+        if !still_current {
+            // An explicit invalidation (and possibly a newer probe) superseded
+            // this in-flight query; discard the stale result rather than
+            // committing it for 60 seconds or clobbering a fresher entry.
+            return None;
+        }
+        state.entries.insert(
             volume,
             Entry::Ready(Sample {
                 at: clock(),
                 probe: probed,
             }),
         );
+        drop(state);
         probed.map(|sample| reconcile(raw_available, total, sample))
     }
 
     fn invalidate(&self, volume: &MountedVolume) {
-        if let Ok(mut samples) = self.samples.lock()
-            && matches!(samples.get(volume), Some(Entry::Ready(_)))
-        {
-            samples.remove(volume);
+        if let Ok(mut state) = self.samples.lock() {
+            state.entries.remove(volume);
         }
     }
 }
@@ -815,6 +848,109 @@ mod tests {
             Some(205)
         );
         assert_eq!(probe.calls, 2 * CALLS_PER_VOLUME_REFRESH);
+    }
+
+    #[test]
+    fn invalidate_while_in_flight_discards_stale_probe_and_allows_fresh_probe()
+    {
+        struct InvalidatingProbe<'a> {
+            cache: &'a CapacitySampler,
+            start: Instant,
+            run_replacement_before_return: bool,
+            stale_result: ProbeSample,
+            fresh_result: ProbeSample,
+        }
+        impl CapacityProbe for InvalidatingProbe<'_> {
+            fn important_available(
+                &mut self,
+                volume: &MountedVolume,
+            ) -> Option<ProbeSample> {
+                // Removal finishes while the pre-removal probe is in flight.
+                self.cache.invalidate(volume);
+                if self.run_replacement_before_return {
+                    let mut post_removal = CountingProbe {
+                        calls: 0,
+                        result: Some(self.fresh_result),
+                    };
+                    assert_eq!(
+                        self.cache.available(
+                            volume.clone(),
+                            self.fresh_result.raw_available,
+                            2_000,
+                            true,
+                            || self.start + Duration::from_secs(1),
+                            &mut post_removal,
+                        ),
+                        Some(self.fresh_result.available)
+                    );
+                    assert_eq!(post_removal.calls, CALLS_PER_VOLUME_REFRESH);
+                }
+                Some(self.stale_result)
+            }
+        }
+
+        // Case A: invalidation arrives during probe, no replacement runs yet.
+        // The stale probe must not populate Ready; the next refresh probes.
+        let cache = CapacitySampler::new();
+        let start = Instant::now();
+        let mut stale = InvalidatingProbe {
+            cache: &cache,
+            start,
+            run_replacement_before_return: false,
+            stale_result: sample(36, 155),
+            fresh_result: sample(86, 205),
+        };
+        assert_eq!(
+            cache.available(fixture(1), 36, 2_000, true, || start, &mut stale),
+            None
+        );
+        let mut after = CountingProbe {
+            calls: 0,
+            result: Some(sample(86, 205)),
+        };
+        assert_eq!(
+            cache.available(
+                fixture(1),
+                86,
+                2_000,
+                true,
+                || start + Duration::from_secs(2),
+                &mut after
+            ),
+            Some(205)
+        );
+        assert_eq!(after.calls, CALLS_PER_VOLUME_REFRESH);
+
+        // Case B: invalidation + replacement probe completes before the stale
+        // probe returns. The stale return must not overwrite the fresh Ready.
+        let cache = CapacitySampler::new();
+        let mut raced = InvalidatingProbe {
+            cache: &cache,
+            start,
+            run_replacement_before_return: true,
+            stale_result: sample(36, 155),
+            fresh_result: sample(86, 205),
+        };
+        assert_eq!(
+            cache.available(fixture(1), 36, 2_000, true, || start, &mut raced),
+            None
+        );
+        let mut unused = CountingProbe {
+            calls: 0,
+            result: Some(sample(0, 0)),
+        };
+        assert_eq!(
+            cache.available(
+                fixture(1),
+                86,
+                2_000,
+                false,
+                || start + Duration::from_secs(2),
+                &mut unused
+            ),
+            Some(205)
+        );
+        assert_eq!(unused.calls, CALLS_PER_CACHED_SAMPLE);
     }
 
     #[test]
