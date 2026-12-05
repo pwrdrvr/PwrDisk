@@ -57,11 +57,11 @@ impl DirNameRef {
         Self(DIR_INLINE_BIT | loc)
     }
 
-    const fn is_inline(self) -> bool {
+    pub(super) const fn is_inline(self) -> bool {
         self.0 & DIR_INLINE_BIT != 0
     }
 
-    const fn payload(self) -> u32 {
+    pub(super) const fn payload(self) -> u32 {
         self.0 & !DIR_INLINE_BIT
     }
 }
@@ -288,6 +288,31 @@ impl NameDict {
         }
         self.strings.seal();
         self.dir_inline.seal();
+    }
+
+    pub(super) const fn strings(&self) -> &ChunkedStrings {
+        &self.strings
+    }
+
+    pub(super) const fn dir_inline(&self) -> &ChunkedStrings {
+        &self.dir_inline
+    }
+
+    pub(super) const fn ids(&self) -> &Buf<u32> {
+        &self.ids
+    }
+
+    pub(super) const fn from_parts(
+        strings: ChunkedStrings,
+        ids: Buf<u32>,
+        dir_inline: ChunkedStrings,
+    ) -> Self {
+        Self {
+            strings,
+            ids,
+            dir_inline,
+            intern: None,
+        }
     }
 
     pub(super) fn stage2_parts_mut(

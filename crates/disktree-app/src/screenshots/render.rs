@@ -594,6 +594,31 @@ fn setup(
                     }
                 }
                 State::FileList => app.file_list = true,
+                State::CachedSnapshot => {
+                    ensure!(
+                        root == Path::new("/Volumes/Fixtures/Demo"),
+                        "cached snapshot pictures require the contrived \
+                         Fixtures image"
+                    );
+                    let tree = app.tree.clone().context("no fixture tree")?;
+                    let snap_path =
+                        Path::new("/Volumes/Fixtures/cached-demo.pwrsnap");
+                    let meta = disktree_core::snapshot::SnapshotMeta {
+                        root: app.root_path.clone(),
+                        path_style: app.path_style(),
+                        options: disktree_core::snapshot::SnapshotOptions::from(
+                            &app.options,
+                        ),
+                        scanned_at: crate::state::now_seconds()
+                            .saturating_sub(2 * 3600),
+                        scan_elapsed_ms: Some(120),
+                        unreadable: 0,
+                    };
+                    disktree_core::snapshot::save_snapshot(
+                        &tree, &meta, snap_path, None,
+                    )?;
+                    app.load_snapshot_now(snap_path.to_path_buf(), true, cx)?;
+                }
                 State::Help => app.open_help(cx),
                 State::Chooser => {
                     ensure!(

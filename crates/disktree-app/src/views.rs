@@ -188,6 +188,20 @@ pub fn root(
             },
         ))
         .on_action(cx.listener(
+            |this, _: &crate::app_menu::SaveSnapshot, _, cx| {
+                if !this.has_modal() {
+                    this.save_snapshot_prompt(cx);
+                }
+            },
+        ))
+        .on_action(cx.listener(
+            |this, _: &crate::app_menu::OpenSnapshot, _, cx| {
+                if !this.has_modal() {
+                    this.open_snapshot_prompt(cx);
+                }
+            },
+        ))
+        .on_action(cx.listener(
             |this, _: &crate::app_menu::OpenFolder, _, cx| {
                 if this.can_start_over() {
                     this.open_folder(cx);
@@ -2784,7 +2798,102 @@ fn trail_and_legend(
         .px(space::LG)
         .py(space::SM)
         .child(row)
+        .children(cached_snapshot_bar(app, theme, cx))
         .child(legend(app, fit, theme, cx))
+}
+
+/// Indicator strip shown in Explore when viewing a cached or saved snapshot,
+/// with its age, a staleness warning once anything is marked, and quick
+/// actions to re-scan the selected directory or full root.
+fn cached_snapshot_bar(
+    app: &Disktree,
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> Option<Div> {
+    if app.is_indexing() {
+        return None;
+    }
+    let badge = app.snapshot_badge_label()?;
+    let target_dir = app.rescan_target_directory();
+    let target_label = if target_dir == app.root_path {
+        None
+    } else {
+        target_dir
+            .file_name()
+            .map(|name| format!("Rescan {}", name.to_string_lossy()))
+            .or_else(|| Some("Rescan folder".to_owned()))
+    };
+    let warning = (!app.marks.is_empty())
+        .then(|| app.snapshot_staleness_warning())
+        .flatten();
+    Some(
+        div()
+            .debug_selector(|| "cached-snapshot-indicator".into())
+            .flex()
+            .flex_row()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(space::SM)
+            .px(space::MD)
+            .py(space::XS)
+            .border_1()
+            .border_color(theme.warning)
+            .bg(theme.inset)
+            .text_size(text::CAPTION)
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(space::SM)
+                    .child(div().text_color(theme.warning).child(badge))
+                    .children(warning.map(|msg| {
+                        div()
+                            .debug_selector(|| "cached-mark-warning".into())
+                            .text_color(theme.secondary)
+                            .child(format!("\u{00b7} {msg}"))
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap(space::SM)
+                    .children(target_label.map(|label| {
+                        button(
+                            "rescan-selected-dir",
+                            label,
+                            ButtonVariant::Outline,
+                            cx,
+                        )
+                        .debug_selector(|| "rescan-selected-dir".into())
+                        .on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.rescan_selected_directory(cx);
+                                window.focus(&this.focus, cx);
+                            },
+                        ))
+                    }))
+                    .child(
+                        button(
+                            "rescan-full-root",
+                            "Rescan root",
+                            ButtonVariant::Outline,
+                            cx,
+                        )
+                        .debug_selector(|| "rescan-full-root".into())
+                        .on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.rescan_full_root(cx);
+                                window.focus(&this.focus, cx);
+                            },
+                        )),
+                    ),
+            ),
+    )
 }
 
 /// What the whole scan found, as one quiet line; unreadable paths are
@@ -6506,6 +6615,60 @@ fn review(
                 items.len(), plan.targets.len(), plan.blocked.len(), plan.covered.len(),
                 match app.removal_mode { RemovalMode::Trash => "Move to trash; recoverable until emptied", RemovalMode::Permanent => "Permanent deletion; not recoverable", RemovalMode::OwnerCleanup => "Cache cleanup, decided per path: skip, owner command or delete files; scope allocation is an upper bound, savings are unmeasured" },
                 savings(plan.reclaimable_bytes(), plan.possible_bytes()))))
+        .children(app.snapshot_staleness_warning().map(|warning| {
+            let target_dir = app.rescan_target_directory();
+            let folder_btn = (target_dir != app.root_path).then(|| {
+                button(
+                    "review-rescan-dir",
+                    "Rescan folder",
+                    ButtonVariant::Outline,
+                    cx,
+                )
+                .debug_selector(|| "review-rescan-dir".into())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.rescan_selected_directory(cx);
+                    window.focus(&this.focus, cx);
+                }))
+            });
+            div()
+                .debug_selector(|| "cached-review-warning".into())
+                .mx(space::LG)
+                .mt(space::SM)
+                .px(space::MD)
+                .py(space::SM)
+                .border_1()
+                .border_color(theme.warning)
+                .bg(theme.inset)
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(space::SM)
+                .text_size(text::CAPTION)
+                .child(div().text_color(theme.warning).child(warning))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(space::SM)
+                        .children(folder_btn)
+                        .child(
+                            button(
+                                "review-rescan-root",
+                                "Rescan root",
+                                ButtonVariant::Outline,
+                                cx,
+                            )
+                            .debug_selector(|| "review-rescan-root".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.rescan_full_root(cx);
+                                window.focus(&this.focus, cx);
+                            })),
+                        ),
+                )
+        }))
         .child(
             // The toasts sit over the list's lower left, outside the
             // scroll so they stay put, above the hints and the footer.

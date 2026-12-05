@@ -57,6 +57,7 @@ mod screenshots;
 mod scroll_bar;
 mod semantics;
 mod settings;
+mod snapshot_store;
 mod state;
 #[cfg(test)]
 mod tests;

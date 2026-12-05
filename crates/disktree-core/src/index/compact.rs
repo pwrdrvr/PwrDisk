@@ -10,7 +10,8 @@ use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
 use super::spill::{
-    ByteChunk, ChunkSpillWriter, SpillPolicy, SpillState, StrChunk,
+    ByteChunk, ChunkBytes, ChunkSpillWriter, ChunkStr, SpillPolicy, SpillState,
+    StrChunk,
 };
 
 /// Shift for 4 MiB chunks (`1 << 22` bytes).
@@ -20,10 +21,10 @@ pub(super) const CHUNK_SHIFT: u32 = 22;
 pub(super) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: u32 = (1 << CHUNK_SHIFT) - 1;
 /// Top bit of a `u32` locator marks an out-of-line block in `overflow`.
-const OVERFLOW_BIT: u32 = 1 << 31;
+pub(super) const OVERFLOW_BIT: u32 = 1 << 31;
 /// Maximum number of inline 4 MiB chunks addressable in 31 bits (512 × 4 MiB =
 /// 2 GiB). Past that, blocks spill cleanly into `overflow` with no hard cap.
-const MAX_CHUNKS: usize = 1 << (31 - CHUNK_SHIFT);
+pub(super) const MAX_CHUNKS: usize = 1 << (31 - CHUNK_SHIFT);
 
 /// Exact `u64` byte count packed into 32 bits for the common cases.
 ///
@@ -110,11 +111,19 @@ impl CompactBytes {
         self.tag() == Self::OVERFLOW
     }
 
-    const fn tag(self) -> u32 {
+    pub(super) const fn raw(self) -> u32 {
+        self.0
+    }
+
+    pub(super) const fn from_raw(raw: u32) -> Self {
+        Self(raw)
+    }
+
+    pub(super) const fn tag(self) -> u32 {
         self.0 >> Self::TAG_SHIFT
     }
 
-    const fn payload(self) -> u32 {
+    pub(super) const fn payload(self) -> u32 {
         self.0 & Self::PAYLOAD_MASK
     }
 }
@@ -215,6 +224,56 @@ pub(super) fn get_varint_u32(bytes: &[u8], pos: &mut usize) -> u32 {
     }
 }
 
+/// Checked unsigned LEB128 `u64` decoder for untrusted snapshot bytes.
+#[inline]
+pub(super) fn try_get_varint_u64(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Result<u64, &'static str> {
+    let mut value = 0_u64;
+    let mut shift = 0_u32;
+    loop {
+        let &byte = bytes.get(*pos).ok_or("truncated u64 varint")?;
+        *pos += 1;
+        if shift == 63 && byte > 1 {
+            return Err("u64 varint overflow");
+        }
+        value |= u64::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 64 {
+            return Err("u64 varint too long");
+        }
+    }
+}
+
+/// Checked unsigned LEB128 `u32` decoder for untrusted snapshot bytes.
+#[inline]
+pub(super) fn try_get_varint_u32(
+    bytes: &[u8],
+    pos: &mut usize,
+) -> Result<u32, &'static str> {
+    let mut value = 0_u32;
+    let mut shift = 0_u32;
+    loop {
+        let &byte = bytes.get(*pos).ok_or("truncated u32 varint")?;
+        *pos += 1;
+        if shift == 28 && byte > 0x0F {
+            return Err("u32 varint overflow");
+        }
+        value |= u32::from(byte & 0x7F) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+        shift += 7;
+        if shift >= 32 {
+            return Err("u32 varint too long");
+        }
+    }
+}
+
 /// A locator into [`ChunkedBytes`].
 ///
 /// Zero is valid only when paired with a non-zero leaf count; empty blocks do
@@ -233,19 +292,19 @@ impl BlockLoc {
         Self(OVERFLOW_BIT | (index as u32))
     }
 
-    const fn is_overflow(self) -> bool {
+    pub(super) const fn is_overflow(self) -> bool {
         self.0 & OVERFLOW_BIT != 0
     }
 
-    const fn chunk(self) -> usize {
+    pub(super) const fn chunk(self) -> usize {
         (self.0 >> CHUNK_SHIFT) as usize
     }
 
-    const fn offset(self) -> usize {
+    pub(super) const fn offset(self) -> usize {
         (self.0 & CHUNK_MASK) as usize
     }
 
-    const fn overflow_index(self) -> usize {
+    pub(super) const fn overflow_index(self) -> usize {
         (self.0 & !OVERFLOW_BIT) as usize
     }
 }
@@ -350,7 +409,7 @@ impl ChunkedBytes {
                 CHUNK_SIZE
             };
             self.chunks
-                .push(ByteChunk::Ram(Vec::with_capacity(initial)));
+                .push(ByteChunk::Ram(ChunkBytes::with_capacity(initial)));
         }
         let chunk_idx = self.chunks.len() - 1;
         let ByteChunk::Ram(chunk) = &mut self.chunks[chunk_idx] else {
@@ -359,7 +418,7 @@ impl ChunkedBytes {
         if chunk.len() + total > chunk.capacity() {
             let next =
                 (chunk.len() + total).next_power_of_two().min(CHUNK_SIZE);
-            chunk.reserve_exact(next - chunk.len());
+            chunk.reserve_to(next);
         }
         let offset = chunk.len();
         chunk.extend_from_slice(&hdr[..hdr_len]);
@@ -424,7 +483,7 @@ impl ChunkedBytes {
         if let ByteChunk::Ram(chunk) = &mut self.chunks[loc.chunk()] {
             let offset = loc.offset();
             let mut pos = offset;
-            let old_len = get_varint_u32(chunk, &mut pos) as usize;
+            let old_len = get_varint_u32(chunk.as_slice(), &mut pos) as usize;
             let old_slot = (pos - offset) + old_len;
             let cap = self
                 .slot_cap
@@ -436,9 +495,9 @@ impl ChunkedBytes {
             let (hdr, hdr_len) = encode_len_varint(new_len);
             let needed = hdr_len + replacement.len();
             if needed <= cap {
-                chunk[offset..offset + hdr_len]
-                    .copy_from_slice(&hdr[..hdr_len]);
-                chunk[offset + hdr_len..offset + needed]
+                let buf = chunk.as_mut_slice();
+                buf[offset..offset + hdr_len].copy_from_slice(&hdr[..hdr_len]);
+                buf[offset + hdr_len..offset + needed]
                     .copy_from_slice(replacement);
                 if needed < cap {
                     self.slot_cap.insert(
@@ -464,15 +523,67 @@ impl ChunkedBytes {
 
     /// Shrink the active tail chunk if a small tree grew past its actual use.
     pub(super) fn seal(&mut self) {
-        if let Some(ByteChunk::Ram(last)) = self.chunks.last_mut()
-            && last.capacity() - last.len() > 64 * 1024
-        {
-            last.shrink_to_fit();
+        if let Some(ByteChunk::Ram(last)) = self.chunks.last_mut() {
+            last.shrink_if_sparse();
         }
+    }
+
+    pub(super) fn chunks(&self) -> &[ByteChunk] {
+        &self.chunks
     }
 
     pub(super) fn chunks_mut(&mut self) -> &mut [ByteChunk] {
         &mut self.chunks
+    }
+
+    pub(super) fn overflow(&self) -> &[Box<[u8]>] {
+        &self.overflow
+    }
+
+    pub(super) const fn slot_cap(&self) -> &FxHashMap<BlockLoc, u32> {
+        &self.slot_cap
+    }
+
+    pub(super) const fn from_parts(
+        chunks: Vec<ByteChunk>,
+        overflow: Vec<Box<[u8]>>,
+        slot_cap: FxHashMap<BlockLoc, u32>,
+    ) -> Self {
+        Self {
+            chunks,
+            overflow,
+            slot_cap,
+            writer: None,
+        }
+    }
+
+    /// Validate that `loc` points to an in-bounds block and return its slice.
+    pub(super) fn validate_get(
+        &self,
+        loc: BlockLoc,
+    ) -> Result<&[u8], &'static str> {
+        if loc.is_overflow() {
+            return self
+                .overflow
+                .get(loc.overflow_index())
+                .map(AsRef::as_ref)
+                .ok_or("leaf overflow block index out of bounds");
+        }
+        let chunk = self
+            .chunks
+            .get(loc.chunk())
+            .ok_or("leaf chunk index out of bounds")?
+            .as_slice();
+        let mut pos = loc.offset();
+        if pos >= chunk.len() {
+            return Err("leaf block offset out of bounds");
+        }
+        let len = try_get_varint_u32(chunk, &mut pos)? as usize;
+        let end = pos.checked_add(len).ok_or("leaf block length overflow")?;
+        if end > chunk.len() {
+            return Err("leaf block extends past chunk end");
+        }
+        Ok(&chunk[pos..end])
     }
 
     pub(super) fn spilled_bytes(&self) -> u64 {
@@ -555,7 +666,7 @@ impl ChunkedStrings {
                 CHUNK_SIZE
             };
             self.chunks
-                .push(StrChunk::Ram(String::with_capacity(initial)));
+                .push(StrChunk::Ram(ChunkStr::with_capacity(initial)));
         }
         let chunk_idx = self.chunks.len() - 1;
         let StrChunk::Ram(chunk) = &mut self.chunks[chunk_idx] else {
@@ -564,7 +675,7 @@ impl ChunkedStrings {
         if chunk.len() + total > chunk.capacity() {
             let next =
                 (chunk.len() + total).next_power_of_two().min(CHUNK_SIZE);
-            chunk.reserve_exact(next - chunk.len());
+            chunk.reserve_to(next);
         }
         let offset = chunk.len();
         chunk.push(prefix);
@@ -593,15 +704,61 @@ impl ChunkedStrings {
     }
 
     pub(super) fn seal(&mut self) {
-        if let Some(StrChunk::Ram(last)) = self.chunks.last_mut()
-            && last.capacity() - last.len() > 64 * 1024
-        {
-            last.shrink_to_fit();
+        if let Some(StrChunk::Ram(last)) = self.chunks.last_mut() {
+            last.shrink_if_sparse();
         }
+    }
+
+    pub(super) fn chunks(&self) -> &[StrChunk] {
+        &self.chunks
     }
 
     pub(super) fn chunks_mut(&mut self) -> &mut [StrChunk] {
         &mut self.chunks
+    }
+
+    pub(super) fn overflow(&self) -> &[Box<str>] {
+        &self.overflow
+    }
+
+    pub(super) const fn from_parts(
+        chunks: Vec<StrChunk>,
+        overflow: Vec<Box<str>>,
+    ) -> Self {
+        Self { chunks, overflow }
+    }
+
+    /// Validate that `loc` resolves to a well-formed UTF-8 string slice.
+    pub(super) fn validate_get(&self, loc: u32) -> Result<&str, &'static str> {
+        if loc & OVERFLOW_BIT != 0 {
+            return self
+                .overflow
+                .get((loc & !OVERFLOW_BIT) as usize)
+                .map(AsRef::as_ref)
+                .ok_or("string overflow index out of bounds");
+        }
+        let chunk = self
+            .chunks
+            .get((loc >> CHUNK_SHIFT) as usize)
+            .ok_or("string chunk index out of bounds")?
+            .as_str();
+        let offset = (loc & CHUNK_MASK) as usize;
+        if offset >= chunk.len() || !chunk.is_char_boundary(offset) {
+            return Err("string locator offset out of bounds or mid-char");
+        }
+        let rest = &chunk[offset..];
+        let mut chars = rest.chars();
+        let prefix = chars.next().ok_or("missing string length prefix")?;
+        let len = prefix as usize;
+        if len > super::MAX_NAME_BYTES {
+            return Err("stored string length exceeds MAX_NAME_BYTES");
+        }
+        let start = rest.len() - chars.as_str().len();
+        let end = start.checked_add(len).ok_or("stored string end overflow")?;
+        if end > rest.len() || !rest.is_char_boundary(end) {
+            return Err("stored string slice out of bounds or mid-char");
+        }
+        Ok(&rest[start..end])
     }
 
     pub(super) fn spilled_bytes(&self) -> u64 {

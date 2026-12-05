@@ -889,6 +889,7 @@ impl Disktree {
                 unreadable: self.progress.errors,
                 apparent_size: self.options.apparent_size,
                 include_hidden: self.options.include_hidden,
+                cached: self.is_cached_snapshot(),
             }),
             insights: self
                 .tree

@@ -654,6 +654,10 @@ pub struct TreeSummary {
     pub unreadable: u64,
     pub apparent_size: bool,
     pub include_hidden: bool,
+    /// True when the tree was loaded from a saved or cached snapshot on disk
+    /// rather than a live scan in this session.
+    #[serde(default)]
+    pub cached: bool,
 }
 
 /// One "worth a look" finding.

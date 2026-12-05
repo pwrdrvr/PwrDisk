@@ -144,6 +144,7 @@ pub enum State {
     Help,
     Chooser,
     ChooserRecent,
+    CachedSnapshot,
 }
 
 impl Scenario {
@@ -278,7 +279,8 @@ impl Scenario {
                     | State::FileList
                     | State::Help
                     | State::Chooser
-                    | State::ChooserRecent => {}
+                    | State::ChooserRecent
+                    | State::CachedSnapshot => {}
                 },
             }
         }

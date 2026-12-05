@@ -58,10 +58,460 @@ const WRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// written during Stage 1 streaming.
 const SPACE_RECHECK_BYTES: usize = 32 * 1024 * 1024;
 
-/// Alignment of each typed region inside the Stage 2 scratch file (64 KiB):
-/// a multiple of 4 KiB x86 pages, 16 KiB Apple Silicon pages, and 64 KiB
-/// Windows allocation granularity, as well as every `SpillPod` alignment.
-const REGION_ALIGN: usize = 64 * 1024;
+/// Alignment of each typed region inside the Stage 2 / snapshot container
+/// (64 KiB): a multiple of 4 KiB x86 pages, 16 KiB Apple Silicon pages, and
+/// 64 KiB Windows allocation granularity, as well as every `SpillPod`
+/// alignment.
+pub(super) const REGION_ALIGN: usize = 64 * 1024;
+
+/// Magic header identifying a PwrDisk compact spill / snapshot container.
+pub(super) const CONTAINER_MAGIC: [u8; 8] = *b"PWRDSNP\0";
+
+/// Binary container format version.
+pub(super) const CONTAINER_VERSION: u32 = 1;
+
+/// Fixed byte length of the container header at offset 0.
+pub(super) const FIXED_HEADER_LEN: usize = 96;
+
+/// Container flag: file holds full reloadable snapshot metadata, trailer, and
+/// payload integrity checksum. When clear, the file is an ephemeral Stage 2
+/// scratch container holding only sealed bulk sections.
+pub(super) const CONTAINER_FLAG_PERSISTENT: u8 = 1 << 0;
+
+/// Native endianness tag stored in [`ContainerHeader::endianness`].
+pub(super) const fn native_endian_tag() -> u8 {
+    if cfg!(target_endian = "little") { 0 } else { 1 }
+}
+
+/// Versioned fixed-width header at offset 0 of every compact spill / snapshot
+/// container.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ContainerHeader {
+    pub(super) version: u32,
+    pub(super) endianness: u8,
+    pub(super) flags: u8,
+    pub(super) dir_slot_size: u8,
+    pub(super) chunk_shift: u8,
+    pub(super) shared_clone_size: u8,
+    pub(super) partial_clone_size: u8,
+    pub(super) file_len: u64,
+    pub(super) meta_offset: u64,
+    pub(super) meta_len: u64,
+    pub(super) sections_offset: u64,
+    pub(super) sections_len: u64,
+    pub(super) trailer_offset: u64,
+    pub(super) trailer_len: u64,
+    pub(super) payload_crc32: u32,
+    pub(super) meta_crc32: u32,
+}
+
+impl ContainerHeader {
+    pub(super) fn encode(&self) -> [u8; FIXED_HEADER_LEN] {
+        let mut buf = [0_u8; FIXED_HEADER_LEN];
+        buf[0..8].copy_from_slice(&CONTAINER_MAGIC);
+        buf[8..12].copy_from_slice(&self.version.to_le_bytes());
+        buf[12] = self.endianness;
+        buf[13] = self.flags;
+        buf[14] = self.dir_slot_size;
+        buf[15] = self.chunk_shift;
+        buf[16] = self.shared_clone_size;
+        buf[17] = self.partial_clone_size;
+        // [18..20] reserved = 0; [20..24] header_crc32 filled below.
+        buf[24..32].copy_from_slice(&self.file_len.to_le_bytes());
+        buf[32..40].copy_from_slice(&self.meta_offset.to_le_bytes());
+        buf[40..48].copy_from_slice(&self.meta_len.to_le_bytes());
+        buf[48..56].copy_from_slice(&self.sections_offset.to_le_bytes());
+        buf[56..64].copy_from_slice(&self.sections_len.to_le_bytes());
+        buf[64..72].copy_from_slice(&self.trailer_offset.to_le_bytes());
+        buf[72..80].copy_from_slice(&self.trailer_len.to_le_bytes());
+        buf[80..84].copy_from_slice(&self.payload_crc32.to_le_bytes());
+        buf[84..88].copy_from_slice(&self.meta_crc32.to_le_bytes());
+        // [88..96] reserved2 = 0.
+        let crc = Self::compute_header_crc(&buf);
+        buf[20..24].copy_from_slice(&crc.to_le_bytes());
+        buf
+    }
+
+    fn compute_header_crc(buf: &[u8; FIXED_HEADER_LEN]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&buf[0..20]);
+        hasher.update(&[0_u8; 4]);
+        hasher.update(&buf[24..FIXED_HEADER_LEN]);
+        hasher.finalize()
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < FIXED_HEADER_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated snapshot container header",
+            ));
+        }
+        let buf: &[u8; FIXED_HEADER_LEN] =
+            bytes[..FIXED_HEADER_LEN].try_into().map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid snapshot header length",
+                )
+            })?;
+        if buf[0..8] != CONTAINER_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a PwrDisk snapshot file (bad magic)",
+            ));
+        }
+        let stored_crc =
+            u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]);
+        let computed_crc = Self::compute_header_crc(buf);
+        if stored_crc != computed_crc {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupted snapshot header checksum",
+            ));
+        }
+        let version = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]);
+        if version != CONTAINER_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported snapshot format version {version}"),
+            ));
+        }
+        let endianness = buf[12];
+        if endianness != native_endian_tag() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot endianness does not match this machine",
+            ));
+        }
+        let flags = buf[13];
+        if flags & !CONTAINER_FLAG_PERSISTENT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot header has unknown flags",
+            ));
+        }
+        if buf[18] != 0 || buf[19] != 0 || buf[88..96] != [0_u8; 8] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot header has non-zero reserved bytes",
+            ));
+        }
+        let read_u64 = |range: std::ops::Range<usize>| {
+            u64::from_le_bytes(buf[range].try_into().expect("8 bytes"))
+        };
+        let read_u32 = |range: std::ops::Range<usize>| {
+            u32::from_le_bytes(buf[range].try_into().expect("4 bytes"))
+        };
+        Ok(Self {
+            version,
+            endianness,
+            flags,
+            dir_slot_size: buf[14],
+            chunk_shift: buf[15],
+            shared_clone_size: buf[16],
+            partial_clone_size: buf[17],
+            file_len: read_u64(24..32),
+            meta_offset: read_u64(32..40),
+            meta_len: read_u64(40..48),
+            sections_offset: read_u64(48..56),
+            sections_len: read_u64(56..64),
+            trailer_offset: read_u64(64..72),
+            trailer_len: read_u64(72..80),
+            payload_crc32: read_u32(80..84),
+            meta_crc32: read_u32(84..88),
+        })
+    }
+}
+
+/// Byte span and element count of one typed POD section inside a container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct SectionSpan {
+    pub(super) offset: u64,
+    pub(super) byte_len: u64,
+    pub(super) elem_len: u64,
+}
+
+/// Byte span of one raw byte or UTF-8 string chunk inside a container.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct ChunkSpan {
+    pub(super) offset: u64,
+    pub(super) len: u64,
+}
+
+/// Section directory embedded in every compact spill / snapshot container.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct SectionTable {
+    pub(super) dirs: SectionSpan,
+    pub(super) dict_ids: SectionSpan,
+    pub(super) shared: SectionSpan,
+    pub(super) clones: SectionSpan,
+    pub(super) leaves_chunks: Vec<ChunkSpan>,
+    pub(super) dict_str_chunks: Vec<ChunkSpan>,
+    pub(super) inline_str_chunks: Vec<ChunkSpan>,
+}
+
+impl SectionTable {
+    pub(super) const fn encoded_len(&self) -> usize {
+        // 4 SectionSpans (24 bytes each) + 3 u32 chunk counts + 16 bytes per chunk.
+        4 * 24
+            + 3 * 4
+            + (self.leaves_chunks.len()
+                + self.dict_str_chunks.len()
+                + self.inline_str_chunks.len())
+                * 16
+    }
+
+    pub(super) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.encoded_len());
+        let push_span = |out: &mut Vec<u8>, s: SectionSpan| {
+            out.extend_from_slice(&s.offset.to_le_bytes());
+            out.extend_from_slice(&s.byte_len.to_le_bytes());
+            out.extend_from_slice(&s.elem_len.to_le_bytes());
+        };
+        let push_chunks = |out: &mut Vec<u8>, chunks: &[ChunkSpan]| {
+            let count =
+                u32::try_from(chunks.len()).expect("chunk count fits in u32");
+            out.extend_from_slice(&count.to_le_bytes());
+            for c in chunks {
+                out.extend_from_slice(&c.offset.to_le_bytes());
+                out.extend_from_slice(&c.len.to_le_bytes());
+            }
+        };
+        push_span(&mut out, self.dirs);
+        push_span(&mut out, self.dict_ids);
+        push_span(&mut out, self.shared);
+        push_span(&mut out, self.clones);
+        push_chunks(&mut out, &self.leaves_chunks);
+        push_chunks(&mut out, &self.dict_str_chunks);
+        push_chunks(&mut out, &self.inline_str_chunks);
+        out
+    }
+
+    pub(super) fn decode(bytes: &[u8]) -> io::Result<Self> {
+        let mut pos = 0usize;
+        let read_u32 = |pos: &mut usize| -> io::Result<u32> {
+            let slice = bytes.get(*pos..*pos + 4).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated section table",
+                )
+            })?;
+            *pos += 4;
+            Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+        };
+        let read_u64 = |pos: &mut usize| -> io::Result<u64> {
+            let slice = bytes.get(*pos..*pos + 8).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated section table",
+                )
+            })?;
+            *pos += 8;
+            Ok(u64::from_le_bytes(
+                slice.try_into().expect("8 bytes verified"),
+            ))
+        };
+        let read_span = |pos: &mut usize| -> io::Result<SectionSpan> {
+            Ok(SectionSpan {
+                offset: read_u64(pos)?,
+                byte_len: read_u64(pos)?,
+                elem_len: read_u64(pos)?,
+            })
+        };
+        let read_chunks = |pos: &mut usize| -> io::Result<Vec<ChunkSpan>> {
+            let count = read_u32(pos)? as usize;
+            if count > super::compact::MAX_CHUNKS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "section table chunk count exceeds MAX_CHUNKS",
+                ));
+            }
+            let needed = count.checked_mul(16).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "section table chunk byte length overflow",
+                )
+            })?;
+            if bytes.len().saturating_sub(*pos) < needed {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "truncated section table chunk list",
+                ));
+            }
+            let mut out = Vec::with_capacity(count);
+            for _ in 0..count {
+                out.push(ChunkSpan {
+                    offset: read_u64(pos)?,
+                    len: read_u64(pos)?,
+                });
+            }
+            Ok(out)
+        };
+        let dirs = read_span(&mut pos)?;
+        let dict_ids = read_span(&mut pos)?;
+        let shared = read_span(&mut pos)?;
+        let clones = read_span(&mut pos)?;
+        let leaves_chunks = read_chunks(&mut pos)?;
+        let dict_str_chunks = read_chunks(&mut pos)?;
+        let inline_str_chunks = read_chunks(&mut pos)?;
+        if pos != bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "trailing bytes in section table",
+            ));
+        }
+        Ok(Self {
+            dirs,
+            dict_ids,
+            shared,
+            clones,
+            leaves_chunks,
+            dict_str_chunks,
+            inline_str_chunks,
+        })
+    }
+}
+
+/// Sequential writer that tracks byte offset and streams CRC32 without extra
+/// reads or memory copies.
+pub(super) struct HashingWriter<'a> {
+    file: &'a mut File,
+    hasher: crc32fast::Hasher,
+    written: u64,
+    hash_enabled: bool,
+}
+
+impl<'a> HashingWriter<'a> {
+    pub(super) fn new(file: &'a mut File) -> Self {
+        Self {
+            file,
+            hasher: crc32fast::Hasher::new(),
+            written: 0,
+            hash_enabled: true,
+        }
+    }
+
+    pub(super) fn write_unhashed(&mut self, bytes: &[u8]) -> io::Result<()> {
+        write_checked(self.file, bytes)?;
+        self.written = self
+            .written
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| io::Error::other("snapshot file offset overflow"))?;
+        Ok(())
+    }
+
+    pub(super) fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        for chunk in bytes.chunks(WRITE_CHUNK_BYTES) {
+            write_checked(self.file, chunk)?;
+            if self.hash_enabled {
+                self.hasher.update(chunk);
+            }
+            self.written =
+                self.written.checked_add(chunk.len() as u64).ok_or_else(
+                    || io::Error::other("snapshot file offset overflow"),
+                )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pad_to_align(&mut self, align: usize) -> io::Result<u64> {
+        let rem = (self.written as usize) % align;
+        if rem != 0 {
+            const ZEROS: [u8; 4096] = [0; 4096];
+            let mut left = align - rem;
+            while left > 0 {
+                let take = left.min(ZEROS.len());
+                self.write_all(&ZEROS[..take])?;
+                left -= take;
+            }
+        }
+        Ok(self.written)
+    }
+
+    #[allow(
+        unsafe_code,
+        reason = "SpillPod guarantees zero padding and initialized bytes"
+    )]
+    pub(super) fn write_pod<T: SpillPod>(
+        &mut self,
+        slice: &[T],
+    ) -> io::Result<u64> {
+        let byte_len =
+            slice.len().checked_mul(size_of::<T>()).ok_or_else(|| {
+                io::Error::other("snapshot slice length overflow")
+            })?;
+        if byte_len == 0 {
+            return Ok(0);
+        }
+        // SAFETY: `SpillPod` guarantees `T` has zero padding and all bytes
+        // are initialized.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len)
+        };
+        self.write_all(bytes)?;
+        Ok(byte_len as u64)
+    }
+
+    pub(super) const fn position(&self) -> u64 {
+        self.written
+    }
+
+    pub(super) fn finish_crc32(self) -> u32 {
+        self.hasher.finalize()
+    }
+}
+
+/// Check live volume free space (including macOS Finder purgeable-aware
+/// available capacity) against `budget` before writing a persistent snapshot of
+/// `needed_bytes`. Returns `StorageFull` without touching disk if below floor
+/// or over budget.
+pub(super) fn check_snapshot_write_budget(
+    dir: &Path,
+    budget: &SpillBudget,
+    needed_bytes: u64,
+) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(table) = std::fs::read_to_string("/proc/self/mounts") {
+            let resolved = dir.canonicalize().unwrap_or_else(|_| dir.into());
+            if is_memory_backed_mount(
+                &crate::space::parse_mounts(&table),
+                &resolved,
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::StorageFull,
+                    "refusing to write scan snapshot onto a RAM-backed filesystem",
+                ));
+            }
+        }
+    }
+    let mut sample = None;
+    let space = query_space(dir, 0, &mut sample)?;
+    let cap = effective_write_cap(budget, space, 0).map_err(|reason| {
+        let msg = match reason {
+            SpillFallback::LowFreeSpace => {
+                "insufficient free disk space to write scan snapshot"
+            }
+            SpillFallback::BudgetReached => {
+                "scan snapshot exceeds configured write budget"
+            }
+            SpillFallback::MemoryBackedFs => {
+                "refusing to write scan snapshot onto a RAM-backed filesystem"
+            }
+            SpillFallback::IoError => "could not query disk space for snapshot",
+        };
+        io::Error::new(io::ErrorKind::StorageFull, msg)
+    })?;
+    if needed_bytes > cap as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "scan snapshot ({needed_bytes} bytes) exceeds available write headroom ({cap} bytes)"
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Minimum bytes worth opening a Stage 2 file for when `dirs` did not fit.
 const STAGE2_MIN_USEFUL_BYTES: usize = 4 * 1024 * 1024;
@@ -557,12 +1007,22 @@ impl ReadMapping {
         })
     }
 
+    pub(super) fn map_file(file: File, len: usize) -> io::Result<Self> {
+        Self::map(file, len)
+    }
+
     const fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
 
-    const fn len(&self) -> usize {
+    pub(super) const fn len(&self) -> usize {
         self.len
+    }
+
+    #[allow(unsafe_code, reason = "borrow immutable mapped byte slice")]
+    pub(super) const fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` points to `self.len` immutable mapped bytes.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
     #[allow(unsafe_code, reason = "borrow immutable mapped byte subslice")]
@@ -703,26 +1163,42 @@ impl<T: SpillPod> fmt::Debug for MappedSlice<T> {
 }
 
 impl<T: SpillPod> MappedSlice<T> {
-    fn new(mapping: Arc<ReadMapping>, offset: usize, len: usize) -> Self {
-        let byte_len = len
-            .checked_mul(size_of::<T>())
-            .expect("mapped slice byte length overflow");
-        assert!(
-            offset.is_multiple_of(align_of::<T>()),
-            "unaligned spill region"
-        );
-        assert!(
-            offset
-                .checked_add(byte_len)
-                .is_some_and(|end| end <= mapping.len()),
-            "spill region out of bounds"
-        );
-        Self {
+    pub(super) fn try_new(
+        mapping: Arc<ReadMapping>,
+        offset: usize,
+        len: usize,
+    ) -> io::Result<Self> {
+        let byte_len = len.checked_mul(size_of::<T>()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped slice byte length overflow",
+            )
+        })?;
+        if !offset.is_multiple_of(align_of::<T>()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unaligned mapped POD section",
+            ));
+        }
+        if offset
+            .checked_add(byte_len)
+            .is_none_or(|end| end > mapping.len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped POD section out of bounds",
+            ));
+        }
+        Ok(Self {
             mapping,
             offset,
             len,
             _marker: PhantomData,
-        }
+        })
+    }
+
+    fn new(mapping: Arc<ReadMapping>, offset: usize, len: usize) -> Self {
+        Self::try_new(mapping, offset, len).expect("valid internal spill slice")
     }
 
     pub(super) const fn len(&self) -> usize {
@@ -751,6 +1227,35 @@ pub(super) struct MappedStrSlice {
 }
 
 impl MappedStrSlice {
+    /// Validate bounds AND UTF-8 before constructing a mapped string slice
+    /// from an external snapshot file.
+    pub(super) fn try_new_utf8(
+        mapping: Arc<ReadMapping>,
+        offset: usize,
+        len: usize,
+    ) -> io::Result<Self> {
+        if offset
+            .checked_add(len)
+            .is_none_or(|end| end > mapping.len())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mapped string chunk out of bounds",
+            ));
+        }
+        if std::str::from_utf8(mapping.subslice(offset, len)).is_err() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid UTF-8 in mapped string chunk",
+            ));
+        }
+        Ok(Self {
+            mapping,
+            offset,
+            len,
+        })
+    }
+
     fn new(mapping: Arc<ReadMapping>, offset: usize, len: usize) -> Self {
         assert!(
             offset
@@ -785,10 +1290,540 @@ impl MappedStrSlice {
     }
 }
 
+/// Byte threshold above which macOS buffers switch from `Vec`/`String` to
+/// direct anonymous `mmap` so dropping or spilling them returns pages to the
+/// kernel immediately instead of retaining them in `libmalloc`'s
+/// `MallocLargeCache`.
+#[cfg(target_os = "macos")]
+const ANON_THRESHOLD_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "sysconf(_SC_PAGESIZE) queries OS page size")]
+fn anon_page_size() -> usize {
+    // SAFETY: `sysconf(_SC_PAGESIZE)` is thread-safe and reads a kernel constant.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size)
+        .ok()
+        .filter(|&s| s >= 4096)
+        .unwrap_or(16_384)
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "direct anonymous mmap slab bypasses macOS MallocLargeCache"
+)]
+pub(super) struct AnonBytes {
+    ptr: NonNull<u8>,
+    len: usize,
+    cap: usize,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "uniquely owned anonymous mapping is Send + Sync"
+)]
+unsafe impl Send for AnonBytes {}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "uniquely owned anonymous mapping is Send + Sync"
+)]
+unsafe impl Sync for AnonBytes {}
+
+#[cfg(target_os = "macos")]
+impl fmt::Debug for AnonBytes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnonBytes")
+            .field("len", &self.len)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AnonBytes {
+    #[allow(
+        unsafe_code,
+        reason = "rustix::mm::mmap_anonymous allocates page-aligned anonymous slab"
+    )]
+    fn try_new(capacity: usize) -> io::Result<Self> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous};
+        let cap = align_up(capacity.max(1), anon_page_size());
+        // SAFETY: anonymous private read-write mapping with zero-initialized
+        // demand-paged memory.
+        let raw = unsafe {
+            mmap_anonymous(
+                std::ptr::null_mut(),
+                cap,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        }
+        .map_err(io::Error::from)?;
+        let ptr = NonNull::new(raw.cast::<u8>())
+            .ok_or_else(|| io::Error::other("mmap_anonymous returned null"))?;
+        Ok(Self { ptr, len: 0, cap })
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[allow(unsafe_code, reason = "borrow initialized byte prefix")]
+    const fn as_slice(&self) -> &[u8] {
+        // SAFETY: `self.ptr` is valid for `self.cap >= self.len` initialized
+        // bytes (anonymous mmap pages are zero-filled and `0..self.len` written).
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[allow(unsafe_code, reason = "mutably borrow initialized byte prefix")]
+    const fn as_mut_slice(&mut self) -> &mut [u8] {
+        // SAFETY: unique `&mut self`; `self.len <= self.cap`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[allow(unsafe_code, reason = "append into reserved anonymous slab")]
+    fn extend_from_slice(&mut self, bytes: &[u8]) {
+        let new_len = self
+            .len
+            .checked_add(bytes.len())
+            .expect("AnonBytes length overflow");
+        assert!(new_len <= self.cap, "AnonBytes capacity exceeded");
+        if !bytes.is_empty() {
+            // SAFETY: destination `self.ptr + self.len .. self.ptr + new_len`
+            // is within `self.cap` and non-overlapping with `bytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    self.ptr.as_ptr().add(self.len),
+                    bytes.len(),
+                );
+            }
+            self.len = new_len;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Clone for AnonBytes {
+    fn clone(&self) -> Self {
+        let mut copy = Self::try_new(self.cap)
+            .expect("failed to allocate AnonBytes clone");
+        copy.extend_from_slice(self.as_slice());
+        copy
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for AnonBytes {
+    #[allow(unsafe_code, reason = "munmap pairs with mmap_anonymous")]
+    fn drop(&mut self) {
+        // SAFETY: `(self.ptr, self.cap)` came from `mmap_anonymous` and is
+        // unmapped once here, returning physical pages immediately.
+        let _ =
+            unsafe { rustix::mm::munmap(self.ptr.as_ptr().cast(), self.cap) };
+    }
+}
+
+/// Owned byte chunk backing [`ByteChunk::Ram`]: uses `Vec<u8>` for small
+/// buffers and direct 4 MiB anonymous `mmap` slabs on macOS so Stage 1/2
+/// spilling returns physical pages immediately without `MallocLargeCache`.
+#[derive(Clone, Debug)]
+pub(super) enum ChunkBytes {
+    Vec(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Slab(AnonBytes),
+}
+
+impl ChunkBytes {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        if cap >= ANON_THRESHOLD_BYTES
+            && let Ok(slab) = AnonBytes::try_new(cap)
+        {
+            return Self::Slab(slab);
+        }
+        Self::Vec(Vec::with_capacity(cap))
+    }
+
+    pub(super) fn from_vec(v: Vec<u8>) -> Self {
+        #[cfg(target_os = "macos")]
+        if v.len() >= ANON_THRESHOLD_BYTES
+            && let Ok(mut slab) = AnonBytes::try_new(v.len())
+        {
+            slab.extend_from_slice(&v);
+            return Self::Slab(slab);
+        }
+        Self::Vec(v)
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::Vec(v) => v.len(),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.len(),
+        }
+    }
+
+    pub(super) const fn capacity(&self) -> usize {
+        match self {
+            Self::Vec(v) => v.capacity(),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.capacity(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Vec(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
+        match self {
+            Self::Vec(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.as_mut_slice(),
+        }
+    }
+
+    pub(super) fn reserve_to(&mut self, target_cap: usize) {
+        if target_cap <= self.capacity() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if target_cap >= ANON_THRESHOLD_BYTES
+            && let Ok(mut slab) = AnonBytes::try_new(target_cap)
+        {
+            slab.extend_from_slice(self.as_slice());
+            *self = Self::Slab(slab);
+            return;
+        }
+        match self {
+            Self::Vec(v) => v.reserve_exact(target_cap - v.len()),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => {
+                let mut next = Vec::with_capacity(target_cap);
+                next.extend_from_slice(s.as_slice());
+                *self = Self::Vec(next);
+            }
+        }
+    }
+
+    pub(super) fn extend_from_slice(&mut self, bytes: &[u8]) {
+        match self {
+            Self::Vec(v) => v.extend_from_slice(bytes),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.extend_from_slice(bytes),
+        }
+    }
+
+    pub(super) fn shrink_if_sparse(&mut self) {
+        match self {
+            Self::Vec(v) => {
+                if v.capacity() - v.len() > 64 * 1024 {
+                    v.shrink_to_fit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => {
+                // Untouched pages in an anonymous mmap never fault into
+                // physical footprint; only compact very small tail slabs.
+                if s.len() < 512 * 1024 {
+                    *self = Self::Vec(s.as_slice().to_vec());
+                }
+            }
+        }
+    }
+}
+
+/// Owned UTF-8 string chunk backing [`StrChunk::Ram`]: uses `String` for small
+/// chunks and direct 4 MiB anonymous `mmap` slabs on macOS.
+#[derive(Clone, Debug)]
+pub(super) enum ChunkStr {
+    String(String),
+    #[cfg(target_os = "macos")]
+    Slab(AnonBytes),
+}
+
+impl ChunkStr {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        if cap >= ANON_THRESHOLD_BYTES
+            && let Ok(slab) = AnonBytes::try_new(cap)
+        {
+            return Self::Slab(slab);
+        }
+        Self::String(String::with_capacity(cap))
+    }
+
+    pub(super) const fn from_string(s: String) -> Self {
+        Self::String(s)
+    }
+
+    pub(super) const fn len(&self) -> usize {
+        match self {
+            Self::String(s) => s.len(),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.len(),
+        }
+    }
+
+    pub(super) const fn capacity(&self) -> usize {
+        match self {
+            Self::String(s) => s.capacity(),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.capacity(),
+        }
+    }
+
+    #[inline]
+    #[allow(
+        unsafe_code,
+        reason = "ChunkStr::Slab only accepts valid char / &str UTF-8 pushes"
+    )]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::String(s) => s,
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => {
+                // SAFETY: `ChunkStr::Slab` is mutated exclusively via `push`
+                // and `push_str` with valid UTF-8 bytes.
+                unsafe { std::str::from_utf8_unchecked(s.as_slice()) }
+            }
+        }
+    }
+
+    pub(super) fn reserve_to(&mut self, target_cap: usize) {
+        if target_cap <= self.capacity() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if target_cap >= ANON_THRESHOLD_BYTES
+            && let Ok(mut slab) = AnonBytes::try_new(target_cap)
+        {
+            slab.extend_from_slice(self.as_str().as_bytes());
+            *self = Self::Slab(slab);
+            return;
+        }
+        match self {
+            Self::String(s) => s.reserve_exact(target_cap - s.len()),
+            #[cfg(target_os = "macos")]
+            Self::Slab(_) => {
+                let mut next = String::with_capacity(target_cap);
+                next.push_str(self.as_str());
+                *self = Self::String(next);
+            }
+        }
+    }
+
+    pub(super) fn push(&mut self, ch: char) {
+        match self {
+            Self::String(s) => s.push(ch),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => {
+                let mut buf = [0_u8; 4];
+                s.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+
+    pub(super) fn push_str(&mut self, text: &str) {
+        match self {
+            Self::String(s) => s.push_str(text),
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => s.extend_from_slice(text.as_bytes()),
+        }
+    }
+
+    pub(super) fn shrink_if_sparse(&mut self) {
+        match self {
+            Self::String(s) => {
+                if s.capacity() - s.len() > 64 * 1024 {
+                    s.shrink_to_fit();
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Self::Slab(s) => {
+                if s.len() < 512 * 1024 {
+                    *self = Self::String(self.as_str().to_owned());
+                }
+            }
+        }
+    }
+}
+
+/// Direct anonymous `mmap`-backed growable vector of `SpillPod` values on
+/// macOS so large Stage 2 buffers (`dirs`, `dict_ids`, `shared`, `clones`)
+/// return physical pages to the kernel immediately on spill or drop.
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "anonymous mmap POD vector bypasses macOS MallocLargeCache"
+)]
+pub(super) struct AnonVec<T: SpillPod> {
+    ptr: NonNull<T>,
+    len: usize,
+    cap: usize,
+    mapped_bytes: usize,
+    _marker: PhantomData<T>,
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "uniquely owned mapping of Send+Sync SpillPod")]
+unsafe impl<T: SpillPod> Send for AnonVec<T> {}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code, reason = "uniquely owned mapping of Send+Sync SpillPod")]
+unsafe impl<T: SpillPod> Sync for AnonVec<T> {}
+
+#[cfg(target_os = "macos")]
+impl<T: SpillPod> fmt::Debug for AnonVec<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AnonVec")
+            .field("len", &self.len)
+            .field("cap", &self.cap)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<T: SpillPod> AnonVec<T> {
+    #[allow(
+        unsafe_code,
+        reason = "mmap_anonymous provides page-aligned memory for SpillPod"
+    )]
+    fn try_with_capacity(min_cap: usize) -> io::Result<Self> {
+        use rustix::mm::{MapFlags, ProtFlags, mmap_anonymous};
+        let elem_size = size_of::<T>();
+        let needed_bytes = min_cap
+            .max(1)
+            .checked_mul(elem_size)
+            .ok_or_else(|| io::Error::other("AnonVec byte size overflow"))?;
+        let mapped_bytes = align_up(needed_bytes, anon_page_size());
+        let cap = mapped_bytes / elem_size;
+        // SAFETY: page-aligned anonymous private RW mapping; `align_of::<T>() <= page_size`.
+        let raw = unsafe {
+            mmap_anonymous(
+                std::ptr::null_mut(),
+                mapped_bytes,
+                ProtFlags::READ | ProtFlags::WRITE,
+                MapFlags::PRIVATE,
+            )
+        }
+        .map_err(io::Error::from)?;
+        let ptr = NonNull::new(raw.cast::<T>())
+            .ok_or_else(|| io::Error::other("mmap_anonymous returned null"))?;
+        Ok(Self {
+            ptr,
+            len: 0,
+            cap,
+            mapped_bytes,
+            _marker: PhantomData,
+        })
+    }
+
+    #[allow(unsafe_code, reason = "parallel copy into freshly mapped AnonVec")]
+    fn try_from_slice_par(src: &[T]) -> io::Result<Self> {
+        use rayon::prelude::*;
+        let mut out = Self::try_with_capacity(src.len())?;
+        if !src.is_empty() {
+            // SAFETY: `out.cap >= src.len()`, `T: Copy` (no drop glue).
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(out.ptr.as_ptr(), src.len())
+            };
+            dst.par_chunks_mut(64 * 1024)
+                .zip(src.par_chunks(64 * 1024))
+                .for_each(|(d, s)| d.copy_from_slice(s));
+            out.len = src.len();
+        }
+        Ok(out)
+    }
+
+    const fn len(&self) -> usize {
+        self.len
+    }
+
+    const fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    #[allow(unsafe_code, reason = "borrow initialized prefix of AnonVec")]
+    const fn as_slice(&self) -> &[T] {
+        // SAFETY: `0..self.len` are initialized `T` elements.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[allow(unsafe_code, reason = "mutably borrow initialized prefix")]
+    const fn as_mut_slice(&mut self) -> &mut [T] {
+        // SAFETY: unique `&mut self`; `0..self.len` are initialized `T`.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.as_ptr(), self.len) }
+    }
+
+    #[allow(unsafe_code, reason = "write one initialized T within capacity")]
+    fn push(&mut self, value: T) {
+        assert!(self.len < self.cap, "AnonVec capacity exceeded");
+        // SAFETY: `self.len < self.cap` and `ptr` is properly aligned for `T`.
+        unsafe {
+            self.ptr.as_ptr().add(self.len).write(value);
+        }
+        self.len += 1;
+    }
+
+    #[allow(unsafe_code, reason = "copy T slice within capacity")]
+    fn extend_from_slice(&mut self, other: &[T]) {
+        let new_len = self
+            .len
+            .checked_add(other.len())
+            .expect("AnonVec length overflow");
+        assert!(new_len <= self.cap, "AnonVec capacity exceeded");
+        if !other.is_empty() {
+            // SAFETY: non-overlapping write of `Copy` values within `cap`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    other.as_ptr(),
+                    self.ptr.as_ptr().add(self.len),
+                    other.len(),
+                );
+            }
+            self.len = new_len;
+        }
+    }
+
+    const fn truncate(&mut self, len: usize) {
+        if len < self.len {
+            // `T: SpillPod` implies `Copy`, so no drop glue.
+            self.len = len;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl<T: SpillPod> Drop for AnonVec<T> {
+    #[allow(unsafe_code, reason = "munmap pairs with mmap_anonymous")]
+    fn drop(&mut self) {
+        // SAFETY: `(self.ptr, self.mapped_bytes)` came from `mmap_anonymous`.
+        let _ = unsafe {
+            rustix::mm::munmap(self.ptr.as_ptr().cast(), self.mapped_bytes)
+        };
+    }
+}
+
 /// One 4 MiB chunk inside [`super::compact::ChunkedBytes`].
 #[derive(Debug)]
 pub(super) enum ByteChunk {
-    Ram(Vec<u8>),
+    Ram(ChunkBytes),
     /// Written to the unlinked Stage 1 file and dropped from RAM while
     /// `Builder` is still walking; converted to `Spilled` on `finish_stage1`.
     Staged {
@@ -839,7 +1874,7 @@ impl ByteChunk {
     #[inline]
     pub(super) fn as_slice(&self) -> &[u8] {
         match self {
-            Self::Ram(v) => v,
+            Self::Ram(v) => v.as_slice(),
             Self::Spilled(m) => m.as_slice(),
             Self::Staged { .. } => {
                 panic!(
@@ -853,7 +1888,7 @@ impl ByteChunk {
 /// One 4 MiB chunk inside [`super::compact::ChunkedStrings`].
 #[derive(Debug)]
 pub(super) enum StrChunk {
-    Ram(String),
+    Ram(ChunkStr),
     Spilled(Arc<MappedStrSlice>),
 }
 
@@ -891,7 +1926,7 @@ impl StrChunk {
     #[inline]
     pub(super) fn as_str(&self) -> &str {
         match self {
-            Self::Ram(s) => s,
+            Self::Ram(s) => s.as_str(),
             Self::Spilled(m) => m.as_str(),
         }
     }
@@ -1140,7 +2175,7 @@ impl ChunkSpillWriter {
                 let Some(file) = self.file.as_mut() else {
                     break;
                 };
-                write_checked(file, vec)
+                write_checked(file, vec.as_slice())
             };
             if write_res.is_ok() {
                 let offset = self.file_len;
@@ -1185,7 +2220,7 @@ impl ChunkSpillWriter {
                 read_ok,
                 "failed to read back committed Stage 1 leaf chunk during RAM rollback"
             );
-            *chunk = ByteChunk::Ram(recovered);
+            *chunk = ByteChunk::Ram(ChunkBytes::from_vec(recovered));
         }
         drop(file);
         self.file_len = 0;
@@ -1261,7 +2296,8 @@ impl ChunkSpillWriter {
     }
 }
 
-/// A buffer that lives in RAM or in a read-only Stage 2 spill mapping.
+/// A buffer that lives in RAM (standard `Vec` or macOS direct anonymous `mmap`
+/// once past 4 MiB) or in a read-only Stage 2 / snapshot mapping.
 ///
 /// Reading (`Deref<Target = [T]>`) is uniform; mutating lazily copies back to
 /// RAM once without writing any extra bytes to disk; cloning a spilled buffer
@@ -1269,6 +2305,8 @@ impl ChunkSpillWriter {
 #[derive(Debug)]
 pub(super) enum Buf<T: SpillPod> {
     Ram(Vec<T>),
+    #[cfg(target_os = "macos")]
+    Anon(AnonVec<T>),
     Spilled(Arc<MappedSlice<T>>),
 }
 
@@ -1296,6 +2334,8 @@ impl<T: SpillPod> Buf<T> {
     pub(super) fn as_slice(&self) -> &[T] {
         match self {
             Self::Ram(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.as_slice(),
             Self::Spilled(m) => m.as_slice(),
         }
     }
@@ -1303,6 +2343,8 @@ impl<T: SpillPod> Buf<T> {
     pub(super) fn len(&self) -> usize {
         match self {
             Self::Ram(v) => v.len(),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.len(),
             Self::Spilled(m) => m.len(),
         }
     }
@@ -1310,6 +2352,8 @@ impl<T: SpillPod> Buf<T> {
     pub(super) fn capacity(&self) -> usize {
         match self {
             Self::Ram(v) => v.capacity(),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.capacity(),
             Self::Spilled(m) => m.len(),
         }
     }
@@ -1317,7 +2361,47 @@ impl<T: SpillPod> Buf<T> {
     pub(super) fn spilled_bytes(&self) -> u64 {
         match self {
             Self::Ram(_) => 0,
+            #[cfg(target_os = "macos")]
+            Self::Anon(_) => 0,
             Self::Spilled(m) => (m.len() * size_of::<T>()) as u64,
+        }
+    }
+
+    /// Reserve room with ~1.25× growth; on macOS switches to direct anonymous
+    /// `mmap` once the buffer reaches `ANON_THRESHOLD_BYTES` (4 MiB) so
+    /// dropping or spilling it bypasses `MallocLargeCache`.
+    pub(super) fn reserve_quarter(&mut self, additional: usize) {
+        let len = self.len();
+        let needed = len.checked_add(additional).expect("Buf length overflow");
+        if !matches!(self, Self::Spilled(_)) && needed <= self.capacity() {
+            return;
+        }
+        let next = if needed < 4096 {
+            needed.next_power_of_two()
+        } else {
+            needed.max(len + len / 4)
+        };
+        #[cfg(target_os = "macos")]
+        if next.saturating_mul(size_of::<T>()) >= ANON_THRESHOLD_BYTES
+            && let Ok(mut anon) = AnonVec::try_with_capacity(next)
+        {
+            anon.extend_from_slice(self.as_slice());
+            *self = Self::Anon(anon);
+            return;
+        }
+        match self {
+            Self::Ram(v) => v.reserve_exact(next - v.len()),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => {
+                let mut v = Vec::with_capacity(next);
+                v.extend_from_slice(a.as_slice());
+                *self = Self::Ram(v);
+            }
+            Self::Spilled(mapped) => {
+                let mut v = Vec::with_capacity(next);
+                v.extend_from_slice(mapped.as_slice());
+                *self = Self::Ram(v);
+            }
         }
     }
 
@@ -1327,50 +2411,81 @@ impl<T: SpillPod> Buf<T> {
         if let Self::Spilled(mapped) = self {
             #[cfg(test)]
             BUF_COW_COPIES.set(BUF_COW_COPIES.get() + 1);
-            let copy = super::copied(mapped.as_slice());
-            *self = Self::Ram(copy);
+            let slice = mapped.as_slice();
+            #[cfg(target_os = "macos")]
+            if slice.len().saturating_mul(size_of::<T>())
+                >= ANON_THRESHOLD_BYTES
+                && let Ok(anon) = AnonVec::try_from_slice_par(slice)
+            {
+                *self = Self::Anon(anon);
+            } else {
+                *self = Self::Ram(super::copied(slice));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                *self = Self::Ram(super::copied(slice));
+            }
         }
         match self {
             Self::Ram(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.as_mut_slice(),
             Self::Spilled(_) => unreachable!(),
         }
     }
 
     pub(super) fn truncate(&mut self, len: usize) {
         if let Self::Spilled(mapped) = self {
-            let mut copy = super::copied(mapped.as_slice());
-            copy.truncate(len);
-            *self = Self::Ram(copy);
+            let src = &mapped.as_slice()[..mapped.len().min(len)];
+            *self = Self::Ram(super::copied(src));
             return;
         }
         match self {
             Self::Ram(v) => v.truncate(len),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.truncate(len),
             Self::Spilled(_) => unreachable!(),
         }
     }
 
     pub(super) fn shrink_to_fit(&mut self) {
-        if let Self::Ram(v) = self {
-            v.shrink_to_fit();
+        match self {
+            Self::Ram(v) => v.shrink_to_fit(),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => {
+                // Untouched tail pages never fault; reallocate only if
+                // significant committed pages were truncated away.
+                if a.capacity() > a.len() + a.len() / 2
+                    && let Ok(exact) = AnonVec::try_from_slice_par(a.as_slice())
+                {
+                    *a = exact;
+                }
+            }
+            Self::Spilled(_) => {}
         }
     }
 
     pub(super) fn par_clone(&self) -> Self {
         match self {
             Self::Ram(v) => Self::Ram(super::copied(v)),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => AnonVec::try_from_slice_par(a.as_slice())
+                .map_or_else(
+                    |_| Self::Ram(super::copied(a.as_slice())),
+                    Self::Anon,
+                ),
             Self::Spilled(m) => Self::Spilled(Arc::clone(m)),
         }
     }
 
     pub(super) fn push(&mut self, value: T) {
-        if let Self::Spilled(mapped) = self {
-            let mut copy = super::copied(mapped.as_slice());
-            copy.push(value);
-            *self = Self::Ram(copy);
-            return;
+        if matches!(self, Self::Spilled(_)) || self.len() == self.capacity() {
+            self.reserve_quarter(1);
         }
         match self {
             Self::Ram(v) => v.push(value),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.push(value),
             Self::Spilled(_) => unreachable!(),
         }
     }
@@ -1378,19 +2493,25 @@ impl<T: SpillPod> Buf<T> {
     pub(super) fn clear(&mut self) {
         match self {
             Self::Ram(v) => v.clear(),
+            #[cfg(target_os = "macos")]
+            Self::Anon(_) => *self = Self::Ram(Vec::new()),
             Self::Spilled(_) => *self = Self::Ram(Vec::new()),
         }
     }
 
     pub(super) fn extend_from_slice(&mut self, other: &[T]) {
-        if let Self::Spilled(mapped) = self {
-            let mut copy = super::copied(mapped.as_slice());
-            copy.extend_from_slice(other);
-            *self = Self::Ram(copy);
+        if other.is_empty() {
             return;
+        }
+        if matches!(self, Self::Spilled(_))
+            || self.len().saturating_add(other.len()) > self.capacity()
+        {
+            self.reserve_quarter(other.len());
         }
         match self {
             Self::Ram(v) => v.extend_from_slice(other),
+            #[cfg(target_os = "macos")]
+            Self::Anon(a) => a.extend_from_slice(other),
             Self::Spilled(_) => unreachable!(),
         }
     }
@@ -1456,7 +2577,7 @@ fn plan_byte_chunks(
         let ByteChunk::Ram(vec) = chunk else {
             continue;
         };
-        if vec.is_empty() {
+        if vec.len() == 0 {
             continue;
         }
         let offset = *cursor;
@@ -1489,7 +2610,7 @@ fn plan_str_chunks(
         let StrChunk::Ram(s) = chunk else {
             continue;
         };
-        if s.is_empty() {
+        if s.len() == 0 {
             continue;
         }
         let offset = *cursor;
@@ -1607,17 +2728,35 @@ pub(super) fn seal_stage2<D, S, C>(
         }
     };
 
-    let mut cursor = 0usize;
-    let dirs_plan = plan_region(targets.dirs, &mut cursor, cap);
+    // Reserve room for the versioned container header at offset 0 and the
+    // trailing section table so ephemeral Stage 2 uses the exact same container
+    // layout as persistent snapshots while staying strictly within `cap`.
+    let section_table_reserve = 4 * 24
+        + 3 * 4
+        + (targets.leaves.len()
+            + targets.dict_strings.len()
+            + targets.dir_inline_strings.len())
+            * 16;
+    let Some(data_cap) = cap.checked_sub(section_table_reserve) else {
+        state.fallback = Some(SpillFallback::BudgetReached);
+        return;
+    };
+    if data_cap <= FIXED_HEADER_LEN {
+        state.fallback = Some(SpillFallback::BudgetReached);
+        return;
+    }
+
+    let mut cursor = FIXED_HEADER_LEN;
+    let dirs_plan = plan_region(targets.dirs, &mut cursor, data_cap);
     let (leaves_plans, leaves_skipped) =
-        plan_byte_chunks(targets.leaves, &mut cursor, cap);
+        plan_byte_chunks(targets.leaves, &mut cursor, data_cap);
     let (dict_plans, dict_skipped) =
-        plan_str_chunks(targets.dict_strings, &mut cursor, cap);
+        plan_str_chunks(targets.dict_strings, &mut cursor, data_cap);
     let (inline_plans, inline_skipped) =
-        plan_str_chunks(targets.dir_inline_strings, &mut cursor, cap);
-    let ids_plan = plan_region(targets.dict_ids, &mut cursor, cap);
-    let clones_plan = plan_region(targets.clones, &mut cursor, cap);
-    let shared_plan = plan_region(targets.shared, &mut cursor, cap);
+        plan_str_chunks(targets.dir_inline_strings, &mut cursor, data_cap);
+    let ids_plan = plan_region(targets.dict_ids, &mut cursor, data_cap);
+    let clones_plan = plan_region(targets.clones, &mut cursor, data_cap);
+    let shared_plan = plan_region(targets.shared, &mut cursor, data_cap);
 
     let dirs_skipped = dirs_plan.is_none()
         && !matches!(targets.dirs, Buf::Spilled(_))
@@ -1653,11 +2792,85 @@ pub(super) fn seal_stage2<D, S, C>(
 
     // Avoid creating a Stage 2 file when nothing meaningful fit in the
     // remaining budget (unless `dirs` itself fit).
-    if cursor == 0
+    if payload_bytes == 0
         || (dirs_plan.is_none() && payload_bytes < STAGE2_MIN_USEFUL_BYTES)
     {
         return;
     }
+
+    let section_table = SectionTable {
+        dirs: dirs_plan.as_ref().map_or_else(SectionSpan::default, |p| {
+            SectionSpan {
+                offset: p.offset as u64,
+                byte_len: p.byte_len as u64,
+                elem_len: p.elem_len as u64,
+            }
+        }),
+        dict_ids: ids_plan.as_ref().map_or_else(SectionSpan::default, |p| {
+            SectionSpan {
+                offset: p.offset as u64,
+                byte_len: p.byte_len as u64,
+                elem_len: p.elem_len as u64,
+            }
+        }),
+        shared: shared_plan.as_ref().map_or_else(SectionSpan::default, |p| {
+            SectionSpan {
+                offset: p.offset as u64,
+                byte_len: p.byte_len as u64,
+                elem_len: p.elem_len as u64,
+            }
+        }),
+        clones: clones_plan.as_ref().map_or_else(SectionSpan::default, |p| {
+            SectionSpan {
+                offset: p.offset as u64,
+                byte_len: p.byte_len as u64,
+                elem_len: p.elem_len as u64,
+            }
+        }),
+        leaves_chunks: leaves_plans
+            .iter()
+            .map(|p| ChunkSpan {
+                offset: p.offset as u64,
+                len: p.len as u64,
+            })
+            .collect(),
+        dict_str_chunks: dict_plans
+            .iter()
+            .map(|p| ChunkSpan {
+                offset: p.offset as u64,
+                len: p.len as u64,
+            })
+            .collect(),
+        inline_str_chunks: inline_plans
+            .iter()
+            .map(|p| ChunkSpan {
+                offset: p.offset as u64,
+                len: p.len as u64,
+            })
+            .collect(),
+    };
+    let sections_bytes = section_table.encode();
+    let sections_offset = cursor;
+    let total_file_len = sections_offset + sections_bytes.len();
+    let header = ContainerHeader {
+        version: CONTAINER_VERSION,
+        endianness: native_endian_tag(),
+        flags: 0,
+        dir_slot_size: size_of::<D>() as u8,
+        chunk_shift: super::compact::CHUNK_SHIFT as u8,
+        shared_clone_size: size_of::<S>() as u8,
+        partial_clone_size: size_of::<C>() as u8,
+        file_len: total_file_len as u64,
+        meta_offset: 0,
+        meta_len: 0,
+        sections_offset: sections_offset as u64,
+        sections_len: sections_bytes.len() as u64,
+        trailer_offset: 0,
+        trailer_len: 0,
+        payload_crc32: 0,
+        meta_crc32: 0,
+    };
+    let header_bytes = header.encode();
 
     let Ok(mut file) = create_scratch_file(&dir) else {
         state.fallback = Some(SpillFallback::IoError);
@@ -1666,6 +2879,8 @@ pub(super) fn seal_stage2<D, S, C>(
 
     let mut written = 0usize;
     let write_res = (|| -> io::Result<()> {
+        write_checked(&mut file, &header_bytes)?;
+        written += header_bytes.len();
         if let Some(plan) = &dirs_plan {
             pad_to(&mut file, &mut written, plan.offset)?;
             D::write_all_initialized(targets.dirs.as_slice(), &mut file)?;
@@ -1707,6 +2922,9 @@ pub(super) fn seal_stage2<D, S, C>(
             S::write_all_initialized(targets.shared.as_slice(), &mut file)?;
             written += plan.byte_len;
         }
+        pad_to(&mut file, &mut written, sections_offset)?;
+        write_checked(&mut file, &sections_bytes)?;
+        written += sections_bytes.len();
         Ok(())
     })();
 
@@ -2404,7 +3622,8 @@ mod tests {
             let mut chunks = Vec::with_capacity(n);
             MAYBE_SPILL_CHUNK_VISITS.set(0);
             for _ in 0..n {
-                chunks.push(ByteChunk::Ram(vec![0_u8; 64]));
+                chunks
+                    .push(ByteChunk::Ram(ChunkBytes::from_vec(vec![0_u8; 64])));
                 let completed = chunks.len();
                 writer.maybe_spill(&mut chunks, completed);
             }
@@ -2436,7 +3655,8 @@ mod tests {
             native: None,
         };
         let mut writer = ChunkSpillWriter::new(budget);
-        let mut chunks = vec![ByteChunk::Ram(vec![1_u8; 4096])];
+        let mut chunks =
+            vec![ByteChunk::Ram(ChunkBytes::from_vec(vec![1_u8; 4096]))];
         SCRATCH_FILE_OPENS.set(0);
         fault::with(fault::Plan::space(ample), || {
             writer.maybe_spill(&mut chunks, 1);
@@ -2468,7 +3688,8 @@ mod tests {
         };
         let mut writer = ChunkSpillWriter::new(budget);
         // Valid 1-byte length prefix (len=3) + 3 payload bytes = 4 bytes total.
-        let mut chunks = vec![ByteChunk::Ram(vec![3, 10, 20, 30])];
+        let mut chunks =
+            vec![ByteChunk::Ram(ChunkBytes::from_vec(vec![3, 10, 20, 30]))];
         fault::with(fault::Plan::space(ample), || {
             writer.maybe_spill(&mut chunks, 1);
         });
