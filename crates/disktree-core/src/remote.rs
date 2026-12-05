@@ -333,12 +333,17 @@ fn write_node(
 }
 
 pub fn read_snapshot(input: &mut impl BufRead) -> io::Result<Snapshot> {
-    read_snapshot_with_progress(input, &Shared::default())
+    read_snapshot_with_progress(
+        input,
+        &Shared::default(),
+        crate::tree::SpillPolicy::Off,
+    )
 }
 
 fn read_snapshot_with_progress(
     input: &mut impl BufRead,
     shared: &Shared,
+    spill: crate::tree::SpillPolicy,
 ) -> io::Result<Snapshot> {
     let header: Header = receive(input)?;
     check_platform(&header.platform)?;
@@ -365,7 +370,7 @@ fn read_snapshot_with_progress(
     };
     *shared.lock().expect("remote progress lock") = progress.clone();
     let mut published = Instant::now();
-    let mut tree = Tree::try_build(|builder| {
+    let mut tree = Tree::try_build_with_spill(spill, |builder| {
         let mut stack = Vec::<Built<'_>>::new();
         let mut line = String::new();
         let seen = crate::tree::Seen::new();
@@ -655,19 +660,28 @@ impl RemoteScan {
         archive: Option<crate::payload::Archive>,
     ) -> io::Result<Self> {
         let metric = request.options.metric;
+        // Keep spill local to this client: never send a local scratch path over
+        // SSH, and the Unix helper streams without holding a full tree in RAM.
+        let local_spill = request.options.spill.clone();
+        let mut wire_request = request.clone();
+        wire_request.options.spill = crate::tree::SpillPolicy::Off;
         Self::start(
             command,
             host,
-            Operation::Scan(request.clone()),
+            Operation::Scan(wire_request),
             archive,
             move |input, progress| {
-                let mut snapshot =
-                    read_snapshot_with_progress(input, progress)?;
+                let mut snapshot = read_snapshot_with_progress(
+                    input,
+                    progress,
+                    local_spill.clone(),
+                )?;
                 // The snapshot is already aggregated by size; another
                 // metric needs only its children reordered.
                 if metric != crate::tree::Metric::Bytes {
                     crate::tree::reorder(&mut snapshot.tree, metric);
                 }
+                snapshot.tree.seal_cold_buffers();
                 Ok(snapshot)
             },
         )
@@ -834,6 +848,47 @@ mod tests {
         let handle =
             RemoteScan::spawn_command(command, "dev", &request()).unwrap();
         wait(&handle).unwrap_err()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_scan_strips_local_spill_path_from_wire_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let captured = dir.path().join("wire.json");
+        let script = format!(
+            "IFS= read -r line; printf '%s\\n' \"$line\" > {}; exit 1",
+            crate::export::shell_quote(captured.to_str().unwrap())
+        );
+        let mut command = Command::new("sh");
+        command.args(["-c", &script]);
+        let req = Request {
+            options: ScanOptions {
+                spill: crate::tree::SpillPolicy::Bounded(
+                    crate::tree::SpillBudget {
+                        dir: Some(PathBuf::from("/local/secret-local-scratch")),
+                        ..crate::tree::SpillBudget::default()
+                    },
+                ),
+                ..ScanOptions::default()
+            },
+            ..request()
+        };
+        let handle =
+            RemoteScan::spawn_command(command, "dev", &req).expect("spawn");
+        assert!(wait(&handle).is_err());
+        let wire = std::fs::read_to_string(&captured).expect("captured wire");
+        assert!(
+            !wire.contains("secret-local-scratch"),
+            "local spill path leaked over SSH: {wire}"
+        );
+        let session: SessionRequest =
+            serde_json::from_str(wire.trim()).expect("valid session request");
+        match session.operation {
+            Operation::Scan(sent) => {
+                assert_eq!(sent.options.spill, crate::tree::SpillPolicy::Off);
+            }
+            Operation::Discover { .. } => panic!("expected scan request"),
+        }
     }
 
     #[cfg(unix)]
@@ -1318,7 +1373,11 @@ mod tests {
         let shared = Shared::default();
         let live = shared.clone();
         let worker = std::thread::spawn(move || {
-            read_snapshot_with_progress(&mut BufReader::new(input), &live)
+            read_snapshot_with_progress(
+                &mut BufReader::new(input),
+                &live,
+                crate::tree::SpillPolicy::Off,
+            )
         });
         output.write_all(header).unwrap();
         send(&mut output, &serde_json::json!({"enter": ""})).unwrap();
@@ -1380,9 +1439,12 @@ mod tests {
             let mut data = Vec::new();
             serve_session(session, &mut data).unwrap();
             let shared = Shared::default();
-            let snapshot =
-                read_snapshot_with_progress(&mut data.as_slice(), &shared)
-                    .unwrap();
+            let snapshot = read_snapshot_with_progress(
+                &mut data.as_slice(),
+                &shared,
+                crate::tree::SpillPolicy::Off,
+            )
+            .unwrap();
             assert_eq!(snapshot.tree.root().bytes, if dedup { 10 } else { 15 });
             assert_eq!(snapshot.tree.root().files, 3);
             let progress = shared.lock().unwrap();

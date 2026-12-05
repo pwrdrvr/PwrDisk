@@ -767,6 +767,7 @@ pub struct Disktree {
     /// Settings › Safety saved: read the policy again before the next
     /// mark is judged.
     _on_safety: gpui_kit::Subscription,
+    _on_spill: gpui_kit::Subscription,
     /// Moves focus off a control that stopped being drawn (see
     /// [`Disktree::refocus_lost`]). Registered on the first frame, the
     /// first place a window is at hand.
@@ -1206,6 +1207,11 @@ impl Disktree {
                     cx.notify();
                 },
             ),
+            _on_spill: cx.observe_global::<crate::spill::Saved>(|this, cx| {
+                this.options.spill =
+                    cx.global::<crate::spill::Saved>().0.clone();
+                cx.notify();
+            }),
             on_focus_lost: None,
         };
         if local && start {
@@ -6251,6 +6257,18 @@ pub fn restart_args(
         )
         .into(),
     );
+    match &options.spill {
+        disktree_core::tree::SpillPolicy::Off => {
+            args.push("--no-disk-spill".into());
+        }
+        disktree_core::tree::SpillPolicy::Bounded(budget) => {
+            args.push("--disk-spill".into());
+            if let Some(dir) = &budget.dir {
+                args.push("--spill-dir".into());
+                args.push(dir.as_os_str().to_owned());
+            }
+        }
+    }
     args.push("--depth".into());
     args.push(depth.to_string().into());
     args.push(root.as_os_str().to_owned());

@@ -80,6 +80,8 @@ pub struct Session {
     pub elapsed: Option<Duration>,
     /// "Balanced (8 workers)".
     pub power: String,
+    /// Privacy-safe disk spill summary ("Off", "Bounded (…)", never a path).
+    pub disk_spill: String,
     pub theme: String,
     pub follows_system: bool,
     pub zoom_percent: u32,
@@ -193,6 +195,7 @@ fn session_section(session: &Session) -> Section {
     }
     facts.push(fact("Marked", session.marked.to_string()));
     facts.push(fact("Power efficiency", session.power.clone()));
+    facts.push(fact("Disk spill", session.disk_spill.clone()));
     let theme = if session.follows_system {
         format!("{}, follows the system appearance", session.theme)
     } else {
@@ -318,6 +321,10 @@ fn session(app: &Disktree, cx: &App) -> Session {
         files: app.tree.as_ref().map(|tree| tree.root().files),
         elapsed: app.scan_elapsed,
         power: power.label(app.cpu_threads),
+        disk_spill: crate::spill::summary(
+            &app.options.spill,
+            app.tree.as_ref().map(|tree| tree.spill_stats()),
+        ),
         theme: cx.omarchy().name.to_string(),
         follows_system: crate::appearance::follows_system(app.home.as_deref()),
         zoom_percent,
@@ -401,6 +408,7 @@ mod tests {
                 files: Some(1_204),
                 elapsed: Some(Duration::from_millis(14_230)),
                 power: "Balanced (8 workers)".to_owned(),
+                disk_spill: "Off".to_owned(),
                 theme: "Tokyo Night".to_owned(),
                 follows_system: true,
                 zoom_percent: 100,
@@ -436,6 +444,7 @@ mod tests {
             "\n[Session]\nScan: SSH, allocated size, complete\n",
             "Files: 1,204 in 14.2 s\n",
             "Marked: 3\n",
+            "Disk spill: Off\n",
             "Theme: Tokyo Night, follows the system appearance\n",
             "Interface zoom: 100%\n",
         ] {
