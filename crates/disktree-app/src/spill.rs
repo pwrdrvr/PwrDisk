@@ -142,30 +142,58 @@ pub fn save(
 }
 
 /// Privacy-safe summary for Settings › Diagnostics (never includes paths).
-pub fn summary(policy: &SpillPolicy, stats: Option<SpillStats>) -> String {
-    match policy {
+///
+/// When a scanned tree is displayed (`active`), its own spill policy is paired
+/// with its `SpillStats`; if `next` differs in enabled mode (the user toggled
+/// Disk spill after scanning), the pending next-scan mode is noted separately.
+pub fn summary(
+    next: &SpillPolicy,
+    active: Option<(&SpillPolicy, SpillStats)>,
+) -> String {
+    let Some((tree_policy, stats)) = active else {
+        return mode_label(next).to_owned();
+    };
+    let mut text = match tree_policy {
         SpillPolicy::Off => "Off".to_owned(),
-        SpillPolicy::Bounded(_) => match stats {
-            None => "Bounded".to_owned(),
-            Some(stats) if stats.spilled_bytes() > 0 => {
-                let mut text = format!(
-                    "Bounded ({} spilled, {} written)",
-                    human_bytes(stats.spilled_bytes()),
-                    human_bytes(stats.bytes_written),
-                );
-                if let Some(reason) = stats.fallback {
-                    text.push_str("; ");
-                    text.push_str(fallback_label(reason));
-                }
-                text
+        SpillPolicy::Bounded(_) if stats.spilled_bytes() > 0 => {
+            let mut detail = format!(
+                "{} spilled, {} written",
+                human_bytes(stats.spilled_bytes()),
+                human_bytes(stats.bytes_written),
+            );
+            if let Some(reason) = stats.fallback {
+                detail.push_str("; ");
+                detail.push_str(fallback_label(reason));
             }
-            Some(stats) => match stats.fallback {
-                Some(reason) => {
-                    format!("Bounded (kept in RAM: {})", fallback_label(reason))
-                }
-                None => "Bounded (kept in RAM)".to_owned(),
-            },
+            format!("Bounded ({detail})")
+        }
+        SpillPolicy::Bounded(_) => match stats.fallback {
+            Some(reason) => {
+                format!("Bounded (kept in RAM: {})", fallback_label(reason))
+            }
+            None => "Bounded (kept in RAM)".to_owned(),
         },
+    };
+    let next_enabled = matches!(next, SpillPolicy::Bounded(_));
+    let tree_enabled = matches!(tree_policy, SpillPolicy::Bounded(_));
+    if next_enabled != tree_enabled {
+        let pending = format!("next scan: {}", mode_label(next));
+        if text.ends_with(')') {
+            text.pop();
+            text.push_str("; ");
+        } else {
+            text.push_str(" (");
+        }
+        text.push_str(&pending);
+        text.push(')');
+    }
+    text
+}
+
+const fn mode_label(policy: &SpillPolicy) -> &'static str {
+    match policy {
+        SpillPolicy::Off => "Off",
+        SpillPolicy::Bounded(_) => "Bounded",
     }
 }
 
@@ -256,24 +284,44 @@ mod tests {
             dir: Some(secret),
             ..SpillBudget::default()
         });
-        for stats in [
+        for active in [
             None,
-            Some(SpillStats::default()),
-            Some(SpillStats {
-                bytes_written: 10 * 1024 * 1024,
-                nodes_spilled_bytes: 8 * 1024 * 1024,
-                fallback: Some(SpillFallback::BudgetReached),
-                ..SpillStats::default()
-            }),
-            Some(SpillStats {
-                fallback: Some(SpillFallback::LowFreeSpace),
-                ..SpillStats::default()
-            }),
+            Some((&policy, SpillStats::default())),
+            Some((
+                &policy,
+                SpillStats {
+                    bytes_written: 10 * 1024 * 1024,
+                    nodes_spilled_bytes: 8 * 1024 * 1024,
+                    fallback: Some(SpillFallback::BudgetReached),
+                    ..SpillStats::default()
+                },
+            )),
+            Some((
+                &policy,
+                SpillStats {
+                    fallback: Some(SpillFallback::LowFreeSpace),
+                    ..SpillStats::default()
+                },
+            )),
         ] {
-            let text = summary(&policy, stats);
+            let text = summary(&policy, active);
             assert!(!text.contains("alice"), "{text}");
             assert!(!text.contains("private-scratch"), "{text}");
         }
         assert_eq!(summary(&SpillPolicy::Off, None), "Off");
+        // Switching next-scan policy never misattributes live tree stats.
+        assert_eq!(
+            summary(&policy, Some((&SpillPolicy::Off, SpillStats::default()))),
+            "Off (next scan: Bounded)"
+        );
+        let spilled = SpillStats {
+            bytes_written: 4 * 1024 * 1024,
+            nodes_spilled_bytes: 4 * 1024 * 1024,
+            ..SpillStats::default()
+        };
+        let pending_off = summary(&SpillPolicy::Off, Some((&policy, spilled)));
+        assert!(pending_off.starts_with("Bounded ("), "{pending_off}");
+        assert!(pending_off.contains("spilled"), "{pending_off}");
+        assert!(pending_off.ends_with("; next scan: Off)"), "{pending_off}");
     }
 }

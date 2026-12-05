@@ -6262,10 +6262,22 @@ pub fn restart_args(
             args.push("--no-disk-spill".into());
         }
         disktree_core::tree::SpillPolicy::Bounded(budget) => {
-            args.push("--disk-spill".into());
-            if let Some(dir) = &budget.dir {
-                args.push("--spill-dir".into());
-                args.push(dir.as_os_str().to_owned());
+            match &budget.dir {
+                Some(dir) if dir.is_dir() => {
+                    args.push("--disk-spill".into());
+                    args.push("--spill-dir".into());
+                    args.push(dir.as_os_str().to_owned());
+                }
+                // If the user's configured scratch folder is unavailable (for
+                // example an unmounted external drive), keep the restarted process
+                // in RAM rather than failing CLI validation or silently spilling
+                // onto the boot volume's default temp folder.
+                Some(_) => {
+                    args.push("--no-disk-spill".into());
+                }
+                None => {
+                    args.push("--disk-spill".into());
+                }
             }
         }
     }

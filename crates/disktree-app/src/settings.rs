@@ -238,6 +238,16 @@ pub struct SettingsWindow {
     /// opens, whenever General is shown and after a pick is saved, never
     /// while drawing.
     pub spill: Result<crate::spill::SpillSettings, String>,
+    /// Cached `dir.is_dir()` probe for the configured scratch folder, updated
+    /// alongside `spill` so `general()` performs zero filesystem I/O on draw.
+    spill_dir_available: bool,
+    /// True after a failed save kept a disk-spill pick session-only, so
+    /// returning to General does not overwrite it with stale disk state.
+    spill_session_only: bool,
+    /// Whether `show(Pane::General)` may reload `disk-spill.json`. Disabled by
+    /// default in tests and screenshot builds until a test calls
+    /// `reload_spill()` against its own temporary settings folder.
+    spill_reload_enabled: bool,
     focus: FocusHandle,
     pub pane_scroll: gpui_kit::ScrollHandle,
     strip_drag: bool,
@@ -255,16 +265,21 @@ impl SettingsWindow {
         let updates_dir = updater::settings_dir();
         // Screenshot runs and headless tests must never read the operator's
         // saved spill preference or leak a scratch folder path.
-        let spill = if cfg!(any(test, feature = "screenshots")) {
-            Ok(crate::spill::SpillSettings::default())
-        } else {
+        let spill_reload_enabled = !cfg!(any(test, feature = "screenshots"));
+        let spill = if spill_reload_enabled {
             crate::spill::load(updates_dir.as_deref())
+        } else {
+            Ok(crate::spill::SpillSettings::default())
         };
+        let spill_dir_available = Self::probe_spill_dir(&spill);
         Self {
             pane,
             updates_row: updater::selection().resolve(&installed).index(),
             safety: crate::safety::load_policy(updates_dir.as_deref()),
             spill,
+            spill_dir_available,
+            spill_session_only: false,
+            spill_reload_enabled,
             updates_dir,
             diagnostics: diagnostics::collect(cx),
             copied: None,
@@ -281,14 +296,21 @@ impl SettingsWindow {
         }
     }
 
-    fn show(&mut self, pane: Pane, cx: &mut Context<'_, Self>) {
+    pub(crate) fn show(&mut self, pane: Pane, cx: &mut Context<'_, Self>) {
         self.pane = pane;
         self.copied = None;
         self.diagnostics = diagnostics::collect(cx);
         if pane == Pane::Safety {
             self.reload_safety();
-        } else if pane == Pane::General && self.updates_dir.is_some() {
-            self.reload_spill();
+        } else if pane == Pane::General {
+            if self.spill_reload_enabled
+                && !self.spill_session_only
+                && self.updates_dir.is_some()
+            {
+                self.reload_spill();
+            } else {
+                self.spill_dir_available = Self::probe_spill_dir(&self.spill);
+            }
         }
         cx.notify();
     }
@@ -306,9 +328,22 @@ impl SettingsWindow {
         work::SAFETY_LOADS.set(work::SAFETY_LOADS.get() + 1);
     }
 
+    fn probe_spill_dir(
+        spill: &Result<crate::spill::SpillSettings, String>,
+    ) -> bool {
+        spill
+            .as_ref()
+            .ok()
+            .and_then(|settings| settings.dir.as_deref())
+            .is_none_or(std::path::Path::is_dir)
+    }
+
     /// Read the saved disk-spill preference again.
     pub fn reload_spill(&mut self) {
+        self.spill_reload_enabled = true;
+        self.spill_session_only = false;
         self.spill = crate::spill::load(self.updates_dir.as_deref());
+        self.spill_dir_available = Self::probe_spill_dir(&self.spill);
     }
 
     fn copy(
@@ -707,7 +742,9 @@ impl SettingsWindow {
                 self.note = Some(format!(
                     "Disk spill applies until PwrDisk quits: {error}"
                 ));
+                self.spill_session_only = true;
                 self.spill = Ok(next);
+                self.spill_dir_available = Self::probe_spill_dir(&self.spill);
             }
         }
         cx.set_global(crate::spill::Saved(policy));
@@ -825,12 +862,13 @@ impl SettingsWindow {
                         .child(shown)
                         .into_any_element(),
                 ];
-                if !path.is_dir() {
+                if !self.spill_dir_available {
                     rows.push(
                         readable(
                             "disk-spill-dir-missing",
                             "Folder is currently unavailable; scans stay in RAM.",
                         )
+                        .debug_selector(|| "disk-spill-dir-missing".into())
                         .text_size(text::CAPTION)
                         .text_color(theme.warning)
                         .child(

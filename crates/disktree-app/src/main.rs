@@ -155,7 +155,7 @@ options:
                         best-effort host CPU budget; 0 disables it (80)
       --metric files    rank by file count instead of bytes
       --disk-spill      spill cold scan tables to unlinked temporary files
-                        (up to 2 GiB; falls back to RAM when space is low)
+                        (up to 2 GiB; uses system temp unless --spill-dir is given)
       --no-disk-spill   keep all scan tables in RAM (overrides Settings)
       --spill-dir DIR   directory for temporary disk-spill files
                         (implies --disk-spill)
@@ -558,6 +558,7 @@ fn parse_args_with_saved(
     };
     let mut spill_enabled = saved_spill.enabled;
     let mut spill_dir = saved_spill.dir;
+    let mut cli_spill_dir = false;
     let mut power = Some(preset);
     let mut sizes = None;
     let mut depth = 3_u32;
@@ -683,7 +684,12 @@ fn parse_args_with_saved(
                     ),
                 };
             }
-            "--disk-spill" => spill_enabled = true,
+            "--disk-spill" => {
+                spill_enabled = true;
+                if !cli_spill_dir {
+                    spill_dir = None;
+                }
+            }
             "--no-disk-spill" => spill_enabled = false,
             "--spill-dir" => {
                 let raw =
@@ -704,6 +710,7 @@ fn parse_args_with_saved(
                 );
                 spill_dir = Some(dir);
                 spill_enabled = true;
+                cli_spill_dir = true;
             }
             // Launch Services added a process serial number when opening an
             // app from Finder until OS X 10.9, and some launchers still do.
@@ -1094,6 +1101,32 @@ mod argument_tests {
         )
         .expect("from saved");
         assert_eq!(args.options.spill, saved.to_policy());
+
+        let args = parse_args_with_saved(
+            arguments(&["--disk-spill"]),
+            power::PowerEfficiency::default(),
+            loaded.clone(),
+        )
+        .expect("override default dir");
+        assert_eq!(
+            args.options.spill,
+            SpillPolicy::Bounded(SpillBudget::default()),
+            "--disk-spill without --spill-dir clears saved scratch dir"
+        );
+
+        let args = parse_args_with_saved(
+            arguments(&["--spill-dir", scratch_str, "--disk-spill"]),
+            power::PowerEfficiency::default(),
+            loaded.clone(),
+        )
+        .expect("explicit dir kept");
+        assert_eq!(
+            args.options.spill,
+            SpillPolicy::Bounded(SpillBudget {
+                dir: Some(scratch_path.clone()),
+                ..SpillBudget::default()
+            })
+        );
 
         let args = parse_args_with_saved(
             arguments(&["--no-disk-spill"]),

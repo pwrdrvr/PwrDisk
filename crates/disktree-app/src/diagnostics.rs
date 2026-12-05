@@ -323,7 +323,9 @@ fn session(app: &Disktree, cx: &App) -> Session {
         power: power.label(app.cpu_threads),
         disk_spill: crate::spill::summary(
             &app.options.spill,
-            app.tree.as_ref().map(|tree| tree.spill_stats()),
+            app.tree
+                .as_ref()
+                .map(|tree| (tree.spill_policy(), tree.spill_stats())),
         ),
         theme: cx.omarchy().name.to_string(),
         follows_system: crate::appearance::follows_system(app.home.as_deref()),

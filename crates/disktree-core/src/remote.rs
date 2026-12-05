@@ -852,30 +852,71 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn remote_scan_strips_local_spill_path_from_wire_request() {
+    fn remote_scan_strips_wire_spill_and_spills_client_tree_locally() {
         let dir = tempfile::tempdir().unwrap();
+        let tree_root = dir.path().join("tree");
+        std::fs::create_dir(&tree_root).unwrap();
+        for i in 0..8 {
+            let sub = tree_root.join(format!("dir-{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            for j in 0..8 {
+                std::fs::write(
+                    sub.join(format!("file-{j}.bin")),
+                    vec![b'x'; 64],
+                )
+                .unwrap();
+            }
+        }
+        let mut response = Vec::new();
+        serve_request(
+            Request {
+                root: Some(tree_root.clone()),
+                disk: false,
+                options: ScanOptions {
+                    apparent_size: true,
+                    ..ScanOptions::default()
+                },
+            },
+            &mut response,
+        )
+        .expect("serve fixture");
+        let response_path = dir.path().join("response.jsonl");
+        std::fs::write(&response_path, &response).unwrap();
+
+        let scratch = dir.path().join("secret-local-scratch");
+        std::fs::create_dir(&scratch).unwrap();
         let captured = dir.path().join("wire.json");
         let script = format!(
-            "IFS= read -r line; printf '%s\\n' \"$line\" > {}; exit 1",
-            crate::export::shell_quote(captured.to_str().unwrap())
+            "IFS= read -r line; printf '%s\\n' \"$line\" > {}; cat {}",
+            crate::export::shell_quote(captured.to_str().unwrap()),
+            crate::export::shell_quote(response_path.to_str().unwrap()),
         );
         let mut command = Command::new("sh");
         command.args(["-c", &script]);
+        let local_spill =
+            crate::tree::SpillPolicy::Bounded(crate::tree::SpillBudget {
+                min_spill_bytes: 0,
+                max_write_bytes: 16 * 1024 * 1024,
+                min_free_bytes: 0,
+                min_free_percent: 0,
+                max_free_divisor: 0,
+                spill_sealed_nodes: true,
+                dir: Some(scratch),
+            });
         let req = Request {
+            root: Some(tree_root),
             options: ScanOptions {
-                spill: crate::tree::SpillPolicy::Bounded(
-                    crate::tree::SpillBudget {
-                        dir: Some(PathBuf::from("/local/secret-local-scratch")),
-                        ..crate::tree::SpillBudget::default()
-                    },
-                ),
+                apparent_size: true,
+                spill: local_spill.clone(),
                 ..ScanOptions::default()
             },
             ..request()
         };
         let handle =
             RemoteScan::spawn_command(command, "dev", &req).expect("spawn");
-        assert!(wait(&handle).is_err());
+        let snapshot = wait(&handle).expect("remote snapshot");
+
+        // Local spill configuration must never leak onto the SSH wire.
         let wire = std::fs::read_to_string(&captured).expect("captured wire");
         assert!(
             !wire.contains("secret-local-scratch"),
@@ -888,6 +929,19 @@ mod tests {
                 assert_eq!(sent.options.spill, crate::tree::SpillPolicy::Off);
             }
             Operation::Discover { .. } => panic!("expected scan request"),
+        }
+
+        // The client still builds and seals the received tree using local_spill.
+        assert_eq!(snapshot.tree.root().files, 64);
+        assert_eq!(snapshot.tree.root().bytes, 64 * 64);
+        assert_eq!(snapshot.tree.spill_policy(), &local_spill);
+        let stats = snapshot.tree.spill_stats();
+        assert_ne!(stats.fallback, Some(crate::tree::SpillFallback::IoError));
+        if stats.fallback != Some(crate::tree::SpillFallback::MemoryBackedFs) {
+            assert!(
+                stats.bytes_written > 0 && stats.spilled_bytes() > 0,
+                "expected client-side spill and Stage 2 seal, got {stats:?}"
+            );
         }
     }
 
