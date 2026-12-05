@@ -1004,6 +1004,18 @@ fn prune_for_incoming_preserves_active_temp_files_and_cleans_stale_ones() {
         !stale_tmp.exists(),
         "prune_for_incoming should still clean stale crashed .writing-*.tmp files"
     );
+    assert!(
+        cache
+            .invalidate_root(Path::new("/root-concurrent"), PathStyle::Native)
+            .expect("invalidate existing"),
+        "invalidate_root must remove the cached snapshot for that root"
+    );
+    assert!(
+        !cache
+            .invalidate_root(Path::new("/root-concurrent"), PathStyle::Native)
+            .expect("invalidate missing"),
+        "second invalidate_root is a clean no-op"
+    );
 }
 
 #[cfg(target_os = "macos")]

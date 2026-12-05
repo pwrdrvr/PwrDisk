@@ -2282,6 +2282,22 @@ impl SnapshotCache {
         }
     }
 
+    /// Delete the cached snapshot for `(root, path_style)`, if present (e.g.
+    /// immediately after files under `root` are removed). Returns `Ok(true)` if
+    /// a cached file was removed.
+    pub fn invalidate_root(
+        &self,
+        root: &Path,
+        path_style: PathStyle,
+    ) -> io::Result<bool> {
+        let path = self.path_for(root, path_style);
+        match fs::remove_file(&path) {
+            Ok(()) => Ok(true),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Delete every cached `.pwrdisk` and temporary `.writing-*.tmp` file in
     /// this cache directory, leaving any unrelated files untouched.
     pub fn clear(&self) -> io::Result<ClearReport> {

@@ -916,6 +916,12 @@ pub struct Disktree {
     pub agent: Option<crate::agent::AgentLink>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StartMode {
+    Choose,
+    Open { fresh: bool },
+}
+
 impl Disktree {
     #[cfg(any(test, all(feature = "screenshots", target_os = "macos")))]
     pub fn new(
@@ -935,7 +941,35 @@ impl Disktree {
         remote_disk: bool,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::build(root_path, options, depth, remote, remote_disk, true, cx)
+        Self::build(
+            root_path,
+            options,
+            depth,
+            remote,
+            remote_disk,
+            StartMode::Open { fresh: false },
+            cx,
+        )
+    }
+
+    /// Open `root_path` bypassing any cached snapshot on launch (`--fresh`).
+    pub fn open_fresh(
+        root_path: PathBuf,
+        options: ScanOptions,
+        depth: u32,
+        remote: Option<String>,
+        remote_disk: bool,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::build(
+            root_path,
+            options,
+            depth,
+            remote,
+            remote_disk,
+            StartMode::Open { fresh: true },
+            cx,
+        )
     }
 
     /// Startup without a scan: discovering roots is not consent to walk one.
@@ -945,7 +979,15 @@ impl Disktree {
         remote: Option<String>,
         cx: &mut Context<'_, Self>,
     ) -> Self {
-        Self::build(PathBuf::new(), options, depth, remote, false, false, cx)
+        Self::build(
+            PathBuf::new(),
+            options,
+            depth,
+            remote,
+            false,
+            StartMode::Choose,
+            cx,
+        )
     }
 
     fn build(
@@ -954,9 +996,10 @@ impl Disktree {
         depth: u32,
         remote: Option<String>,
         remote_disk: bool,
-        start: bool,
+        mode: StartMode,
         cx: &mut Context<'_, Self>,
     ) -> Self {
+        let start = !matches!(mode, StartMode::Choose);
         let local = remote.is_none();
         let home = if local { std::env::home_dir() } else { None };
         let space = if local && start {
@@ -990,8 +1033,8 @@ impl Disktree {
             disktree_core::snapshot::default_cache_dir()
         };
         let cache_snapshots =
-            snapshot_settings_path.as_deref().is_some_and(|path| {
-                crate::snapshot_store::load(path).unwrap_or(false)
+            snapshot_settings_path.as_deref().is_none_or(|path| {
+                crate::snapshot_store::load(path).unwrap_or(true)
             });
         let mut tree = Self {
             root_path,
@@ -1262,13 +1305,16 @@ impl Disktree {
             tree.file_table = file_table_readable(&tree.root_path);
             disktree_core::removal::prime_mount_points();
         }
-        if start {
-            let root = tree.root_path.clone();
-            if !(local && tree.try_rehydrate_cached(&root, cx)) {
-                tree.start_scan(cx);
+        match mode {
+            StartMode::Open { fresh } => {
+                let root = tree.root_path.clone();
+                if !(local && !fresh && tree.try_rehydrate_cached(&root, cx)) {
+                    tree.start_scan(cx);
+                }
             }
-        } else {
-            tree.open_volumes(cx);
+            StartMode::Choose => {
+                tree.open_volumes(cx);
+            }
         }
         Self::start_space_ticker(cx);
         tree
@@ -4901,6 +4947,11 @@ impl Disktree {
             invalidate_display_space_cache(&self.root_path);
             // What went stays drawn, as removed, until a scan: a rescan
             // of a whole disk takes minutes and is asked for, never implied.
+            if !removed.is_empty()
+                || self.removal_mode == RemovalMode::OwnerCleanup
+            {
+                self.invalidate_cached_snapshot();
+            }
             if self.removal_mode == RemovalMode::OwnerCleanup {
                 // Owner success does not mean the cache directory vanished.
                 // Partial failure can change it too. A fresh tree is required.

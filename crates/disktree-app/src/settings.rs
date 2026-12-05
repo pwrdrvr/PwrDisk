@@ -268,8 +268,8 @@ impl SettingsWindow {
             disktree_core::snapshot::default_cache_dir()
         };
         let cache_snapshots =
-            snapshot_settings_path.as_deref().is_some_and(|path| {
-                crate::snapshot_store::load(path).unwrap_or(false)
+            snapshot_settings_path.as_deref().is_none_or(|path| {
+                crate::snapshot_store::load(path).unwrap_or(true)
             });
         let cache_summary = snapshots_dir.as_deref().map_or((0, 0), |dir| {
             disktree_core::snapshot::SnapshotCache::new(dir.to_path_buf())
@@ -823,7 +823,7 @@ impl SettingsWindow {
             .child(card("Scan cache", None, theme)
                 .child(field(
                     "Cache scan snapshots",
-                    Some("Off by default. Saves compact read-only mmap snapshots in your OS cache folder, respecting free-space and retention limits."),
+                    Some("On by default. Caches compact read-only mmap snapshots in your OS cache folder for faster startup, respecting free-space and retention limits."),
                     vec![cache_toggle.into_any_element()],
                     theme,
                 ))

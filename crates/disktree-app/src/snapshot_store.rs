@@ -1,11 +1,11 @@
-//! Opt-in compact scan snapshots: explicit Save / Open and an off-by-default
-//! per-root scan cache under the OS user cache directory.
+//! Compact scan snapshots: explicit Save / Open and an on-by-default
+//! per-root scan cache under the OS user cache directory for fast startup.
 //!
-//! Saving and loading snapshots are opt-in and off by default. When enabled in
-//! Settings › General (or invoked explicitly via File › Save / Open Scan
-//! Snapshot), snapshots use `disktree_core::snapshot`'s read-only `mmap`
-//! container with `0700`/`0600` permissions, live free-space guardrails, and
-//! retention/size caps.
+//! Automatic per-root caching is on by default (matching upstream disktree) and
+//! can be disabled or cleared in Settings › General (or bypassed on launch with
+//! `--fresh` / `--no-cache`). Snapshots use `disktree_core::snapshot`'s
+//! read-only `mmap` container with `0700`/`0600` permissions, live free-space
+//! guardrails, and retention/size caps.
 //!
 //! A rehydrated snapshot stays clearly flagged via [`SnapshotOrigin`]: the
 //! window shows its age, warns on marking, offers quick actions to re-scan the
@@ -54,12 +54,12 @@ pub struct SnapshotOrigin {
     pub cached: bool,
 }
 
-/// Where the opt-in scan-cache preference is stored (`off` by default).
+/// Where the scan-cache preference is stored (`on` by default).
 pub fn settings_path() -> Option<PathBuf> {
     crate::power::config_base().map(|base| base.join("pwrdisk/scan-cache"))
 }
 
-/// Load the opt-in scan-cache preference: **false (off) by default**.
+/// Load the scan-cache preference: **true (on) by default**.
 pub fn load(path: &Path) -> io::Result<bool> {
     match std::fs::read_to_string(path) {
         Ok(value) => match value.trim() {
@@ -70,7 +70,7 @@ pub fn load(path: &Path) -> io::Result<bool> {
                 "unknown scan cache setting",
             )),
         },
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
         Err(error) => Err(error),
     }
 }
@@ -138,12 +138,12 @@ impl Disktree {
         ))
     }
 
-    /// Reload the opt-in scan-cache preference after Settings changes it.
+    /// Reload the scan-cache preference after Settings changes it.
     pub(crate) fn reload_snapshot_cache_setting(&mut self) {
         self.cache_snapshots = self
             .snapshot_settings_path
             .as_deref()
-            .is_some_and(|path| load(path).unwrap_or(false));
+            .is_none_or(|path| load(path).unwrap_or(true));
     }
 
     /// Why the current tree cannot be saved as a snapshot right now, or `None`.
@@ -520,6 +520,19 @@ impl Disktree {
             .detach();
     }
 
+    /// Delete any cached snapshot for the current root (called when files are
+    /// removed so the next launch never rehydrates pre-removal sizes).
+    pub(crate) fn invalidate_cached_snapshot(&self) {
+        if self.remote.is_some() {
+            return;
+        }
+        let Some(dir) = self.snapshots_dir.clone() else {
+            return;
+        };
+        let _ = SnapshotCache::new(dir)
+            .invalidate_root(&self.root_path, self.path_style());
+    }
+
     /// The directory that the quick "Rescan folder" action targets: the
     /// selected directory if a directory is selected, otherwise the directory
     /// currently open on screen.
@@ -566,11 +579,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scan_cache_setting_is_off_by_default_and_round_trips() {
+    fn scan_cache_setting_is_on_by_default_and_round_trips() {
         let temp = tempfile::tempdir().expect("tempdir");
         let path = temp.path().join("pwrdisk/scan-cache");
-        assert!(!load(&path).expect("missing"), "off by default");
-        for on in [true, false, true] {
+        assert!(load(&path).expect("missing"), "on by default");
+        for on in [false, true, false] {
             save(&path, on).expect("save");
             assert_eq!(load(&path).expect("load"), on);
         }

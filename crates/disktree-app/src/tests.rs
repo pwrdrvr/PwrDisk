@@ -16774,9 +16774,20 @@ fn marking_on_cached_snapshot_warns_and_preserves_live_preflight(
     draw(cx);
     assert!(cx.debug_bounds("cached-review-warning").is_some());
 
-    // Confirming removal still executes live on-disk worker preflight and
-    // removes the real directory (including the post-snapshot file).
+    let cache_dir = tempfile::tempdir().expect("cache tempdir");
+    let cache = disktree_core::snapshot::SnapshotCache::new(
+        cache_dir.path().to_path_buf(),
+    );
+    let cached_snap_path = cache.path_for(temp.path(), PathStyle::Native);
+    std::fs::copy(&snap_path, &cached_snap_path).expect("copy to cache");
+    assert!(cached_snap_path.exists());
+
+    // Confirming removal still executes live on-disk worker preflight,
+    // removes the real directory (including the post-snapshot file), and
+    // invalidates the root's cached snapshot so the next launch never reloads
+    // pre-removal sizes.
     update(&view, cx, |app, cx| {
+        app.snapshots_dir = Some(cache_dir.path().to_path_buf());
         app.commit(false, cx);
         app.confirm_delete(cx);
     });
@@ -16793,6 +16804,10 @@ fn marking_on_cached_snapshot_warns_and_preserves_live_preflight(
     assert!(
         !temp.path().join("junk").exists(),
         "live removal preflight and delete must remove junk on disk"
+    );
+    assert!(
+        !cached_snap_path.exists(),
+        "finished removal must invalidate the root's cached snapshot"
     );
 }
 
@@ -16862,7 +16877,7 @@ fn rescan_selected_directory_replaces_cached_snapshot_with_live_scan(
 }
 
 #[gpui_kit::test]
-fn settings_scan_cache_defaults_off_and_clears_cached_snapshots(
+fn settings_scan_cache_defaults_on_and_clears_cached_snapshots(
     cx: &TestAppContext,
 ) {
     use disktree_core::path_style::PathStyle;
@@ -16922,20 +16937,20 @@ fn settings_scan_cache_defaults_off_and_clears_cached_snapshots(
         let this = view.read(cx);
         (this.cache_snapshots, this.cache_summary.0)
     });
-    assert!(!enabled, "scan cache must be off by default");
+    assert!(enabled, "scan cache must be on by default");
     assert_eq!(count, 1);
     assert!(win.debug_bounds("snapshot-cache-toggle").is_some());
     assert!(win.debug_bounds("clear-snapshot-cache").is_some());
 
-    // Opt in -> persists "on"; opt out -> persists "off".
-    win.update(|_, cx| {
-        view.update(cx, |this, cx| this.set_cache_snapshots(true, cx));
-    });
-    assert!(crate::snapshot_store::load(&setting_path).expect("load on"));
+    // Opt out -> persists "off"; opt back in -> persists "on".
     win.update(|_, cx| {
         view.update(cx, |this, cx| this.set_cache_snapshots(false, cx));
     });
     assert!(!crate::snapshot_store::load(&setting_path).expect("load off"));
+    win.update(|_, cx| {
+        view.update(cx, |this, cx| this.set_cache_snapshots(true, cx));
+    });
+    assert!(crate::snapshot_store::load(&setting_path).expect("load on"));
 
     // Clear cached snapshots control removes the `.pwrdisk` file.
     win.update(|_, cx| {
