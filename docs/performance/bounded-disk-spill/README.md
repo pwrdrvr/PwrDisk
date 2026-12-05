@@ -76,9 +76,10 @@ entries**).
 
 1. **Never make disk writes mandatory for scanning or browsing.** A full disk is
    the primary reason a user opens PwrDisk.
-2. **Never repeat full paths or serialize JSON/NDJSON.** PwrDisk already stores
-   single-component names once (~20 B/entry) in a flat UTF-8 buffer and
-   index-addressed 64-byte `Slot`s.
+2. **Never repeat full paths or serialize JSON/NDJSON.** PwrDisk's compact tree
+   layout (PR #190) already stores directories in 28-byte `DirSlot`s, packed
+   variable-width leaf blocks in 4 MiB `ChunkedBytes` arenas, and deduplicated
+   repeated names in `NameDict` (~14–16 B/entry total).
 3. **Never write compressed formats that require full-file gunzip scans to read
    back.** Read-only `mmap` of exact flat buffers gives O(1) random access and
    lets the OS page cache handle residency and eviction.
@@ -89,26 +90,30 @@ entries**).
 
 ## 2. PwrDisk Bounded-Write Spill Design
 
-### Baseline memory anatomy & coordination with in-RAM compaction
+### Compact storage anatomy (post-PR #190)
 
-PwrDisk v0.27.1 holds a scanned tree in a small set of flat, index-addressed
-buffers (`crates/disktree-core/src/index.rs`, `index/records.rs`):
+PwrDisk stores a scanned tree in compact, flat, index-addressed buffers
+(`crates/disktree-core/src/index.rs`, `index/compact.rs`, `index/leaves.rs`,
+`index/names.rs`, `index/records.rs`, `index/sharings.rs`):
 
-- `nodes: Vec<Slot>` — 64 B/node (zero struct padding): ~3.07 GiB at 51.5M
-  entries (43.8M files / 7.7M dirs).
-- `names: String` — length-prefixed single-component UTF-8 (~20 B/node):
-  **~1.03 GiB** at 51.5M entries.
+- `leaves: ChunkedBytes` — variable-width packed leaf blocks (LEB128 sizes,
+  delta mtimes, 2–3 B dictionary IDs, inline singleton names, skip checkpoints)
+  in fixed 4 MiB chunks: **~400–440 MiB** on a ~49.1M-entry whole disk (41.66M
+  files / 7.45M dirs).
+- `dirs: Buf<DirSlot>` — 28 B/dir (zero struct padding): **~199 MiB** at 7.45M
+  directories.
+- `names: NameDict` — `strings: ChunkedStrings` (interned repeated names),
+  `dir_inline: ChunkedStrings` (singleton dir names), and `ids: Buf<u32>`:
+  **~62.5 MiB** on a whole disk.
 - `allocations: Records` (`SharedClone` 16 B interned, `PartialClone` 24 B,
-  `Linked` 16 B, `Full` 96 B) + `sharings: Vec<Sharing>` + `both`: ~0.95 GiB
-  delta when APFS clone accounting is enabled.
+  `Linked` 16 B, `Full` 96 B) + `sharings: SharingTable` + `dir_sharings`:
+  **~50–90 MiB** delta when APFS clone accounting is enabled.
 
-A complementary effort is shrinking the in-RAM `Slot` and side-table layout by
-~80%. Notice that **entry names are incompressible UTF-8 entropy**: once `Slot`
-shrinks from 64 B toward ~12–16 B, `names` (~20 B/node) grows from ~22% of the
-tree to **55–65% of total tree memory**. Spilling at the buffer abstraction
-layer (`NamesBuf` and `Buf<T: SpillPod>`) stays 100% orthogonal to whatever
-in-RAM record layout lands, and immediately carries the new smaller `Slot`s into
-Stage 2 as well.
+Total resting storage is **~698 MiB** (clones off) to **~781 MiB** (clones on)
+on a 49.1M-entry whole disk. Spilling writes these exact compact buffers
+verbatim (1.00× write amplification, zero re-encoding), so **both Stage 1 and
+Stage 2 fit easily inside the default 2 GiB write cap** (~682–740 MiB total,
+~14–15 MiB per million entries).
 
 ### Two-stage ephemeral spill architecture
 
@@ -167,8 +172,8 @@ then seal and map **read-only (`PROT_READ | MAP_SHARED` on Unix; `PAGE_READONLY`
 
 | Parameter | Default | Justification |
 | --- | --- | --- |
-| `min_spill_bytes` | **32 MiB** | Small/medium scans (~< 1.5M entries) stay 100% in RAM and write **0 bytes**. |
-| `max_write_bytes` | **2 GiB** | Hard per-scan ceiling across Stage 1 + Stage 2. At ~20–25 MiB per 1M entries for `names`, Stage 1 fits a 51.5M-entry whole-disk scan (~1.03 GiB) with ~1 GiB to spare; Stage 2 fits today's 17.7M-entry worktrees (~1.5 GiB total) and will also fit a 51.5M-entry `/` scan (~1.8 GiB total) once in-RAM compaction shrinks `Slot` by ~80%. Compared to typical NVMe TBW ratings (300–1,200 TBW), a 2 GiB worst-case cap is < 0.0007% of drive endurance per whole-disk scan and 2–3× smaller than diskhound's single-scan writes. |
+| `min_spill_bytes` | **32 MiB** | Small/medium scans (~< 2M entries) stay 100% in RAM and write **0 bytes**. |
+| `max_write_bytes` | **2 GiB** | Hard per-scan ceiling across Stage 1 + Stage 2. On PR #190's compact layout (~14–15 MiB per 1M entries), a ~49.1M-entry whole-disk scan writes only **~682–740 MiB** total across Stage 1 + Stage 2 (~35% of the 2 GiB cap). Compared to typical NVMe TBW ratings (300–1,200 TBW), a 2 GiB worst-case cap is < 0.0007% of drive endurance and 5–7× smaller than diskhound's single-scan writes. |
 | `min_free_bytes` | **4 GiB** | Hard free-space floor; a full or nearly full disk immediately falls back to RAM without creating a file. |
 | `min_free_percent` | **5%** | Prevents writing onto a large volume that is already >95% full. On macOS, evaluated against Finder's available capacity including purgeable space (`kCFURLVolumeAvailableCapacityForImportantUsageKey`), sharing the per-volume 1-minute CacheDelete refresh budget with a conservative mid-scan carry-forward. |
 | `max_free_divisor` | **10** | Never allocates more than 10% of currently available free space (`available / 10`). |
@@ -206,7 +211,10 @@ rather than doubling as an on-disk scan cache:
    invalidation adds substantial surface area. PwrDisk already persists compact
    usage reports (`usage_report.rs`) for cross-run history.
 4. **Layout independence:** Ephemeral same-process mappings carry zero on-disk
-   schema/versioning burden while the sister thread compacts `Slot`.
+   schema/versioning burden. A future opt-in persistent snapshot format can
+   build directly on these same compact buffers by adding a versioned header,
+   load-time validation, and a trailer for the remaining ~3–6% side/overflow
+   tables.
 
 ### Full-disk (zero bytes free) & `ENOSPC` fallback
 
@@ -224,108 +232,91 @@ rather than doubling as an on-disk scan cache:
   no partial or provisional tree can ever become the actionable tree (invariant
   11).
 
-### macOS allocator discovery (`malloc_zone_pressure_relief`)
+### macOS allocator behavior (`MallocLargeCache`)
 
 During macOS benchmarking, we observed that Apple `libmalloc`'s
-`MallocLargeCache` (enabled by default) retains freed multi-hundred-MiB `Vec`s
-inside the process's `ri_phys_footprint` instead of unmapping them immediately:
-dropping a 123 MiB `Vec<Slot>` after Stage 2 left `ri_phys_footprint` unchanged
-at 176 MiB until `MallocLargeCache=0` dropped it to 5.9 MiB.
+`MallocLargeCache` (enabled by default) retains freed large allocations inside
+the process's `ri_phys_footprint` instead of unmapping them immediately:
 
-An initial attempt backed spillable growable buffers with custom anonymous
-`mmap` buffers (`AnonVec`). On the 50M-entry whole-disk scan, that regressed
-peak memory by +858 MiB and added 10–21% runtime whenever a buffer grew or fell
-back to RAM, because macOS has no `mremap` (so doubling 2 GiB → 4 GiB had to
-duplicate and copy the entire buffer in physical RAM).
-
-Instead, `SpillPolicy::Bounded` keeps standard `Vec` / `String` during scans
-(preserving `libmalloc`'s zero-copy VM remapping and zero-overhead `LowFreeSpace`
-fallback) and calls `malloc_zone_pressure_relief(NULL, 0)` on macOS (and
-`malloc_trim(0)` on glibc Linux) after shrinking the initial Stage 1 staging
-buffer or dropping spilled Stage 2 `Vec`s. On the 50.2M-entry whole-disk scan,
-that immediately returns >3.1 GiB to the OS (`4,685 → 471 MiB` steady
-footprint) with zero fallback peak regression.
+- A direct `libmalloc` probe confirmed that `malloc_zone_pressure_relief(NULL, 0)`
+  releases `0.0 MiB` from a freed 200 MiB allocation cached in `MallocLargeCache`
+  until OS memory pressure triggers reclamation.
+- An earlier attempt backed growable buffers with custom anonymous `mmap`
+  (`AnonVec`), which regressed peak memory by +858 MiB and added 10–21% runtime
+  on pre-compaction growable buffers because macOS has no `mremap`.
+- `SpillPolicy::Bounded` keeps standard `Vec` / `String` during scans and calls
+  `crate::macos::release_unused_memory()` (`malloc_zone_pressure_relief(NULL, 0)`)
+  on macOS (and `malloc_trim(0)` on glibc Linux) every 32 MiB of dropped Stage 1
+  chunks and after Stage 2. Because PR #190's compact `dirs` (~199 MiB) and
+  4 MiB chunks sit below `MallocLargeCache`'s ~400–512 MiB cap, default macOS
+  runs hold ~408–519 MiB in `MallocLargeCache` until OS memory pressure, while
+  running with `MallocLargeCache=0` drops steady `ri_phys_footprint` immediately
+  to **57.5 MiB** (-93.9%) on `/` and **17.2 MiB** (-90.4%) on worktrees.
 
 ---
 
-## 3. Prototype Measurements
+## 3. Prototype Measurements (on PR #190 compact storage)
 
-Measured on macOS (Apple Silicon, APFS, default allocator) using
-`crates/disktree-core/examples/scan_bench.rs` under `/usr/bin/time -l` (plus
-`proc_pid_rusage` for `ri_phys_footprint`, `ri_lifetime_max_phys_footprint`, and
-`ri_diskio_byteswritten`) and `crates/disktree-core/examples/tree_memory.rs`.
+Measured on macOS (Apple M5 Max, 18 cores, 64 GiB, APFS) under a dedicated
+full-machine 18-CPU checkout using `crates/disktree-core/examples/scan_bench.rs`
+under `/usr/bin/time -l` (plus `proc_pid_rusage` for `ri_phys_footprint`,
+`ri_lifetime_max_phys_footprint`, and `ri_diskio_byteswritten`) and
+`crates/disktree-core/examples/tree_memory.rs`. Every sample runs in a fresh
+process.
 
-Workload: a synthetic **2,000,000-file / 10,101-directory** APFS-cloned tree
-(100 clones of 20,000 files; logical tree storage **174.4 MiB**: 51.7 MiB packed
-names, 122.7 MiB `nodes`, 0.3 MiB interned `SharedClone` records). Three rotated
-fresh-process rounds per mode after one dentry warmup pass.
+### Whole-disk `/` measurements (~49.1M entries: 41.66M files / 7.45M dirs)
 
-### `scan_bench` — clone accounting off (`BENCH_NOCLONE=1`, median of 3 runs)
-
-| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | Logical writes (`diskio_written`) | Write amp | Free tree |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Off` (default) | 2.81 s | **192.1 MiB** | **192.2 MiB** | **0.0 MiB** | — | 0.000 s |
-| `Bounded` — Stage 1 (`names` only) | 2.86 s (+1.8%) | **137.5 MiB** (-28.4%) | **160.7 MiB** (-16.4%) | **51.7 MiB** (25.7 MiB/M entries) | **1.00×** | 0.002 s |
-| `Bounded` — Two-stage (`names + nodes`) | 2.93 s (+4.3%) | **14.8 MiB** (**-92.3%**) | **160.5 MiB** (-16.5%) | **174.4 MiB** (86.8 MiB/M entries) | **1.00×** | 0.003 s |
-
-### `scan_bench` — default macOS scan (APFS clone accounting on, median of 3 runs)
-
-| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | Logical writes (`diskio_written`) | Write amp | Free tree |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Off` (default) | 7.23 s | **265.2 MiB** | **265.3 MiB** | **0.0 MiB** | — | 0.000 s |
-| `Bounded` — Stage 1 (`names` only) | 7.05 s (-2.5%) | **211.2 MiB** (-20.4%) | **211.2 MiB** (-20.4%) | **51.7 MiB** (25.7 MiB/M entries) | **1.00×** | 0.002 s |
-| `Bounded` — Two-stage (`names + nodes`) | 7.37 s (+1.9%) | **88.6 MiB** (**-66.6%**) | **211.7 MiB** (-20.2%) | **174.7 MiB** (87.0 MiB/M entries) | **1.00×** | 0.002 s |
-
-*(The remaining ~73 MiB in `clones-on` two-stage is temporary APFS
-`clone_cache` / `sharing::refresh` allocator working set retained in
-`MallocLargeCache`; all 174.7 MiB of tree buffers are spilled. `/usr/bin/time -l`
-reported `0 block output operations` across all runs because short-lived
-unlinked spill files stayed in the OS buffer cache and were unlinked before SSD
-writeback, while `ri_diskio_byteswritten` recorded every VFS byte written.)*
-
-### `tree_memory` — scan + `clone` + `reorder(Files)` + `aggregate` + `classify` + drop (clones on)
-
-| Mode | Post-scan footprint | Post-`clone`+`reorder` footprint | `copy` | `reorder` | `drop` (scanned tree) | Major/minor drop faults |
-| --- | --- | --- | --- | --- | --- | --- |
-| `Off` | 272 MiB | 455 MiB | 0.01 s | 0.00 s | 0.000 s | 0 / 0 |
-| `Bounded` (`names`) | 206 MiB (-24%) | 356 MiB (-22%) | 0.01 s | 0.00 s | 0.003 s | 0 / 0 |
-| `Bounded` (`two-stage`) | 80 MiB (-71%) | 240 MiB (-47%) | 0.00 s | 0.01 s | 0.003 s | 0 / 0 |
-
-### Whole-disk `/` measurements (Apple Silicon, APFS, ~50.2M entries)
-
-Measured in fresh processes on a real ~2.65 TB APFS startup volume
-(**42.6M–42.9M files, 7.58M–7.61M directories**; logical tree storage
-**4.20 GiB** with clone accounting off, **4.51 GiB** with APFS clone accounting
-on) using `scan_bench` under `/usr/bin/time -l`.
+Real ~2.65 TB APFS startup volume (logical compact tree storage **697.5 MiB**
+with clone accounting off, **781.4 MiB** with APFS clone accounting on). Both
+Stage 1 and Stage 2 fit well inside the default **2 GiB** `max_write_bytes` cap
+(`fallback=None`).
 
 #### Whole disk `/` — clone accounting off (`BENCH_NOCLONE=1`)
 
-| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spill breakdown | Write amp | Block outputs | Free tree |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Off` (default) | 147.7 s | **4,685.1 MiB** | **4,685.1 MiB** | **0.0 MiB** | — | — | 0 | 0.05 s |
-| `Bounded` (default `2 GiB` cap) | 158.9 s (+7.6%) | **3,648.8 MiB** (-22.1%) | **3,649.2 MiB** (-22.1%) | **993.9 MiB** (19.8 MiB/M) | Stage 1 names `1,004.0 MiB`; nodes skipped (`BudgetReached`) | **1.00×** | 0 | 0.10 s |
-| `Bounded` (`6 GiB` cap, full two-stage) | 153.9 s (+4.2%) | **471.2 MiB** (**-89.9%**) | **3,653.1 MiB** (-22.0%) | **4,171.4 MiB** (83.1 MiB/M) | Stage 1 names `1,004.0 MiB` + Stage 2 nodes `3,180.3 MiB` (`None`) | **1.00×** | 0 | 0.08 s |
+| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spilled / Storage | Block outputs | Free tree |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `Off` (default) | 130.4 s | **857.6 MiB** | **857.6 MiB** | **0.0 MiB** | 0 / 697.5 MiB | 0 | 0.006 s |
+| `Bounded` — Stage 1 (`leaves`) | 135.0 s (+3.5%) | **434.4 MiB** (-49.3%) | **461.9 MiB** (**-46.1%**) | **382.5 MiB** (7.8 MiB/M) | 398.4 / 715.7 MiB (55.7%) | 0 | 0.008 s |
+| `Bounded` — Two-stage (default `2 GiB` cap) | 133.0 s (+2.0%) | **408.1 MiB** (-52.4%) | **459.0 MiB** (**-46.5%**) | **681.8 MiB** (13.9 MiB/M) | **691.9 / 712.3 MiB (97.1%)** | 0 | 0.009 s |
 
 #### Whole disk `/` — default macOS scan (APFS clone accounting on)
 
-| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spill breakdown | Write amp | Block outputs | Free tree |
+| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spilled / Storage | Block outputs | Free tree |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `Off` (default) | 162.2 s | **946.8 MiB** | **1,021.1 MiB** | **0.0 MiB** | 0 / 781.4 MiB | 0 | 0.008 s |
+| `Bounded` — Stage 1 (`leaves`) | **160.6 s** (-0.9%) | **445.5 MiB** (-52.9%) | **573.6 MiB** (**-43.8%**) | **416.2 MiB** (8.5 MiB/M) | 439.7 / 806.2 MiB (54.5%) | 0 | 0.007 s |
+| `Bounded` — Two-stage (default `2 GiB` cap) | **160.5 s** (-1.0%) | **519.2 MiB** (-45.2%) | **596.3 MiB** (**-41.6%**) | **740.1 MiB** (15.1 MiB/M) | **758.9 / 807.7 MiB (94.0%)** | 0 | 0.010 s |
+| `Bounded` — Two-stage (`MallocLargeCache=0`) | **159.5 s** (-1.7%) | **57.5 MiB** (**-93.9%**) | **499.5 MiB** (**-51.1%**) | **729.4 MiB** (14.9 MiB/M) | **758.0 / 806.8 MiB (94.0%)** | 0 | 0.010 s |
+
+*(Spill breakdown on clones-on `/` two-stage: `677.6 MiB` `dirs` + `leaves`,
+`62.5 MiB` `names`, `18.8 MiB` `allocations` = `758.9 MiB` of `807.7 MiB`; the
+remaining ~49 MiB is `SharingTable`, `DirSharings`, and sparse overflow maps.
+`/usr/bin/time -l` reported `0 block output operations` across all runs because
+short-lived unlinked spill files stayed in the OS buffer cache and were unlinked
+before SSD writeback, while `ri_diskio_byteswritten` recorded every VFS byte
+written.)*
+
+### Agent worktrees (~16.3M entries: 14.33M files / 2.01M dirs)
+
+#### `scan_bench`
+
+| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spilled / Storage | Block outputs | Free tree |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| No clones — `Off` | 41.3 s | **178.6 MiB** | **178.6 MiB** | 0.0 MiB | 0 / 147.8 MiB | 0 | 0.000 s |
+| No clones — `Stage 1` (`leaves`) | 44.4 s (+7.7%) | **94.4 MiB** (-47.1%) | **94.4 MiB** (-47.1%) | 87.9 MiB | 87.9 / 153.6 MiB | 0 | 0.001 s |
+| No clones — `Two-stage` | 44.0 s (+6.5%) | 98.2 MiB (-45.0%) | 98.2 MiB (-45.0%) | 145.0 MiB | 152.2 / 153.5 MiB (99.2%) | 0 | 0.002 s |
+| No clones — `Two-stage` (`MallocLargeCache=0`) | 59.0 s | **17.2 MiB** (**-90.4%**) | **83.0 MiB** (**-53.5%**) | 136.4 MiB | 152.1 / 153.4 MiB (99.2%) | 0 | 0.004 s |
+| Clones ON — `Off` | 51.1 s | **256.3 MiB** | **260.9 MiB** | 0.0 MiB | 0 / 180.9 MiB | 0 | 0.000 s |
+| Clones ON — `Stage 1` (`leaves`) | 51.2 s (+0.1%) | **139.6 MiB** (-45.5%) | **152.8 MiB** (-41.4%) | 97.9 MiB | 105.6 / 186.7 MiB | 0 | 0.001 s |
+| Clones ON — `Two-stage` | 65.3 s | 142.1 MiB (-44.6%) | 184.5 MiB (-29.3%) | 170.8 MiB | 174.7 / 186.7 MiB (93.6%) | 0 | 0.005 s |
+
+#### `tree_memory` — scan + `clone` + `reorder(Files)` + `aggregate` + `classify` + drop (clones ON)
+
+| Mode | Scan time | Post-scan footprint (peak) | Post-`clone`+`reorder` footprint (peak) | `copy` | `reorder` | `aggregate` | `drop` (scanned tree) | Major/minor drop faults |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| `Off` (default) | 184.8 s | **5,598.4 MiB** | **5,598.4 MiB** | **0.0 MiB** | — | — | 0 | 0.06 s |
-| `Bounded` (default `2 GiB` cap) | 191.6 s (+3.7%) | **4,609.1 MiB** (-17.7%) | **4,609.1 MiB** (-17.7%) | **1,013.9 MiB** (20.2 MiB/M) | Stage 1 names `1,004.2 MiB` + allocs `23.6 MiB`; nodes skipped (`BudgetReached`) | **1.00×** | 0 | 0.09 s |
-
-*(With today's 64-byte `Slot`, the default `2 GiB` cap cuts whole-disk peak and
-steady footprint by ~1.0 GiB while writing ~20 MiB per million entries — over
-10× less than diskhound. Once the complementary ~80% in-RAM compaction shrinks
-`nodes` from ~3.18 GiB to ~0.7–0.8 GiB, both Stage 1 and Stage 2 fit inside the
-default `2 GiB` cap, delivering the ~90% steady-footprint reduction with ≤ 2 GiB
-worst-case writes.)*
-
-### Projected scaling to 17.7M- and 51.5M-entry trees (under the 2 GiB cap)
-
-| Tree | Entries | Today `Off` peak (no clones) | Two-stage today (`Slot` = 64 B) | Two-stage after ~80% `Slot` compaction (`Slot` ≈ 16 B) |
-| --- | --- | --- | --- | --- |
-| Agent worktrees | 17.7M | 1.55 GiB | Stage 1 + 2 both fit (~1.48 GiB written): peak ~1.2 GiB, steady **< 0.1 GiB** | Stage 1 + 2 (~0.65 GiB written): peak ~0.35 GiB, steady **< 0.05 GiB** |
-| Whole disk `/` | 51.5M | 4.65 GiB | Stage 1 spills ~1.03 GiB `names` (Stage 2 skips 3.1 GiB `nodes` via 2 GiB cap): peak & steady **~3.6 GiB** (-22%) | Stage 1 (~1.03 GiB) + Stage 2 (~0.80 GiB) both fit (~1.83 GiB ≤ 2 GiB): peak **~0.9 GiB**, steady **< 0.1 GiB** |
+| `Off` | 57.1 s | 262 MiB (264 MiB) | 496 MiB (629 MiB) | 0.01 s | 0.60 s | 1.50 s | 0.002 s | 0 / 0 |
+| `Bounded` (`stage1`) | 54.0 s | 149 MiB (158 MiB) | 350 MiB (444 MiB, -29.4%) | 0.01 s | 0.58 s | 1.57 s | 0.001 s | 0 / 0 |
+| `Bounded` (`two-stage`) | **52.8 s** | **121 MiB** (160 MiB) | **259 MiB** (**343 MiB**, **-45.5%**) | **0.00 s** | **0.57 s** | 1.79 s | 0.002 s | 0 / 0 |
 
 ### Fallback and correctness verification
 

@@ -26,7 +26,6 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::marker::PhantomData;
-use std::mem::MaybeUninit;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
@@ -610,48 +609,6 @@ pub(super) unsafe fn write_zero_pad_pod<T: Copy>(
     Ok(())
 }
 
-/// Write a slice of `T` values through a scratch chunk buffer, calling
-/// `normalize` on each element inside the chunk so any niche payload bytes are
-/// initialized in-place before the chunk is viewed as `&[u8]`.
-///
-/// # Safety
-///
-/// After `normalize(ptr)` runs on an element copied into `MaybeUninit<T>`,
-/// every byte of that `T` must be initialized and still represent a valid `T`
-/// equal to the original element.
-#[allow(
-    dead_code,
-    unsafe_code,
-    reason = "in-place initialization of niche bytes before viewing as &[u8]"
-)]
-pub(super) unsafe fn write_normalized_pod<T: Copy>(
-    slice: &[T],
-    file: &mut File,
-    normalize: impl Fn(*mut T),
-) -> io::Result<()> {
-    const CHUNK_BYTES: usize = 256 * 1024;
-    let per_chunk = (CHUNK_BYTES / size_of::<T>()).max(1);
-    let mut scratch: Vec<MaybeUninit<T>> = Vec::with_capacity(per_chunk);
-    for chunk in slice.chunks(per_chunk) {
-        scratch.clear();
-        for &item in chunk {
-            scratch.push(MaybeUninit::new(item));
-        }
-        for slot in &mut scratch {
-            normalize(slot.as_mut_ptr());
-        }
-        let byte_len = std::mem::size_of_val(chunk);
-        // SAFETY: every element in `scratch[..chunk.len()]` was initialized
-        // from `chunk` and normalized in-place so zero uninitialized bytes
-        // remain; no value copy occurs before reading the bytes.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(scratch.as_ptr().cast::<u8>(), byte_len)
-        };
-        write_checked(file, bytes)?;
-    }
-    Ok(())
-}
-
 /// `u8` has zero padding and is always initialized.
 #[allow(unsafe_code, reason = "u8 has no padding or uninitialized bytes")]
 unsafe impl SpillPod for u8 {
@@ -902,8 +859,10 @@ pub(super) struct ChunkSpillWriter {
     file_len: usize,
     /// Cumulative logical bytes written (preserved even after rollback).
     bytes_written: u64,
-    /// Value of `file_len` at the last free-space check and allocator purge.
+    /// Value of `file_len` at the last free-space check.
     last_space_check: usize,
+    /// Bytes of dropped RAM chunks accumulated since the last allocator purge.
+    dropped_since_purge: usize,
     /// Active byte cap for Stage 1 writes derived from budget and free space.
     effective_cap: usize,
     /// Index of the next chunk to consider spilling.
@@ -923,6 +882,7 @@ impl ChunkSpillWriter {
             file_len: 0,
             bytes_written: 0,
             last_space_check: 0,
+            dropped_since_purge: 0,
             effective_cap: 0,
             next_chunk: 0,
             reclaimable_sample: None,
@@ -990,7 +950,6 @@ impl ChunkSpillWriter {
     }
 
     fn spill_range(&mut self, chunks: &mut [ByteChunk], end: usize) {
-        let mut dropped_bytes = 0usize;
         while self.next_chunk < end {
             if self.fallback.is_some() || self.file.is_none() {
                 break;
@@ -1053,14 +1012,15 @@ impl ChunkSpillWriter {
                 self.bytes_written =
                     self.bytes_written.saturating_add(len as u64);
                 chunks[idx] = ByteChunk::Staged { offset, len };
-                dropped_bytes += len;
+                self.dropped_since_purge += len;
                 self.next_chunk += 1;
             } else {
                 self.rollback_to_ram(chunks, SpillFallback::IoError);
                 return;
             }
         }
-        if dropped_bytes >= SPACE_RECHECK_BYTES {
+        if self.dropped_since_purge >= SPACE_RECHECK_BYTES {
+            self.dropped_since_purge = 0;
             release_allocator_cache();
         }
     }

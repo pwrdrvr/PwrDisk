@@ -3,7 +3,8 @@
 //! Optional environment variables:
 //! - `BENCH_NOCLONE=1`: disable APFS clone metadata on macOS.
 //! - `BENCH_SPILL=1` or `BENCH_SPILL=all`: enable bounded two-stage spill.
-//! - `BENCH_SPILL=names`: enable Stage 1 name spilling only.
+//! - `BENCH_SPILL=stage1` (or `leaves` / `names`): enable Stage 1 leaf-chunk
+//!   spilling only.
 //! - `BENCH_SPILL_MIN_MB=<N>`: override `SpillBudget::min_spill_bytes` in MiB.
 //! - `BENCH_SPILL_MAX_MB=<N>`: override `SpillBudget::max_write_bytes` in MiB.
 #![allow(
@@ -29,7 +30,10 @@ fn spill_from_env() -> SpillPolicy {
         return SpillPolicy::Off;
     }
     let mut budget = SpillBudget::default();
-    if mode.eq_ignore_ascii_case("names") {
+    if mode.eq_ignore_ascii_case("stage1")
+        || mode.eq_ignore_ascii_case("leaves")
+        || mode.eq_ignore_ascii_case("names")
+    {
         budget.spill_sealed_nodes = false;
     }
     if let Ok(min_mb) = std::env::var("BENCH_SPILL_MIN_MB")

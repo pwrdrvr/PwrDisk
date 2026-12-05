@@ -36,7 +36,10 @@ fn main() -> std::io::Result<()> {
         args.remove(at);
         options.spill = SpillPolicy::Bounded(SpillBudget::default());
     }
-    if let Some(at) = args.iter().position(|arg| arg == "--spill-names") {
+    if let Some(at) = args
+        .iter()
+        .position(|arg| arg == "--spill-stage1" || arg == "--spill-names")
+    {
         args.remove(at);
         options.spill = SpillPolicy::Bounded(SpillBudget {
             spill_sealed_nodes: false,
