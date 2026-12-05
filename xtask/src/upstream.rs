@@ -139,32 +139,41 @@ pub fn status(args: &[String]) -> Result<(), String> {
     let upstream_ref = resolve_upstream_ref(&root, &ledger, &opts)?;
     let tip_sha = git_rev_parse(&root, &upstream_ref)?;
 
-    if !git_is_ancestor(&root, &ledger.fork_base, &ledger.last_triaged)? {
+    if tip_sha != ledger.fork_base
+        && !git_is_ancestor(&root, &ledger.fork_base, &tip_sha)?
+    {
         return Err(format!(
-            "fork_base {} is not an ancestor of last_triaged {}",
+            "fork_base {} is not an ancestor of {upstream_ref} ({})",
             short_sha(&ledger.fork_base),
-            short_sha(&ledger.last_triaged)
-        ));
-    }
-    if !git_is_ancestor(&root, &ledger.last_triaged, &tip_sha)? {
-        return Err(format!(
-            "last_triaged {} is not an ancestor of {upstream_ref} ({}); \
-             did upstream rewrite history or did you pass the wrong --ref?",
-            short_sha(&ledger.last_triaged),
             short_sha(&tip_sha)
         ));
     }
 
-    let triaged_chain = git_first_parent_log(
-        &root,
-        &format!("{}..{}", ledger.fork_base, ledger.last_triaged),
-    )?;
-    let untriaged_chain = git_first_parent_log(
-        &root,
-        &format!("{}..{tip_sha}", ledger.last_triaged),
+    let (full_chain, oldest_first_parent) = if tip_sha == ledger.fork_base {
+        (Vec::new(), Some(ledger.fork_base.clone()))
+    } else {
+        git_first_parent_log(
+            &root,
+            &format!("{}..{tip_sha}", ledger.fork_base),
+        )?
+    };
+    if oldest_first_parent.as_deref() != Some(ledger.fork_base.as_str()) {
+        return Err(format!(
+            "fork_base {} is not on {upstream_ref}'s ({}) first-parent chain",
+            short_sha(&ledger.fork_base),
+            short_sha(&tip_sha)
+        ));
+    }
+
+    let (untriaged_chain, triaged_chain) = partition_first_parent_chain(
+        &ledger.fork_base,
+        &ledger.last_triaged,
+        &upstream_ref,
+        &tip_sha,
+        &full_chain,
     )?;
 
-    let report = reconcile(&ledger, &triaged_chain, &untriaged_chain)?;
+    let report = reconcile(&ledger, triaged_chain, untriaged_chain)?;
     print_report(
         &ledger,
         Some(&upstream_ref),
@@ -224,6 +233,26 @@ fn parse_args(args: &[String]) -> Result<CliOptions, String> {
                 ));
             }
         }
+    }
+    if opts.ledger_only {
+        if opts.check {
+            return Err("--ledger-only cannot be combined with --check".into());
+        }
+        if opts.fetch {
+            return Err("--ledger-only cannot be combined with --fetch".into());
+        }
+        if opts.remote.is_some() {
+            return Err("--ledger-only cannot be combined with --remote".into());
+        }
+        if opts.git_ref.is_some() {
+            return Err("--ledger-only cannot be combined with --ref".into());
+        }
+    }
+    if opts.git_ref.is_some() && opts.remote.is_some() && !opts.fetch {
+        return Err(
+            "--remote cannot be combined with --ref unless --fetch is also set"
+                .into(),
+        );
     }
     if opts.fetch && opts.git_ref.is_some() && opts.remote.is_none() {
         return Err(
@@ -659,28 +688,80 @@ fn detect_upstream_remote(
     root: &Path,
     upstream_repo: &str,
 ) -> Result<String, String> {
-    if git_output(root, &["remote", "get-url", "upstream"]).is_ok() {
-        return Ok("upstream".into());
-    }
     let remotes = git_output(root, &["remote", "-v"])?;
-    for line in remotes.lines() {
-        let mut parts = line.split_whitespace();
-        let Some(name) = parts.next() else {
+    pick_upstream_remote(&remotes, upstream_repo).ok_or_else(|| {
+        format!(
+            "no git remote pointing to `{upstream_repo}` found. Add one with:\n  \
+             git remote add upstream https://github.com/{upstream_repo}.git && \
+             git fetch upstream\nOr run with `--ledger-only` to inspect the \
+             committed ledger without git."
+        )
+    })
+}
+
+fn pick_upstream_remote(
+    remotes_output: &str,
+    upstream_repo: &str,
+) -> Option<String> {
+    let mut first_match: Option<String> = None;
+    for line in remotes_output.lines() {
+        let Some((name, rest)) = line.split_once('\t') else {
             continue;
         };
-        let Some(url) = parts.next() else {
+        let Some(url) = rest.trim_end().strip_suffix(" (fetch)") else {
             continue;
         };
-        if url.contains(upstream_repo) {
-            return Ok(name.to_owned());
+        if !remote_url_matches_repo(url, upstream_repo) {
+            continue;
+        }
+        if name == "upstream" {
+            return Some(name.to_owned());
+        }
+        if first_match.is_none() {
+            first_match = Some(name.to_owned());
         }
     }
-    Err(format!(
-        "no git remote pointing to `{upstream_repo}` found. Add one with:\n  \
-         git remote add upstream https://github.com/{upstream_repo}.git && \
-         git fetch upstream\nOr run with `--ledger-only` to inspect the \
-         committed ledger without git."
-    ))
+    first_match
+}
+
+fn remote_url_matches_repo(url: &str, upstream_repo: &str) -> bool {
+    let target = upstream_repo.trim().trim_matches('/').to_ascii_lowercase();
+    if target.is_empty() {
+        return false;
+    }
+    let trimmed = url.trim().trim_end_matches('/').to_ascii_lowercase();
+    let without_git = trimmed
+        .strip_suffix(".git")
+        .unwrap_or(&trimmed)
+        .trim_end_matches('/');
+    let Some(prefix) = without_git.strip_suffix(&target) else {
+        return false;
+    };
+    prefix.is_empty() || prefix.ends_with('/') || prefix.ends_with(':')
+}
+
+fn partition_first_parent_chain<'a>(
+    fork_base: &str,
+    last_triaged: &str,
+    upstream_ref: &str,
+    tip_sha: &str,
+    full_chain: &'a [CommitInfo],
+) -> Result<(&'a [CommitInfo], &'a [CommitInfo]), String> {
+    if last_triaged == fork_base {
+        return Ok((full_chain, &[]));
+    }
+    let Some(idx) = full_chain.iter().position(|c| c.sha == last_triaged)
+    else {
+        return Err(format!(
+            "last_triaged {} is not on {upstream_ref}'s ({}) first-parent \
+             chain after {}; it may be a side-branch commit, rewritten \
+             history, or the wrong --ref",
+            short_sha(last_triaged),
+            short_sha(tip_sha),
+            short_sha(fork_base)
+        ));
+    };
+    Ok((&full_chain[..idx], &full_chain[idx..]))
 }
 
 fn git_fetch(root: &Path, remote: &str, branch: &str) -> Result<(), String> {
@@ -731,24 +812,30 @@ fn git_is_ancestor(
 fn git_first_parent_log(
     root: &Path,
     range: &str,
-) -> Result<Vec<CommitInfo>, String> {
+) -> Result<(Vec<CommitInfo>, Option<String>), String> {
     let out = git_output(
         root,
         &[
             "log",
             "--first-parent",
+            "--no-show-signature",
             "--date=short",
-            "--format=%H\t%ad\t%s",
+            "--format=%H\t%P\t%ad\t%s",
             range,
+            "--",
         ],
     )?;
     let mut commits = Vec::new();
+    let mut oldest_first_parent = None;
     for line in out.lines() {
         if line.is_empty() {
             continue;
         }
-        let mut parts = line.splitn(3, '\t');
+        let mut parts = line.splitn(4, '\t');
         let sha = parts
+            .next()
+            .ok_or_else(|| format!("malformed git log line: `{line}`"))?;
+        let parents = parts
             .next()
             .ok_or_else(|| format!("malformed git log line: `{line}`"))?;
         let date = parts
@@ -757,13 +844,15 @@ fn git_first_parent_log(
         let subject = parts
             .next()
             .ok_or_else(|| format!("malformed git log line: `{line}`"))?;
+        oldest_first_parent =
+            parents.split_whitespace().next().map(str::to_owned);
         commits.push(CommitInfo {
             sha: sha.to_owned(),
             date: date.to_owned(),
             subject: subject.to_owned(),
         });
     }
-    Ok(commits)
+    Ok((commits, oldest_first_parent))
 }
 
 fn git_output(root: &Path, args: &[&str]) -> Result<String, String> {
@@ -1028,6 +1117,236 @@ note = "Ported in #30."
         // Extra entry not in fork_base..=last_triaged fails.
         let err = reconcile(&ledger, &[commit_b], &[]).unwrap_err();
         assert!(err.contains("outside first-parent"), "{err}");
+    }
+
+    #[test]
+    fn parse_args_rejects_conflicting_flags() {
+        let to_args = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|s| (*s).to_owned()).collect()
+        };
+
+        assert!(parse_args(&to_args(&["--ledger-only"])).is_ok());
+        assert!(parse_args(&to_args(&["--ledger-only", "--all"])).is_ok());
+        assert!(
+            parse_args(&to_args(&[
+                "--remote",
+                "upstream",
+                "--ref",
+                "upstream/main",
+                "--fetch",
+            ]))
+            .is_ok()
+        );
+        assert!(parse_args(&to_args(&["--ref", "upstream/main"])).is_ok());
+
+        for bad in [
+            &["--ledger-only", "--check"][..],
+            &["--ledger-only", "--fetch"][..],
+            &["--ledger-only", "--remote", "upstream"][..],
+            &["--ledger-only", "--ref", "upstream/main"][..],
+            &["--remote", "upstream", "--ref", "upstream/main"][..],
+            &["--fetch", "--ref", "upstream/main"][..],
+        ] {
+            assert!(
+                parse_args(&to_args(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pick_upstream_remote_matches_repo_url_and_prefers_matching_upstream() {
+        // Contributor fork: `upstream` points to PwrDisk, `tobi` points to disktree.
+        let fork_remotes = "\
+origin\tgit@github.com:alice/PwrDisk.git (fetch)
+origin\tgit@github.com:alice/PwrDisk.git (push)
+upstream\thttps://github.com/pwrdrvr/PwrDisk.git (fetch)
+upstream\thttps://github.com/pwrdrvr/PwrDisk.git (push)
+decoy1\thttps://github.com/tobi/disktree-fork.git (fetch)
+decoy2\tgit@github.com:nottobi/disktree.git (fetch)
+pushonly\thttps://github.com/tobi/disktree.git (push)
+tobi\thttps://github.com/Tobi/Disktree.git (fetch)
+";
+        assert_eq!(
+            pick_upstream_remote(fork_remotes, "tobi/disktree").as_deref(),
+            Some("tobi")
+        );
+
+        // When both a custom remote and `upstream` match, prefer `upstream`.
+        let both = "\
+tobi\thttps://github.com/tobi/disktree.git (fetch)
+upstream\tgit@github.com:tobi/disktree.git (fetch)
+";
+        assert_eq!(
+            pick_upstream_remote(both, "tobi/disktree").as_deref(),
+            Some("upstream")
+        );
+
+        // Neither matches when only unrelated or prefix/suffix-mangled URLs exist.
+        let none = "\
+upstream\thttps://github.com/pwrdrvr/PwrDisk.git (fetch)
+other\thttps://github.com/tobi/disktree/extra.git (fetch)
+";
+        assert_eq!(pick_upstream_remote(none, "tobi/disktree"), None);
+    }
+
+    #[test]
+    fn partition_first_parent_chain_rejects_off_chain_watermark() {
+        let c_b = CommitInfo {
+            sha: SHA_B.into(),
+            date: "2026-11-27".into(),
+            subject: "B".into(),
+        };
+        let c_a = CommitInfo {
+            sha: SHA_A.into(),
+            date: "2026-11-25".into(),
+            subject: "A".into(),
+        };
+        let chain = vec![c_b.clone(), c_a.clone()];
+
+        let (untriaged, triaged) = partition_first_parent_chain(
+            BASE,
+            SHA_B,
+            "upstream/main",
+            SHA_B,
+            &chain,
+        )
+        .unwrap();
+        assert!(untriaged.is_empty());
+        assert_eq!(triaged, chain.as_slice());
+
+        let (untriaged, triaged) = partition_first_parent_chain(
+            BASE,
+            SHA_A,
+            "upstream/main",
+            SHA_B,
+            &chain,
+        )
+        .unwrap();
+        assert_eq!(untriaged, std::slice::from_ref(&c_b));
+        assert_eq!(triaged, std::slice::from_ref(&c_a));
+
+        let (untriaged, triaged) = partition_first_parent_chain(
+            BASE,
+            BASE,
+            "upstream/main",
+            SHA_B,
+            &chain,
+        )
+        .unwrap();
+        assert_eq!(untriaged, chain.as_slice());
+        assert!(triaged.is_empty());
+
+        let err = partition_first_parent_chain(
+            BASE,
+            SHA_C,
+            "upstream/main",
+            SHA_B,
+            &chain,
+        )
+        .unwrap_err();
+        assert!(err.contains("first-parent chain"), "{err}");
+    }
+
+    #[test]
+    fn git_first_parent_log_handles_show_signature_and_rejects_side_branch_watermark()
+     {
+        struct TempRepo(PathBuf);
+        impl Drop for TempRepo {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pwrdisk-xtask-upstream-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let repo = TempRepo(dir);
+
+        let run_git =
+            |args: &[&str]| -> String { git_output(&repo.0, args).unwrap() };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@example.com"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        // Enable log.showSignature=true to verify --no-show-signature protects parsing.
+        run_git(&["config", "log.showSignature", "true"]);
+
+        fs::write(repo.0.join("f.txt"), "base\n").unwrap();
+        run_git(&["add", "f.txt"]);
+        run_git(&["commit", "-m", "base"]);
+        let base_sha = git_rev_parse(&repo.0, "HEAD").unwrap();
+
+        // Create a side branch with one commit, then merge it (--no-ff) into main.
+        run_git(&["checkout", "-b", "side"]);
+        fs::write(repo.0.join("side.txt"), "side\n").unwrap();
+        run_git(&["add", "side.txt"]);
+        run_git(&["commit", "-m", "side commit"]);
+        let side_sha = git_rev_parse(&repo.0, "HEAD").unwrap();
+
+        run_git(&["checkout", "main"]);
+        run_git(&["merge", "--no-ff", "side", "-m", "merge side"]);
+        let merge_sha = git_rev_parse(&repo.0, "HEAD").unwrap();
+
+        // Forge a commit with a gpgsig header on top of merge_sha so git would
+        // emit signature lines without --no-show-signature.
+        let tree_sha = run_git(&["rev-parse", "HEAD^{tree}"]).trim().to_owned();
+        let raw_commit = format!(
+            "tree {tree_sha}\n\
+             parent {merge_sha}\n\
+             author Test <test@example.com> 1700000000 +0000\n\
+             committer Test <test@example.com> 1700000000 +0000\n\
+             gpgsig -----BEGIN PGP SIGNATURE-----\n \n fake\n -----END PGP SIGNATURE-----\n\n\
+             signed-like tip\n"
+        );
+        let mut child = Command::new("git")
+            .current_dir(&repo.0)
+            .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        {
+            use std::io::Write;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(raw_commit.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let signed_tip =
+            String::from_utf8(out.stdout).unwrap().trim().to_owned();
+        run_git(&["reset", "--hard", &signed_tip]);
+
+        let (chain, oldest_first_parent) =
+            git_first_parent_log(&repo.0, &format!("{base_sha}..{signed_tip}"))
+                .unwrap();
+        assert_eq!(oldest_first_parent.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].sha, signed_tip);
+        assert_eq!(chain[0].subject, "signed-like tip");
+        assert_eq!(chain[1].sha, merge_sha);
+
+        // Side-branch commit is an ancestor of signed_tip, yet must be rejected
+        // as a first-parent watermark.
+        assert!(git_is_ancestor(&repo.0, &side_sha, &signed_tip).unwrap());
+        assert!(
+            partition_first_parent_chain(
+                &base_sha,
+                &side_sha,
+                "main",
+                &signed_tip,
+                &chain,
+            )
+            .is_err()
+        );
     }
 
     #[test]
