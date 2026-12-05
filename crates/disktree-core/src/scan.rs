@@ -32,8 +32,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::scan_threads::{Admission, ControllerGuard, ScanThreads};
 use crate::tree::{
-    Builder, Built, Metric, NodeKind, PackedLeaves, Seen, Tree, aggregate,
-    aggregate_deduped,
+    Builder, Built, Metric, NodeKind, PackedLeaves, Seen, SpillPolicy, Tree,
+    aggregate, aggregate_deduped,
 };
 
 /// Errors kept verbatim before the list is truncated; the count keeps rising.
@@ -71,6 +71,10 @@ pub struct ScanOptions {
     /// Directory admission for this scan; other scans have their own budget.
     #[serde(default)]
     pub threads: ScanThreads,
+    /// Optional bounded-write ephemeral disk spilling for cold tree buffers.
+    /// Off by default; never required and falls back to RAM on a full disk.
+    #[serde(default)]
+    pub spill: SpillPolicy,
 }
 
 impl ScanOptions {
@@ -106,6 +110,7 @@ impl Default for ScanOptions {
             dedup_hardlinks: true,
             metric: Metric::Bytes,
             threads: ScanThreads::default(),
+            spill: SpillPolicy::Off,
         }
     }
 }
@@ -1294,7 +1299,7 @@ fn scan_on_pool(
     // Building ends with parallel relayout too. Keep it on the selected
     // pool so fixed budgets and isolation from the UI cover that phase.
     let tree = pool.install(|| {
-        Tree::try_build(|builder| {
+        Tree::try_build_with_spill(context.options.spill.clone(), |builder| {
             let sink = Sink {
                 builder,
                 root: Mutex::new(None),
@@ -1930,6 +1935,7 @@ fn finish_tree(
             root,
             crate::path_style::PathStyle::Native,
         );
+        tree.seal_cold_buffers();
     });
     Ok(tree)
 }

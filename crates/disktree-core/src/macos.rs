@@ -28,8 +28,8 @@ use crate::sharing::CloneInfo;
 
 mod capacity;
 pub use capacity::{
-    invalidate_cache as invalidate_space_cache,
-    presentation as space_presentation,
+    ReclaimableAvailable, invalidate_cache as invalidate_space_cache,
+    presentation as space_presentation, reclaimable_available,
 };
 
 /// Ask macOS libmalloc to purge freed pages in its magazine caches back to the

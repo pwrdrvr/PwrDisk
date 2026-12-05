@@ -63,8 +63,11 @@ impl Metric {
 }
 
 pub use crate::index::{
-    Block, Builder, Built, Children, Facts, Iter, MAX_NAME_BYTES, Node, NodeId,
-    NodeMut, PackedLeaves, Sibling, StorageBytes, Tree, Unread,
+    Block, Builder, Built, Children, DEFAULT_MAX_FREE_DIVISOR,
+    DEFAULT_MAX_WRITE_BYTES, DEFAULT_MIN_FREE_BYTES, DEFAULT_MIN_FREE_PERCENT,
+    DEFAULT_MIN_SPILL_BYTES, Facts, Iter, MAX_NAME_BYTES, Node, NodeId,
+    NodeMut, PackedLeaves, Sibling, SpillBudget, SpillFallback, SpillPolicy,
+    SpillStats, StorageBytes, Tree, Unread,
 };
 
 /// A node and everything beneath it, owned and on the heap.

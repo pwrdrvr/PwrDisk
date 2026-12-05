@@ -147,6 +147,47 @@ fn reconcile(raw_now: u64, total: u64, sample: ProbeSample) -> u64 {
     projected.clamp(raw_now, total)
 }
 
+fn reconcile_within_total(
+    raw_now: u64,
+    total: u64,
+    sample: ProbeSample,
+) -> Option<u64> {
+    if raw_now > total {
+        return None;
+    }
+    let purgeable = sample.available.saturating_sub(sample.raw_available);
+    let projected = if raw_now >= sample.raw_available {
+        sample.available.max(raw_now)
+    } else {
+        raw_now.saturating_add(purgeable)
+    };
+    (projected <= total).then_some(projected)
+}
+
+/// Outcome of a Finder reclaimable-available query on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimableAvailable {
+    /// Fresh measurement from macOS `CacheDelete`.
+    Fresh(u64),
+    /// Cooldown cache hit carried forward from an earlier `CacheDelete`
+    /// probe; callers that track their own cumulative writes clamp against
+    /// bytes written since the last fresh sample.
+    Cached(u64),
+}
+
+enum SampleFreshness {
+    Fresh(ProbeSample),
+    Cached(ProbeSample),
+}
+
+impl SampleFreshness {
+    const fn sample(self) -> ProbeSample {
+        match self {
+            Self::Fresh(sample) | Self::Cached(sample) => sample,
+        }
+    }
+}
+
 // CoreFoundation's important-usage key goes through CacheDelete on macOS
 // 27. A miss can write roughly 120 persisted log lines. Include failed
 // lookups in the same budget so an unavailable estimate cannot spin.
@@ -191,29 +232,25 @@ impl CapacitySampler {
         }
     }
 
-    fn available(
+    fn sample_probe(
         &self,
         volume: MountedVolume,
-        raw_available: u64,
         total: u64,
         refresh: bool,
         clock: impl Fn() -> Instant,
         probe: &mut impl CapacityProbe,
-    ) -> Option<u64> {
+    ) -> Option<SampleFreshness> {
         let generation = {
             let mut state = self.samples.lock().ok()?;
             let now = clock();
             let previous = match state.entries.get(&volume) {
                 Some(Entry::InFlight { previous, .. }) => {
-                    return previous
-                        .map(|sample| reconcile(raw_available, total, sample));
+                    return previous.map(SampleFreshness::Cached);
                 }
                 Some(Entry::Ready(sample))
                     if now.duration_since(sample.at) < REFRESH_INTERVAL =>
                 {
-                    return sample
-                        .probe
-                        .map(|sample| reconcile(raw_available, total, sample));
+                    return sample.probe.map(SampleFreshness::Cached);
                 }
                 Some(Entry::Ready(sample)) => sample.probe,
                 None => None,
@@ -240,7 +277,10 @@ impl CapacitySampler {
             );
             generation
         };
-        let probed = probe.important_available(&volume);
+        let probed = probe.important_available(&volume).filter(|sample| {
+            sample.available >= sample.raw_available
+                && sample.available <= total
+        });
         let mut state = self.samples.lock().ok()?;
         let still_current = matches!(
             state.entries.get(&volume),
@@ -263,7 +303,41 @@ impl CapacitySampler {
             }),
         );
         drop(state);
-        probed.map(|sample| reconcile(raw_available, total, sample))
+        probed.map(SampleFreshness::Fresh)
+    }
+
+    fn available(
+        &self,
+        volume: MountedVolume,
+        raw_available: u64,
+        total: u64,
+        refresh: bool,
+        clock: impl Fn() -> Instant,
+        probe: &mut impl CapacityProbe,
+    ) -> Option<u64> {
+        self.sample_probe(volume, total, refresh, clock, probe)
+            .map(|hit| reconcile(raw_available, total, hit.sample()))
+    }
+
+    fn reclaimable(
+        &self,
+        volume: MountedVolume,
+        total: u64,
+        raw_available: u64,
+        clock: impl Fn() -> Instant,
+        probe: &mut impl CapacityProbe,
+    ) -> Option<ReclaimableAvailable> {
+        self.sample_probe(volume, total, true, clock, probe)
+            .and_then(|hit| match hit {
+                SampleFreshness::Fresh(sample) => {
+                    reconcile_within_total(raw_available, total, sample)
+                        .map(ReclaimableAvailable::Fresh)
+                }
+                SampleFreshness::Cached(sample) => {
+                    reconcile_within_total(raw_available, total, sample)
+                        .map(ReclaimableAvailable::Cached)
+                }
+            })
     }
 
     fn invalidate(&self, volume: &MountedVolume) {
@@ -410,6 +484,31 @@ pub fn invalidate_cache(path: &Path) {
         root: probe_root,
         uuid,
     });
+}
+
+/// Finder's available capacity for a volume (including purgeable space),
+/// sharing the per-volume 1-minute `CacheDelete` refresh budget with
+/// [`presentation`].
+pub fn reclaimable_available(
+    path: &Path,
+    total: u64,
+    raw_available: u64,
+) -> Option<ReclaimableAvailable> {
+    let root = mount_root(path)?;
+    let probe_root = capacity_probe_root(&root);
+    let uuid = volume_uuid(&probe_root)?;
+    CAPACITY.reclaimable(
+        MountedVolume {
+            root: probe_root,
+            uuid,
+        },
+        total,
+        raw_available,
+        Instant::now,
+        &mut SystemProbe {
+            raw_before: raw_available,
+        },
+    )
 }
 
 pub fn presentation(
@@ -951,6 +1050,128 @@ mod tests {
             Some(205)
         );
         assert_eq!(unused.calls, CALLS_PER_CACHED_SAMPLE);
+    }
+
+    #[test]
+    fn reclaimable_distinguishes_fresh_probes_from_cooldown_cache_hits() {
+        let cache = CapacitySampler::new();
+        let mut probe = CountingProbe {
+            calls: 0,
+            result: Some(sample(87, 165)),
+        };
+        let start = Instant::now();
+
+        // First call misses the cache and performs a fresh probe.
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 87, || start, &mut probe),
+            Some(ReclaimableAvailable::Fresh(165))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit within 1 minute returns Cached without re-probing,
+        // adjusted downward when raw free drops.
+        let t1 = start + Duration::from_secs(10);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 80, || t1, &mut probe),
+            Some(ReclaimableAvailable::Cached(158))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit when raw free stays flat still marks the result Cached
+        // so callers clamp against their own cumulative writes.
+        let t2 = start + Duration::from_secs(20);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 87, || t2, &mut probe),
+            Some(ReclaimableAvailable::Cached(165))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit never drops below raw_available and filters out > total.
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 180, || t2, &mut probe),
+            Some(ReclaimableAvailable::Cached(180))
+        );
+        assert_eq!(
+            cache.reclaimable(fixture(1), 150, 87, || t2, &mut probe),
+            None
+        );
+
+        // After the 1-minute cooldown expires, a new Fresh probe runs.
+        probe.result = Some(sample(82, 150));
+        let t3 = start + REFRESH_INTERVAL + Duration::from_secs(1);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 82, || t3, &mut probe),
+            Some(ReclaimableAvailable::Fresh(150))
+        );
+        assert_eq!(probe.calls, 2);
+    }
+
+    #[test]
+    fn reclaimable_rejects_out_of_range_probes_across_cooldown_and_scales_o1() {
+        let start = Instant::now();
+
+        // Case 1: restricted process returns Some(0) while raw_available > 0.
+        // Neither the initial call nor subsequent cooldown calls may expose it.
+        let cache_zero = CapacitySampler::new();
+        let mut probe_zero = CountingProbe {
+            calls: 0,
+            result: Some(sample(87, 0)),
+        };
+        assert_eq!(
+            cache_zero.reclaimable(
+                fixture(1),
+                200,
+                87,
+                || start,
+                &mut probe_zero
+            ),
+            None
+        );
+        for k in [10usize, 20, 40] {
+            for step in 0..k {
+                let t = start + Duration::from_millis((step as u64 + 1) * 100);
+                assert_eq!(
+                    cache_zero.reclaimable(
+                        fixture(1),
+                        200,
+                        80,
+                        || t,
+                        &mut probe_zero
+                    ),
+                    None,
+                    "invalid Some(0) probe must stay None during cooldown"
+                );
+            }
+            assert_eq!(
+                probe_zero.calls, 1,
+                "cooldown hits must stay O(1) in probe calls at k={k}"
+            );
+        }
+
+        // Case 2: probe returns Some(> total). Even if raw_available later
+        // drops enough that `avail - drop_in_raw <= total`, cooldown must stay
+        // None rather than surfacing a bogus value.
+        let cache_over = CapacitySampler::new();
+        let mut probe_over = CountingProbe {
+            calls: 0,
+            result: Some(sample(100, 250)),
+        };
+        assert_eq!(
+            cache_over.reclaimable(
+                fixture(2),
+                200,
+                100,
+                || start,
+                &mut probe_over
+            ),
+            None
+        );
+        let t1 = start + Duration::from_secs(10);
+        assert_eq!(
+            cache_over.reclaimable(fixture(2), 200, 40, || t1, &mut probe_over),
+            None
+        );
+        assert_eq!(probe_over.calls, 1);
     }
 
     #[test]

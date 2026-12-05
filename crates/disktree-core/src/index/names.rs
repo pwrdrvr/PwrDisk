@@ -18,6 +18,7 @@ use std::hash::{Hash as _, Hasher as _};
 use rustc_hash::FxHasher;
 
 use super::compact::ChunkedStrings;
+use super::spill::{Buf, StrChunk};
 
 /// Maximum repeated names kept in the dictionary.
 ///
@@ -138,7 +139,7 @@ pub(super) struct NameDict {
     /// Interned repeated strings, stored in 4 MiB chunks.
     strings: ChunkedStrings,
     /// Locator in `strings` for each dictionary ID `0..ids.len()`.
-    ids: Vec<u32>,
+    ids: Buf<u32>,
     /// Inline (singleton) directory names. Separate from `strings` so a
     /// directory's `DirNameRef` stays 32 bits with bit 31 = 1.
     dir_inline: ChunkedStrings,
@@ -150,7 +151,7 @@ impl Default for NameDict {
     fn default() -> Self {
         Self {
             strings: ChunkedStrings::default(),
-            ids: Vec::new(),
+            ids: Buf::default(),
             dir_inline: ChunkedStrings::default(),
             intern: Some(InternState::new()),
         }
@@ -161,12 +162,7 @@ impl Clone for NameDict {
     fn clone(&self) -> Self {
         let (strings, (ids, dir_inline)) = rayon::join(
             || self.strings.clone(),
-            || {
-                rayon::join(
-                    || super::copied(&self.ids),
-                    || self.dir_inline.clone(),
-                )
-            },
+            || rayon::join(|| self.ids.par_clone(), || self.dir_inline.clone()),
         );
         Self {
             strings,
@@ -292,6 +288,22 @@ impl NameDict {
         }
         self.strings.seal();
         self.dir_inline.seal();
+    }
+
+    pub(super) fn stage2_parts_mut(
+        &mut self,
+    ) -> (&mut [StrChunk], &mut [StrChunk], &mut Buf<u32>) {
+        (
+            self.strings.chunks_mut(),
+            self.dir_inline.chunks_mut(),
+            &mut self.ids,
+        )
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        self.strings.spilled_bytes()
+            + self.dir_inline.spilled_bytes()
+            + self.ids.spilled_bytes()
     }
 
     pub(super) fn bytes(&self) -> (usize, usize) {

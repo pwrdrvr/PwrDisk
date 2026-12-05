@@ -1055,7 +1055,9 @@ impl Table<'_> {
 
     /// The tree beneath the root directory, named `name`.
     fn tree(&self, name: &str) -> Result<Tree, Stop> {
-        Tree::try_build(|builder| self.directory(builder, ROOT, name, 0))
+        Tree::try_build_with_spill(self.options.spill.clone(), |builder| {
+            self.directory(builder, ROOT, name, 0)
+        })
     }
 
     /// Mirrors what the walk keeps: see `WalkContext::classify`.
