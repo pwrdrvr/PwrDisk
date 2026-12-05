@@ -277,6 +277,69 @@ impl CapacityProbe for RelaxedProbe {
     }
 }
 
+/// Outcome of a Finder reclaimable-available query on macOS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimableAvailable {
+    /// Fresh measurement from macOS `CacheDelete`.
+    Fresh(u64),
+    /// Cooldown cache hit carried forward from an earlier `CacheDelete`
+    /// probe; callers that track their own cumulative writes clamp against
+    /// bytes written since the last fresh sample.
+    Cached(u64),
+}
+
+impl CapacitySampler {
+    fn reclaimable(
+        &self,
+        volume: MountedVolume,
+        total: u64,
+        raw_available: u64,
+        now: impl Fn() -> Instant,
+        probe: &mut impl CapacityProbe,
+    ) -> Option<ReclaimableAvailable> {
+        let current = now();
+        {
+            let mut samples = self.samples.lock().ok()?;
+            match samples.get(&volume) {
+                Some(Entry::InFlight) => return None,
+                Some(Entry::Ready(sample))
+                    if current.duration_since(sample.at) < REFRESH_INTERVAL =>
+                {
+                    let drop_in_raw =
+                        sample.raw_available.saturating_sub(raw_available);
+                    return sample
+                        .available
+                        .map(|avail| {
+                            avail.saturating_sub(drop_in_raw).max(raw_available)
+                        })
+                        .filter(|avail| *avail <= total)
+                        .map(ReclaimableAvailable::Cached);
+                }
+                _ => {}
+            }
+            samples.retain(|_, entry| match entry {
+                Entry::InFlight => true,
+                Entry::Ready(sample) => {
+                    current.duration_since(sample.at) < REFRESH_INTERVAL
+                }
+            });
+            samples.insert(volume.clone(), Entry::InFlight);
+        }
+        let available = probe.important_available(&volume);
+        self.samples.lock().ok()?.insert(
+            volume,
+            Entry::Ready(Sample {
+                at: now(),
+                raw_available,
+                available,
+            }),
+        );
+        available
+            .filter(|avail| *avail >= raw_available && *avail <= total)
+            .map(ReclaimableAvailable::Fresh)
+    }
+}
+
 /// Finder's available capacity for a volume (including purgeable space),
 /// sharing the per-volume 1-minute `CacheDelete` refresh budget.
 ///
@@ -287,47 +350,16 @@ pub fn reclaimable_available(
     path: &Path,
     total: u64,
     raw_available: u64,
-) -> Option<u64> {
+) -> Option<ReclaimableAvailable> {
     let root = mount_root(path)?;
     let uuid = volume_uuid(&root)?;
-    let volume = MountedVolume { root, uuid };
-    let now = Instant::now();
-    {
-        let mut samples = CAPACITY.samples.lock().ok()?;
-        match samples.get(&volume) {
-            Some(Entry::InFlight) => return None,
-            Some(Entry::Ready(sample))
-                if now.duration_since(sample.at) < REFRESH_INTERVAL =>
-            {
-                let drop_in_raw =
-                    sample.raw_available.saturating_sub(raw_available);
-                return sample
-                    .available
-                    .map(|avail| {
-                        avail.saturating_sub(drop_in_raw).max(raw_available)
-                    })
-                    .filter(|avail| *avail <= total);
-            }
-            _ => {}
-        }
-        samples.retain(|_, entry| match entry {
-            Entry::InFlight => true,
-            Entry::Ready(sample) => {
-                now.duration_since(sample.at) < REFRESH_INTERVAL
-            }
-        });
-        samples.insert(volume.clone(), Entry::InFlight);
-    }
-    let available = RelaxedProbe.important_available(&volume);
-    CAPACITY.samples.lock().ok()?.insert(
-        volume,
-        Entry::Ready(Sample {
-            at: Instant::now(),
-            raw_available,
-            available,
-        }),
-    );
-    available.filter(|avail| *avail >= raw_available && *avail <= total)
+    CAPACITY.reclaimable(
+        MountedVolume { root, uuid },
+        total,
+        raw_available,
+        Instant::now,
+        &mut RelaxedProbe,
+    )
 }
 
 pub fn presentation(
@@ -437,6 +469,60 @@ mod tests {
         assert_eq!(read(80, false), None);
         assert_eq!(read(80, true), None);
         assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
+    }
+
+    #[test]
+    fn reclaimable_distinguishes_fresh_probes_from_cooldown_cache_hits() {
+        let cache = CapacitySampler::new();
+        let mut probe = CountingProbe {
+            calls: 0,
+            result: Some(165),
+        };
+        let start = Instant::now();
+
+        // First call misses the cache and performs a fresh probe.
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 87, || start, &mut probe),
+            Some(ReclaimableAvailable::Fresh(165))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit within 1 minute returns Cached without re-probing,
+        // adjusted downward when raw free drops.
+        let t1 = start + Duration::from_secs(10);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 80, || t1, &mut probe),
+            Some(ReclaimableAvailable::Cached(158))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit when raw free stays flat still marks the result Cached
+        // so callers clamp against their own cumulative writes.
+        let t2 = start + Duration::from_secs(20);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 87, || t2, &mut probe),
+            Some(ReclaimableAvailable::Cached(165))
+        );
+        assert_eq!(probe.calls, 1);
+
+        // Cooldown hit never drops below raw_available and filters out > total.
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 180, || t2, &mut probe),
+            Some(ReclaimableAvailable::Cached(180))
+        );
+        assert_eq!(
+            cache.reclaimable(fixture(1), 150, 87, || t2, &mut probe),
+            None
+        );
+
+        // After the 1-minute cooldown expires, a new Fresh probe runs.
+        probe.result = Some(150);
+        let t3 = start + REFRESH_INTERVAL + Duration::from_secs(1);
+        assert_eq!(
+            cache.reclaimable(fixture(1), 200, 82, || t3, &mut probe),
+            Some(ReclaimableAvailable::Fresh(150))
+        );
+        assert_eq!(probe.calls, 2);
     }
 
     #[test]

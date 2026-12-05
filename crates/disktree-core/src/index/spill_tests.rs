@@ -309,6 +309,133 @@ fn open_failure_and_missing_dir_fall_back_to_ram() {
 }
 
 #[test]
+fn directory_packed_reads_stage1_staged_leaf_chunk_without_panicking() {
+    use crate::classify::{Category, Reclaim};
+
+    // Build a tree where:
+    // 1. Two parent directories pack direct leaves into chunk 0.
+    // 2. A heavy sibling subtree pushes > 4 MiB of packed leaves so Stage 1
+    //    spills chunk 0 (`ByteChunk::Staged`).
+    // 3. Both parent directories finish via `directory_packed` on slow paths
+    //    that must unpack their chunk-0 blocks:
+    //    - `with_solo_leaf` includes a `BuiltKind::Leaf` in `subdirs` (the
+    //      `Classified::Known` solo-file reuse path in `scan.rs`).
+    //    - `with_class` carries a non-default `(category, reclaim)` class.
+    // 4. Another heavy sibling subtree then pushes > 4 MiB MORE leaves to
+    //    confirm Stage 1's file write cursor stayed at the end of the file.
+    let build = |policy: SpillPolicy| {
+        let mut tree = Tree::build_with_spill(policy, |b| {
+            let make_packed = |prefix: &str, count: usize| {
+                let mut facts = Vec::with_capacity(count);
+                let mut names = Vec::with_capacity(count);
+                for i in 0..count {
+                    names
+                        .push(format!("{prefix}_{i:06}_payload_file_name.bin"));
+                    let mut f = Facts::entry(
+                        NodeKind::File,
+                        4096 * ((i as u64 % 17) + 1),
+                    );
+                    f.modified =
+                        1_700_000_000 + i64::try_from(i).expect("fits i64");
+                    facts.push(f);
+                }
+                let items = names.iter().zip(facts).map(|(n, f)| {
+                    (n.as_str(), f, None::<&crate::sharing::Allocation>)
+                });
+                b.pack_leaves_sorted(items)
+            };
+
+            // Step 1: pack parent leaves into chunk 0 before Stage 1 spills it.
+            let packed_solo = make_packed("solo_parent", 16);
+            let packed_classed = make_packed("classed_parent", 16);
+
+            // Step 2: push > 4 MiB of unique leaves so chunk 0 fills and Stage 1
+            // transitions chunk 0 to `ByteChunk::Staged`.
+            let mut filler_a = Vec::new();
+            for d in 0..160 {
+                let packed = make_packed(&format!("fill_a_{d:03}"), 1200);
+                filler_a.push(b.directory_packed(
+                    &format!("fill_a_{d:03}"),
+                    Facts::directory(),
+                    None,
+                    packed,
+                    Vec::new(),
+                ));
+            }
+            let dir_fill_a =
+                b.directory("filler_a", Facts::directory(), None, filler_a);
+
+            // Step 3a: unpack chunk 0 via `BuiltKind::Leaf` in `subdirs`.
+            let solo_leaf = b.leaf(
+                "reused_known_leaf.dat",
+                Facts::entry(NodeKind::File, 12_288),
+                None,
+            );
+            let dir_solo = b.directory_packed(
+                "with_solo_leaf",
+                Facts::directory(),
+                None,
+                packed_solo,
+                vec![solo_leaf],
+            );
+
+            // Step 3b: unpack chunk 0 via non-default directory class.
+            let classed_facts = Facts {
+                category: Category::Cache,
+                reclaim: Some(Reclaim::BuildOutput),
+                ..Facts::directory()
+            };
+            let dir_classed = b.directory_packed(
+                "with_class",
+                classed_facts,
+                None,
+                packed_classed,
+                Vec::new(),
+            );
+
+            // Step 4: push > 4 MiB MORE leaves after reading staged chunk 0 to
+            // ensure subsequent Stage 1 writes append cleanly at EOF.
+            let mut filler_b = Vec::new();
+            for d in 0..160 {
+                let packed = make_packed(&format!("fill_b_{d:03}"), 1200);
+                filler_b.push(b.directory_packed(
+                    &format!("fill_b_{d:03}"),
+                    Facts::directory(),
+                    None,
+                    packed,
+                    Vec::new(),
+                ));
+            }
+            let dir_fill_b =
+                b.directory("filler_b", Facts::directory(), None, filler_b);
+
+            b.directory(
+                "root",
+                Facts::directory(),
+                None,
+                vec![dir_fill_a, dir_solo, dir_classed, dir_fill_b],
+            )
+        });
+        aggregate(&mut tree, Metric::Bytes);
+        tree.seal_cold_buffers();
+        tree
+    };
+
+    let oracle = build(SpillPolicy::Off);
+    let budget = permissive_budget(1024, 128 * 1024 * 1024, false);
+    let spilled = fault::with(fault::Plan::space(ample_space()), || {
+        build(SpillPolicy::Bounded(budget))
+    });
+
+    assert!(
+        spilled.spill_stats().nodes_spilled_bytes >= 4 * 1024 * 1024,
+        "expected Stage 1 to spill at least one 4 MiB leaf chunk, got {:?}",
+        spilled.spill_stats()
+    );
+    assert_trees_equal(spilled.root(), oracle.root());
+}
+
+#[test]
 fn tight_write_budget_caps_total_writes_and_matches_oracle() {
     let oracle = build_rich_tree(SpillPolicy::Off, 80);
     // Cap well below total tree size so Stage 1 or Stage 2 hits BudgetReached

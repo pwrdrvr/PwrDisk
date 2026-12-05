@@ -4,6 +4,8 @@
 //! up to 50 % unused headroom and transiently needing 3× memory during a
 //! `realloc` copy. Fixed-size chunks grow in 4 MiB steps with zero copies.
 
+use std::borrow::Cow;
+
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 
@@ -382,6 +384,29 @@ impl ChunkedBytes {
         let mut pos = loc.offset();
         let len = get_varint_u32(chunk, &mut pos) as usize;
         &chunk[pos..pos + len]
+    }
+
+    /// Like [`Self::get`], but also reads blocks whose chunk has already been
+    /// staged to the Stage 1 scratch file while `Builder` is still active.
+    pub(super) fn get_maybe_staged(&mut self, loc: BlockLoc) -> Cow<'_, [u8]> {
+        if loc.is_overflow() {
+            return Cow::Borrowed(&self.overflow[loc.overflow_index()]);
+        }
+        match &self.chunks[loc.chunk()] {
+            ByteChunk::Ram(_) | ByteChunk::Spilled(_) => {
+                Cow::Borrowed(self.get(loc))
+            }
+            &ByteChunk::Staged { offset, len } => {
+                let writer = self
+                    .writer
+                    .as_mut()
+                    .expect("staged chunk requires active Stage 1 writer");
+                let block = writer
+                    .read_staged_block(offset, len, loc.offset())
+                    .expect("failed to read back committed Stage 1 leaf block");
+                Cow::Owned(block)
+            }
+        }
     }
 
     /// Replace the block at `loc` with `replacement`: in place when it fits in

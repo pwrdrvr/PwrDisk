@@ -182,10 +182,14 @@ pub(super) struct ReclaimableSample {
 
 fn apply_reclaimable_sample(
     space: SpaceInfo,
+    is_fresh: bool,
     bytes_written: u64,
     sample: &mut Option<ReclaimableSample>,
 ) -> SpaceInfo {
-    if let Some(reclaimable) = space.reclaimable_available() {
+    let reported = space.reclaimable_available();
+    if let Some(reclaimable) = reported
+        && (is_fresh || sample.is_none())
+    {
         *sample = Some(ReclaimableSample {
             reclaimable,
             purgeable: reclaimable.saturating_sub(space.available),
@@ -199,7 +203,11 @@ fn apply_reclaimable_sample(
     let spent = bytes_written.saturating_sub(prev.bytes_written);
     let by_raw = space.available.saturating_add(prev.purgeable);
     let by_spend = prev.reclaimable.saturating_sub(spent);
-    let estimated = by_raw.min(by_spend).max(space.available).min(space.total);
+    let mut estimated = by_raw.min(by_spend);
+    if let Some(cached) = reported {
+        estimated = estimated.min(cached);
+    }
+    estimated = estimated.max(space.available).min(space.total);
     let mut native = space.native.unwrap_or_default();
     native.available = Some(estimated);
     SpaceInfo {
@@ -240,30 +248,45 @@ pub fn effective_write_cap(
     already_written: u64,
 ) -> Result<usize, SpillFallback> {
     let available = space.reclaimable_available().unwrap_or(space.available);
-    if available == 0 || available < budget.min_free_bytes {
-        return Err(SpillFallback::LowFreeSpace);
-    }
-    if budget.min_free_percent > 0 {
-        let lhs = u128::from(available) * 100;
-        let rhs = u128::from(space.total)
-            * u128::from(budget.min_free_percent.min(100));
-        if space.total == 0 || lhs < rhs {
+    let percent_floor = if budget.min_free_percent > 0 {
+        if space.total == 0 {
             return Err(SpillFallback::LowFreeSpace);
         }
+        let pct = u128::from(budget.min_free_percent.min(100));
+        let floor = (u128::from(space.total) * pct).div_ceil(100);
+        u64::try_from(floor).unwrap_or(u64::MAX)
+    } else {
+        0
+    };
+    let min_floor = budget.min_free_bytes.max(percent_floor);
+    if available == 0 || available < min_floor {
+        return Err(SpillFallback::LowFreeSpace);
     }
     let remaining_budget =
         budget.max_write_bytes.saturating_sub(already_written);
     if remaining_budget == 0 {
         return Err(SpillFallback::BudgetReached);
     }
-    let headroom = available.saturating_sub(budget.min_free_bytes);
-    let fractional = available
-        .checked_div(budget.max_free_divisor)
-        .unwrap_or(u64::MAX);
-    let cap = remaining_budget.min(headroom).min(fractional);
-    if cap == 0 {
+    let headroom = available.saturating_sub(min_floor);
+    if headroom == 0 {
         return Err(SpillFallback::LowFreeSpace);
     }
+    let remaining_fractional = if budget.max_free_divisor > 0 {
+        let total_pool = u128::from(available) + u128::from(already_written);
+        let allowed = total_pool / u128::from(budget.max_free_divisor);
+        let allowed = u64::try_from(allowed).unwrap_or(u64::MAX);
+        allowed.saturating_sub(already_written)
+    } else {
+        u64::MAX
+    };
+    if remaining_fractional == 0 {
+        return Err(if already_written > 0 {
+            SpillFallback::BudgetReached
+        } else {
+            SpillFallback::LowFreeSpace
+        });
+    }
+    let cap = remaining_budget.min(headroom).min(remaining_fractional);
     Ok(usize::try_from(cap).unwrap_or(usize::MAX))
 }
 
@@ -323,19 +346,35 @@ fn query_space(
     #[allow(unused_mut, reason = "macOS attaches Finder reclaimable available")]
     let mut space = space_info(dir)?;
     #[cfg(target_os = "macos")]
-    {
-        if let Some(reclaimable) = crate::macos::reclaimable_available(
-            dir,
-            space.total,
-            space.available,
-        ) {
+    let is_fresh = match crate::macos::reclaimable_available(
+        dir,
+        space.total,
+        space.available,
+    ) {
+        Some(crate::macos::ReclaimableAvailable::Fresh(reclaimable)) => {
             space.native = Some(NativeSpace {
                 used: None,
                 available: Some(reclaimable),
             });
+            true
         }
-    }
-    Ok(apply_reclaimable_sample(space, bytes_written, sample))
+        Some(crate::macos::ReclaimableAvailable::Cached(reclaimable)) => {
+            space.native = Some(NativeSpace {
+                used: None,
+                available: Some(reclaimable),
+            });
+            false
+        }
+        None => false,
+    };
+    #[cfg(not(target_os = "macos"))]
+    let is_fresh = true;
+    Ok(apply_reclaimable_sample(
+        space,
+        is_fresh,
+        bytes_written,
+        sample,
+    ))
 }
 
 /// Ask the platform allocator to return freed large buffers (such as dropped
@@ -888,6 +927,46 @@ impl ChunkSpillWriter {
             reclaimable_sample: None,
             fallback: None,
         }
+    }
+
+    /// Read one length-prefixed leaf block from a chunk already staged in the
+    /// Stage 1 scratch file, restoring the file cursor to `self.file_len` so
+    /// subsequent Stage 1 writes keep appending at EOF.
+    pub(super) fn read_staged_block(
+        &mut self,
+        chunk_offset: usize,
+        chunk_len: usize,
+        block_offset: usize,
+    ) -> io::Result<Vec<u8>> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| io::Error::other("missing Stage 1 scratch file"))?;
+        let start = chunk_offset
+            .checked_add(block_offset)
+            .ok_or_else(|| io::Error::other("staged block offset overflow"))?;
+        let avail = chunk_len.saturating_sub(block_offset);
+        let hdr_cap = avail.min(5);
+        let mut hdr = [0_u8; 5];
+        let read_result = (|| -> io::Result<Vec<u8>> {
+            file.seek(SeekFrom::Start(start as u64))?;
+            file.read_exact(&mut hdr[..hdr_cap])?;
+            let mut pos = 0;
+            let block_len =
+                super::compact::get_varint_u32(&hdr[..hdr_cap], &mut pos)
+                    as usize;
+            let payload_start = start.checked_add(pos).ok_or_else(|| {
+                io::Error::other("staged payload offset overflow")
+            })?;
+            let mut out = vec![0_u8; block_len];
+            file.seek(SeekFrom::Start(payload_start as u64))?;
+            file.read_exact(&mut out)?;
+            Ok(out)
+        })();
+        let restore_result = file.seek(SeekFrom::Start(self.file_len as u64));
+        let block = read_result?;
+        restore_result?;
+        Ok(block)
     }
 
     /// Spill any completed `ByteChunk::Ram` chunks in `chunks[..completed]`
@@ -1851,6 +1930,130 @@ mod tests {
     }
 
     #[test]
+    fn effective_write_cap_enforces_percentage_headroom_and_cumulative_divisor()
+    {
+        let mib = 1024_u64 * 1024;
+        let gib = 1024 * mib;
+
+        // 1 TiB volume with 5% floor (51.2 GiB = 52_428.8 MiB => ceil = 53_687_091_200 B).
+        // With 100 MiB above the 5% floor, headroom must cap writes at 100 MiB,
+        // not `max_write_bytes` (2 GiB).
+        let total = 1024 * gib;
+        let five_pct = (u128::from(total) * 5).div_ceil(100) as u64;
+        let near_pct_floor = SpaceInfo {
+            total,
+            free: five_pct + 100 * mib,
+            available: five_pct + 100 * mib,
+            native: None,
+        };
+        let budget_pct = SpillBudget {
+            max_free_divisor: 0,
+            ..SpillBudget::default()
+        };
+        assert_eq!(
+            effective_write_cap(&budget_pct, near_pct_floor, 0),
+            Ok((100 * mib) as usize)
+        );
+
+        // 10 GiB initial free space with max_free_divisor = 10 => cumulative
+        // spill cap is 1 GiB across Stage 1 rechecks and Stage 2.
+        let budget = SpillBudget::default();
+        let initial = SpaceInfo {
+            total: 100 * gib,
+            free: 10 * gib,
+            available: 10 * gib,
+            native: None,
+        };
+        assert_eq!(effective_write_cap(&budget, initial, 0), Ok(gib as usize));
+
+        // After 512 MiB written (9.5 GiB left), only 512 MiB remains of the
+        // 1 GiB fractional cap.
+        let mid = SpaceInfo {
+            total: 100 * gib,
+            free: 10 * gib - 512 * mib,
+            available: 10 * gib - 512 * mib,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, mid, 512 * mib),
+            Ok((512 * mib) as usize)
+        );
+
+        // After 1 GiB written (9 GiB left), fractional cap is exhausted and
+        // returns BudgetReached (preserving spilled prefix instead of rolling
+        // back to RAM while 9 GiB is still free).
+        let at_cap = SpaceInfo {
+            total: 100 * gib,
+            free: 9 * gib,
+            available: 9 * gib,
+            native: None,
+        };
+        assert_eq!(
+            effective_write_cap(&budget, at_cap, gib),
+            Err(SpillFallback::BudgetReached)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn effective_write_cap_never_violates_floors_or_cumulative_divisor(
+            total in 1_u64..100_000_000_000,
+            avail_pct in 0_u64..=100,
+            already_written in 0_u64..10_000_000_000,
+            min_free_bytes in 0_u64..5_000_000_000,
+            min_free_percent in 0_u8..=50,
+            max_free_divisor in 0_u64..=20,
+            max_write_bytes in 0_u64..10_000_000_000,
+        ) {
+            let available = total * avail_pct / 100;
+            let budget = SpillBudget {
+                min_spill_bytes: 0,
+                max_write_bytes,
+                min_free_bytes,
+                min_free_percent,
+                max_free_divisor,
+                spill_sealed_nodes: true,
+                dir: None,
+            };
+            let space = SpaceInfo {
+                total,
+                free: available,
+                available,
+                native: None,
+            };
+            if let Ok(cap) = effective_write_cap(&budget, space, already_written) {
+                let cap = cap as u64;
+                proptest::prop_assert!(cap > 0);
+                proptest::prop_assert!(
+                    already_written.saturating_add(cap) <= max_write_bytes
+                );
+                let after = available
+                    .checked_sub(cap)
+                    .expect("cap must not exceed available");
+                proptest::prop_assert!(after >= min_free_bytes);
+                if min_free_percent > 0 {
+                    proptest::prop_assert!(
+                        u128::from(after) * 100
+                            >= u128::from(total) * u128::from(min_free_percent)
+                    );
+                }
+                if max_free_divisor > 0 {
+                    let pool = u128::from(available) + u128::from(already_written);
+                    let total_written = u128::from(already_written) + u128::from(cap);
+                    proptest::prop_assert!(
+                        total_written * u128::from(max_free_divisor) <= pool
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn finder_reclaimable_available_counts_toward_free_space_floor() {
         let budget = SpillBudget::default();
         let gib = 1024_u64 * 1024 * 1024;
@@ -1912,13 +2115,14 @@ mod tests {
                     available: Some(165 * gib),
                 }),
             },
+            true,
             0,
             &mut sample,
         );
         assert_eq!(initial.reclaimable_available(), Some(165 * gib));
 
-        // After 1 GiB written by Stage 1, macOS omits native.available inside
-        // its 1-minute cooldown: raw dropped 1 GiB -> 164 GiB.
+        // After 1 GiB written by Stage 1, macOS omits native.available (e.g.
+        // InFlight) inside its 1-minute cooldown: raw dropped 1 GiB -> 164 GiB.
         let after_write = apply_reclaimable_sample(
             SpaceInfo {
                 total,
@@ -1926,10 +2130,52 @@ mod tests {
                 available: 86 * gib,
                 native: None,
             },
+            false,
             gib,
             &mut sample,
         );
         assert_eq!(after_write.reclaimable_available(), Some(164 * gib));
+
+        // Even when macOS returns a Cached cooldown hit (`is_fresh == false`)
+        // with the pre-write 165 GiB value because OS cache purging kept raw
+        // free flat (87 GiB), the spend clamp still enforces 165 - 1 = 164 GiB
+        // and does NOT overwrite the baseline sample.
+        let cached_after_purge = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 87 * gib,
+                available: 87 * gib,
+                native: Some(NativeSpace {
+                    used: None,
+                    available: Some(165 * gib),
+                }),
+            },
+            false,
+            gib,
+            &mut sample,
+        );
+        assert_eq!(cached_after_purge.reclaimable_available(), Some(164 * gib));
+
+        // After another 1 GiB written (2 GiB total) under cooldown, the
+        // original baseline still clamps to 165 - 2 = 163 GiB.
+        let cached_after_second_write = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 88 * gib,
+                available: 88 * gib,
+                native: Some(NativeSpace {
+                    used: None,
+                    available: Some(165 * gib),
+                }),
+            },
+            false,
+            2 * gib,
+            &mut sample,
+        );
+        assert_eq!(
+            cached_after_second_write.reclaimable_available(),
+            Some(163 * gib)
+        );
 
         // If macOS purged 2 GiB (so raw went up to 88 GiB) after 1 GiB written,
         // the carry-forward never double-counts purged space: stays at 164 GiB.
@@ -1940,6 +2186,7 @@ mod tests {
                 available: 88 * gib,
                 native: None,
             },
+            false,
             gib,
             &mut sample,
         );
@@ -1954,6 +2201,7 @@ mod tests {
                 available: 36 * gib,
                 native: None,
             },
+            false,
             gib,
             &mut sample,
         );
@@ -1961,6 +2209,24 @@ mod tests {
             after_external_write.reclaimable_available(),
             Some(114 * gib)
         );
+
+        // A Fresh CacheDelete probe after cooldown expires replaces the
+        // baseline sample.
+        let refreshed = apply_reclaimable_sample(
+            SpaceInfo {
+                total,
+                free: 85 * gib,
+                available: 85 * gib,
+                native: Some(NativeSpace {
+                    used: None,
+                    available: Some(160 * gib),
+                }),
+            },
+            true,
+            2 * gib,
+            &mut sample,
+        );
+        assert_eq!(refreshed.reclaimable_available(), Some(160 * gib));
     }
 
     proptest::proptest! {
@@ -1976,6 +2242,7 @@ mod tests {
             purge_pct in 0_u64..=100,
             raw1_pct in 0_u64..=100,
             spent in 0_u64..10_000_000,
+            provide_cached in proptest::bool::ANY,
         ) {
             let raw0 = total * raw0_pct / 100;
             let purge0 = (total - raw0) * purge_pct / 100;
@@ -1993,16 +2260,27 @@ mod tests {
                         available: Some(reclaim0),
                     }),
                 },
+                true,
                 0,
                 &mut sample,
             );
+            let native = provide_cached.then(|| NativeSpace {
+                used: None,
+                available: Some(
+                    reclaim0
+                        .saturating_sub(raw0.saturating_sub(raw1))
+                        .max(raw1)
+                        .min(total),
+                ),
+            });
             let next = apply_reclaimable_sample(
                 SpaceInfo {
                     total,
                     free: raw1,
                     available: raw1,
-                    native: None,
+                    native,
                 },
+                false,
                 spent,
                 &mut sample,
             );

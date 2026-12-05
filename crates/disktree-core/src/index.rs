@@ -2796,10 +2796,10 @@ impl Builder {
             let mut all = Vec::new();
             if packed.len > 0 {
                 // Unpack into `PendingLeaf`s and delegate.
-                let leaves_guard = lock_mu(&self.leaves);
-                let block = leaves_guard.get(packed.loc);
+                let mut leaves_guard = lock_mu(&self.leaves);
+                let block = leaves_guard.get_maybe_staged(packed.loc);
                 let mut cursor =
-                    LeafCursor::new(block, packed.len, ParentClass::DEFAULT);
+                    LeafCursor::new(&block, packed.len, ParentClass::DEFAULT);
                 while let Some((_, rec)) = cursor.next_leaf() {
                     let (interned, owned) = match rec.name {
                         EncodedName::Dict(id) => {
