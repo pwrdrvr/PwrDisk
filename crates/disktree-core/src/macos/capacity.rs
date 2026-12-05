@@ -325,7 +325,9 @@ impl CapacitySampler {
             });
             samples.insert(volume.clone(), Entry::InFlight);
         }
-        let available = probe.important_available(&volume);
+        let available = probe
+            .important_available(&volume)
+            .filter(|avail| *avail >= raw_available && *avail <= total);
         self.samples.lock().ok()?.insert(
             volume,
             Entry::Ready(Sample {
@@ -334,9 +336,7 @@ impl CapacitySampler {
                 available,
             }),
         );
-        available
-            .filter(|avail| *avail >= raw_available && *avail <= total)
-            .map(ReclaimableAvailable::Fresh)
+        available.map(ReclaimableAvailable::Fresh)
     }
 }
 
@@ -523,6 +523,74 @@ mod tests {
             Some(ReclaimableAvailable::Fresh(150))
         );
         assert_eq!(probe.calls, 2);
+    }
+
+    #[test]
+    fn reclaimable_rejects_out_of_range_probes_across_cooldown_and_scales_o1() {
+        let start = Instant::now();
+
+        // Case 1: restricted process returns Some(0) while raw_available > 0.
+        // Neither the initial call nor subsequent cooldown calls may expose it.
+        let cache_zero = CapacitySampler::new();
+        let mut probe_zero = CountingProbe {
+            calls: 0,
+            result: Some(0),
+        };
+        assert_eq!(
+            cache_zero.reclaimable(
+                fixture(1),
+                200,
+                87,
+                || start,
+                &mut probe_zero
+            ),
+            None
+        );
+        for k in [10usize, 20, 40] {
+            for step in 0..k {
+                let t = start + Duration::from_millis((step as u64 + 1) * 100);
+                assert_eq!(
+                    cache_zero.reclaimable(
+                        fixture(1),
+                        200,
+                        80,
+                        || t,
+                        &mut probe_zero
+                    ),
+                    None,
+                    "invalid Some(0) probe must stay None during cooldown"
+                );
+            }
+            assert_eq!(
+                probe_zero.calls, 1,
+                "cooldown hits must stay O(1) in probe calls at k={k}"
+            );
+        }
+
+        // Case 2: probe returns Some(> total). Even if raw_available later
+        // drops enough that `avail - drop_in_raw <= total`, cooldown must stay
+        // None rather than surfacing a bogus value.
+        let cache_over = CapacitySampler::new();
+        let mut probe_over = CountingProbe {
+            calls: 0,
+            result: Some(250),
+        };
+        assert_eq!(
+            cache_over.reclaimable(
+                fixture(2),
+                200,
+                100,
+                || start,
+                &mut probe_over
+            ),
+            None
+        );
+        let t1 = start + Duration::from_secs(10);
+        assert_eq!(
+            cache_over.reclaimable(fixture(2), 200, 40, || t1, &mut probe_over),
+            None
+        );
+        assert_eq!(probe_over.calls, 1);
     }
 
     #[test]

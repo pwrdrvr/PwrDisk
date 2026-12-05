@@ -710,4 +710,162 @@ proptest! {
         prop_assert_eq!(candidate.spill_stats().bytes_written, written_before);
         assert_trees_equal(candidate.root(), oracle.root());
     }
+
+    #[test]
+    fn stateful_spill_model_with_mutations_and_faults_matches_oracle(
+        entries in prop::collection::vec(gen_entry(), 1..80),
+        min_spill in prop_oneof![Just(0u64), Just(512u64), Just(4096u64), Just(65_536u64)],
+        max_write in prop_oneof![Just(0u64), Just(512u64), Just(4096u64), Just(65_536u64), Just(4 * 1024 * 1024u64)],
+        free_gib in prop_oneof![Just(0u64), Just(3u64), Just(5u64), Just(10u64), Just(100u64)],
+        min_free_percent in prop_oneof![Just(0u8), Just(5u8), Just(20u8)],
+        max_free_divisor in prop_oneof![Just(0u64), Just(10u64)],
+        spill_nodes in any::<bool>(),
+        fail_after in prop_oneof![Just(None), Just(Some(0usize)), Just(Some(1024usize)), Just(Some(4096usize))],
+        ops in prop::collection::vec(0_u8..7, 1..12),
+    ) {
+        let gib = 1024_u64 * 1024 * 1024;
+        let space = SpaceInfo {
+            total: 200 * gib,
+            free: free_gib * gib,
+            available: free_gib * gib,
+            native: None,
+        };
+        let budget = SpillBudget {
+            min_spill_bytes: min_spill,
+            max_write_bytes: max_write,
+            min_free_bytes: 4 * gib,
+            min_free_percent,
+            max_free_divisor,
+            spill_sealed_nodes: spill_nodes,
+            dir: None,
+        };
+        let mut plan = fault::Plan::space(space);
+        plan.fail_write_after = fail_after;
+
+        let mut oracle = build_from_gen(SpillPolicy::Off, &entries);
+        let mut candidate = fault::with(plan.clone(), || {
+            build_from_gen(SpillPolicy::Bounded(budget.clone()), &entries)
+        });
+
+        let stats = candidate.spill_stats();
+        prop_assert!(stats.bytes_written <= budget.max_write_bytes);
+        if space.available < budget.min_free_bytes {
+            prop_assert_eq!(stats.bytes_written, 0);
+            prop_assert_eq!(stats.spilled_bytes(), 0);
+        }
+        assert_trees_equal(candidate.root(), oracle.root());
+
+        for op in ops {
+            let written_before = candidate.spill_stats().bytes_written;
+            match op {
+                0 => {
+                    reorder(&mut candidate, Metric::Files);
+                    reorder(&mut oracle, Metric::Files);
+                    prop_assert_eq!(
+                        candidate.spill_stats().bytes_written,
+                        written_before
+                    );
+                }
+                1 => {
+                    reorder(&mut candidate, Metric::Bytes);
+                    reorder(&mut oracle, Metric::Bytes);
+                    prop_assert_eq!(
+                        candidate.spill_stats().bytes_written,
+                        written_before
+                    );
+                }
+                2 => {
+                    aggregate(&mut candidate, Metric::Files);
+                    aggregate(&mut oracle, Metric::Files);
+                    prop_assert_eq!(
+                        candidate.spill_stats().bytes_written,
+                        written_before
+                    );
+                }
+                3 => {
+                    aggregate(&mut candidate, Metric::Bytes);
+                    aggregate(&mut oracle, Metric::Bytes);
+                    prop_assert_eq!(
+                        candidate.spill_stats().bytes_written,
+                        written_before
+                    );
+                }
+                4 => {
+                    crate::classify::classify(&mut candidate);
+                    crate::classify::classify(&mut oracle);
+                    prop_assert_eq!(
+                        candidate.spill_stats().bytes_written,
+                        written_before
+                    );
+                }
+                5 => {
+                    let cloned_cand = candidate.clone();
+                    let cloned_ora = oracle.clone();
+                    prop_assert_eq!(
+                        cloned_cand.spill_stats(),
+                        candidate.spill_stats()
+                    );
+                    assert_trees_equal(cloned_cand.root(), cloned_ora.root());
+                }
+                _ => {
+                    fault::with(plan.clone(), || {
+                        candidate.seal_cold_buffers();
+                    });
+                    prop_assert!(
+                        candidate.spill_stats().bytes_written
+                            <= budget.max_write_bytes
+                    );
+                }
+            }
+            assert_trees_equal(candidate.root(), oracle.root());
+        }
+    }
+}
+
+#[test]
+fn repeated_reorder_toggles_on_spilled_tree_stay_bounded() {
+    let mut oracle = build_rich_tree(SpillPolicy::Off, 80);
+    let budget = permissive_budget(1024, 64 * 1024 * 1024, true);
+    let mut tree = fault::with(fault::Plan::space(ample_space()), || {
+        build_rich_tree(SpillPolicy::Bounded(budget), 80)
+    });
+    assert!(tree.spill_stats().nodes_spilled_bytes > 0);
+    let initial_written = tree.spill_stats().bytes_written;
+
+    super::spill::BUF_COW_COPIES.set(0);
+    let mut used_after_step = Vec::new();
+    for step in 0..8 {
+        let metric = if step % 2 == 0 {
+            Metric::Files
+        } else {
+            Metric::Bytes
+        };
+        reorder(&mut tree, metric);
+        reorder(&mut oracle, metric);
+        assert_eq!(
+            tree.spill_stats().bytes_written,
+            initial_written,
+            "reorder toggle {step} must never write extra bytes to disk"
+        );
+        assert_trees_equal(tree.root(), oracle.root());
+        used_after_step.push(tree.storage_bytes().used);
+    }
+
+    assert_eq!(
+        super::spill::BUF_COW_COPIES.get(),
+        1,
+        "dirs must copy back to RAM once across all 8 reorder toggles"
+    );
+    // After the first full Bytes <-> Files cycle converges leaf slots in RAM,
+    // repeated toggles must stay strictly O(1) in arena memory (exact 2-cycle
+    // parity as `slot_cap` records/clears shrunk slots, zero monotonic growth).
+    for step in 4..used_after_step.len() {
+        assert_eq!(
+            used_after_step[step],
+            used_after_step[step - 2],
+            "spilled tree storage grew on toggle {step}: {} vs {}",
+            used_after_step[step],
+            used_after_step[step - 2]
+        );
+    }
 }

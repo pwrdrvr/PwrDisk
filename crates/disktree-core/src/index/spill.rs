@@ -405,6 +405,16 @@ fn release_allocator_cache() {
 )))]
 const fn release_allocator_cache() {}
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static MAYBE_SPILL_CHUNK_VISITS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static SCRATCH_FILE_OPENS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    pub(super) static BUF_COW_COPIES: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
 fn create_scratch_file(dir: &Path) -> io::Result<File> {
     #[cfg(test)]
     if fault::should_fail_open() {
@@ -413,6 +423,8 @@ fn create_scratch_file(dir: &Path) -> io::Result<File> {
             "injected scratch open failure",
         ));
     }
+    #[cfg(test)]
+    SCRATCH_FILE_OPENS.set(SCRATCH_FILE_OPENS.get() + 1);
     // `tempfile_in` opens exclusively and unlinks immediately on Unix, and
     // sets `FILE_SHARE_NONE | FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE`
     // on Windows: zero leaked files on crash, zero path exposure.
@@ -906,6 +918,12 @@ pub(super) struct ChunkSpillWriter {
     effective_cap: usize,
     /// Index of the next chunk to consider spilling.
     next_chunk: usize,
+    /// Number of leading completed chunks already accumulated into
+    /// `pending_bytes` while waiting to pass `budget.min_spill_bytes`.
+    counted_chunks: usize,
+    /// Cumulative completed RAM chunk bytes observed before opening the
+    /// Stage 1 file (`O(1)` per chunk instead of rescanning `0..completed`).
+    pending_bytes: u64,
     /// Last Finder/OS reclaimable-available sample observed during Stage 1.
     reclaimable_sample: Option<ReclaimableSample>,
     /// Once set, no further Stage 1 writes are attempted.
@@ -924,6 +942,8 @@ impl ChunkSpillWriter {
             dropped_since_purge: 0,
             effective_cap: 0,
             next_chunk: 0,
+            counted_chunks: 0,
+            pending_bytes: 0,
             reclaimable_sample: None,
             fallback: None,
         }
@@ -942,19 +962,37 @@ impl ChunkSpillWriter {
             .file
             .as_mut()
             .ok_or_else(|| io::Error::other("missing Stage 1 scratch file"))?;
+        if block_offset >= chunk_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "staged block offset out of bounds",
+            ));
+        }
         let start = chunk_offset
             .checked_add(block_offset)
             .ok_or_else(|| io::Error::other("staged block offset overflow"))?;
-        let avail = chunk_len.saturating_sub(block_offset);
+        let avail = chunk_len - block_offset;
         let hdr_cap = avail.min(5);
         let mut hdr = [0_u8; 5];
         let read_result = (|| -> io::Result<Vec<u8>> {
             file.seek(SeekFrom::Start(start as u64))?;
             file.read_exact(&mut hdr[..hdr_cap])?;
+            if !hdr[..hdr_cap].iter().any(|&b| b & 0x80 == 0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unterminated staged block length varint",
+                ));
+            }
             let mut pos = 0;
             let block_len =
                 super::compact::get_varint_u32(&hdr[..hdr_cap], &mut pos)
                     as usize;
+            if pos.checked_add(block_len).is_none_or(|end| end > avail) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "staged block length exceeds chunk bounds",
+                ));
+            }
             let payload_start = start.checked_add(pos).ok_or_else(|| {
                 io::Error::other("staged payload offset overflow")
             })?;
@@ -980,19 +1018,34 @@ impl ChunkSpillWriter {
             return;
         }
         if self.file.is_none() {
-            let pending_bytes: u64 =
-                chunks[..completed].iter().map(|c| c.len() as u64).sum();
-            if pending_bytes < self.budget.min_spill_bytes {
+            while self.counted_chunks < completed {
+                #[cfg(test)]
+                MAYBE_SPILL_CHUNK_VISITS
+                    .set(MAYBE_SPILL_CHUNK_VISITS.get() + 1);
+                self.pending_bytes = self
+                    .pending_bytes
+                    .saturating_add(chunks[self.counted_chunks].len() as u64);
+                self.counted_chunks += 1;
+            }
+            if self.pending_bytes < self.budget.min_spill_bytes {
                 return;
             }
-            if !self.open_file() {
+            let first_len = chunks[self.next_chunk..completed]
+                .iter()
+                .map(ByteChunk::len)
+                .find(|&len| len > 0)
+                .unwrap_or(0);
+            if !self.open_file(first_len) {
                 return;
             }
         }
         self.spill_range(chunks, completed);
     }
 
-    fn open_file(&mut self) -> bool {
+    fn open_file(&mut self, first_chunk_len: usize) -> bool {
+        if first_chunk_len == 0 {
+            return false;
+        }
         let dir = match resolve_spill_dir(&self.budget) {
             Ok(dir) => dir,
             Err(reason) => {
@@ -1017,6 +1070,10 @@ impl ChunkSpillWriter {
                 return false;
             }
         };
+        if first_chunk_len > cap {
+            self.fallback = Some(SpillFallback::BudgetReached);
+            return false;
+        }
         let Ok(file) = create_scratch_file(&dir) else {
             self.fallback = Some(SpillFallback::IoError);
             return false;
@@ -1144,10 +1201,19 @@ impl ChunkSpillWriter {
     ) {
         if self.fallback.is_none() {
             if self.file.is_none() {
-                let total_bytes: u64 =
-                    chunks.iter().map(|c| c.len() as u64).sum();
-                if total_bytes >= self.budget.min_spill_bytes {
-                    let _ = self.open_file();
+                while self.counted_chunks < chunks.len() {
+                    self.pending_bytes = self.pending_bytes.saturating_add(
+                        chunks[self.counted_chunks].len() as u64,
+                    );
+                    self.counted_chunks += 1;
+                }
+                if self.pending_bytes >= self.budget.min_spill_bytes {
+                    let first_len = chunks[self.next_chunk..]
+                        .iter()
+                        .map(ByteChunk::len)
+                        .find(|&len| len > 0)
+                        .unwrap_or(0);
+                    let _ = self.open_file(first_len);
                 }
             }
             if self.file.is_some() {
@@ -1259,6 +1325,8 @@ impl<T: SpillPod> Buf<T> {
     /// currently backed by a read-only spill mapping.
     pub(super) fn make_mut_slice(&mut self) -> &mut [T] {
         if let Self::Spilled(mapped) = self {
+            #[cfg(test)]
+            BUF_COW_COPIES.set(BUF_COW_COPIES.get() + 1);
             let copy = super::copied(mapped.as_slice());
             *self = Self::Ram(copy);
         }
@@ -2322,5 +2390,102 @@ mod tests {
         assert!(is_memory_backed_mount(&mounts, Path::new("/tmp/pwrdisk")));
         assert!(is_memory_backed_mount(&mounts, Path::new("/mnt/ram/sub")));
         assert!(!is_memory_backed_mount(&mounts, Path::new("/var/tmp")));
+    }
+
+    #[test]
+    fn maybe_spill_scales_linearly_in_chunk_count_below_threshold() {
+        let mut counts = Vec::new();
+        for n in [32usize, 64, 128] {
+            let budget = SpillBudget {
+                min_spill_bytes: u64::MAX,
+                ..SpillBudget::default()
+            };
+            let mut writer = ChunkSpillWriter::new(budget);
+            let mut chunks = Vec::with_capacity(n);
+            MAYBE_SPILL_CHUNK_VISITS.set(0);
+            for _ in 0..n {
+                chunks.push(ByteChunk::Ram(vec![0_u8; 64]));
+                let completed = chunks.len();
+                writer.maybe_spill(&mut chunks, completed);
+            }
+            counts.push((n, MAYBE_SPILL_CHUNK_VISITS.get()));
+        }
+        for (n, visits) in counts {
+            assert!(
+                visits <= n * 2,
+                "expected O(n) chunk visits below min_spill_bytes for n={n}, got {visits}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_file_creates_zero_scratch_files_when_first_chunk_exceeds_cap() {
+        let budget = SpillBudget {
+            min_spill_bytes: 1024,
+            max_write_bytes: 2048,
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            max_free_divisor: 0,
+            spill_sealed_nodes: true,
+            dir: None,
+        };
+        let ample = SpaceInfo {
+            total: 1024 * 1024 * 1024,
+            free: 512 * 1024 * 1024,
+            available: 512 * 1024 * 1024,
+            native: None,
+        };
+        let mut writer = ChunkSpillWriter::new(budget);
+        let mut chunks = vec![ByteChunk::Ram(vec![1_u8; 4096])];
+        SCRATCH_FILE_OPENS.set(0);
+        fault::with(fault::Plan::space(ample), || {
+            writer.maybe_spill(&mut chunks, 1);
+        });
+        assert_eq!(
+            SCRATCH_FILE_OPENS.get(),
+            0,
+            "must not open a scratch file when not even chunk 0 fits in cap"
+        );
+        assert_eq!(writer.fallback, Some(SpillFallback::BudgetReached));
+    }
+
+    #[test]
+    fn read_staged_block_rejects_out_of_bounds_offset() {
+        let budget = SpillBudget {
+            min_spill_bytes: 0,
+            max_write_bytes: 1024 * 1024,
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            max_free_divisor: 0,
+            spill_sealed_nodes: false,
+            dir: None,
+        };
+        let ample = SpaceInfo {
+            total: 1024 * 1024 * 1024,
+            free: 512 * 1024 * 1024,
+            available: 512 * 1024 * 1024,
+            native: None,
+        };
+        let mut writer = ChunkSpillWriter::new(budget);
+        // Valid 1-byte length prefix (len=3) + 3 payload bytes = 4 bytes total.
+        let mut chunks = vec![ByteChunk::Ram(vec![3, 10, 20, 30])];
+        fault::with(fault::Plan::space(ample), || {
+            writer.maybe_spill(&mut chunks, 1);
+        });
+        let ByteChunk::Staged { offset, len } = chunks[0] else {
+            panic!("expected chunk 0 to be staged");
+        };
+        assert_eq!(
+            writer.read_staged_block(offset, len, 0).expect("valid"),
+            vec![10, 20, 30]
+        );
+        assert!(
+            writer.read_staged_block(offset, len, len).is_err(),
+            "offset == chunk_len must return Err, not panic"
+        );
+        assert!(
+            writer.read_staged_block(offset, len, len + 10).is_err(),
+            "offset > chunk_len must return Err, not panic"
+        );
     }
 }
