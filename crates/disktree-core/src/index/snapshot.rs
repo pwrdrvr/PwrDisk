@@ -2343,6 +2343,10 @@ fn set_private_file_permissions(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_private_file_permissions(_path: &Path) -> io::Result<()> {
+#[allow(
+    clippy::unnecessary_wraps,
+    reason = "matches the Unix signature which returns chmod io::Result"
+)]
+const fn set_private_file_permissions(_path: &Path) -> io::Result<()> {
     Ok(())
 }

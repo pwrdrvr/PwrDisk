@@ -1453,6 +1453,10 @@ impl ChunkBytes {
         Self::Vec(Vec::with_capacity(cap))
     }
 
+    #[allow(
+        clippy::missing_const_for_fn,
+        reason = "macOS promotes large slabs into anonymous mmap"
+    )]
     pub(super) fn from_vec(v: Vec<u8>) -> Self {
         #[cfg(target_os = "macos")]
         if v.len() >= ANON_THRESHOLD_BYTES
