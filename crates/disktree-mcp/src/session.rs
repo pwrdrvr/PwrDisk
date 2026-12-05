@@ -25,10 +25,11 @@ use disktree_core::removal::{
 use disktree_core::scan::{ScanHandle, ScanOptions};
 use disktree_core::sharing::{self, Estimate};
 use disktree_core::size::{human_bytes, human_count, share};
-use disktree_core::space::{
-    SpaceInfo, device_for, display_space_info as space_info, volume_root_for,
-    volumes,
-};
+#[cfg(test)]
+use disktree_core::space::display_space_info as space_info;
+#[cfg(not(test))]
+use disktree_core::space::refresh_display_space_info as space_info;
+use disktree_core::space::{SpaceInfo, device_for, volume_root_for, volumes};
 use disktree_core::tree::{Node, Tree, path_of};
 use disktree_link::{
     ConfirmedRemoval, FindRequest, FoundList, Insight, Link, Listing,
@@ -804,10 +805,11 @@ impl Session {
         );
         let _ = writeln!(out, " \u{00b7} {}", scan_context(tree));
         if let Some(space) = facts.space {
-            let used = space.display_used();
+            let core = space.as_core();
+            let used = core.display_used();
             let _ = writeln!(
                 out,
-                "Volume {}{}: {} available of {}, {:.0}% used. This scan is \
+                "Volume {}{}: {} of {}, {:.0}% used. This scan is \
                  {:.0}% of what is used. File allocation and OS usage \
                  measure different things; files outside {} and filesystem \
                  metadata also affect disk use.",
@@ -819,9 +821,9 @@ impl Session {
                     .device
                     .as_deref()
                     .map_or_else(String::new, |device| format!(" ({device})")),
-                human_bytes(space.display_available()),
-                human_bytes(space.total),
-                share(used, space.total.max(1)),
+                format_mcp_available(core),
+                human_bytes(core.total),
+                share(used, core.total.max(1)),
                 share(tree.bytes, used.max(1)),
                 self.show(&facts.root),
             );
@@ -2681,14 +2683,36 @@ impl Session {
         match space_info(&root).ok() {
             Some(space) => {
                 let after = space.after_removing(estimate.on_volume);
-                let _ = writeln!(
-                    out,
-                    "Projects {} on {}: {} available now, at least {} after.",
-                    human_bytes(estimate.on_volume),
-                    device_for(&root).unwrap_or_else(|| self.show(&root)),
-                    human_bytes(space.display_available()),
-                    human_bytes(after.display_available()),
-                );
+                let device =
+                    device_for(&root).unwrap_or_else(|| self.show(&root));
+                if cfg!(target_os = "macos")
+                    && let Some(purgeable) =
+                        space.purgeable().filter(|&bytes| bytes > 0)
+                {
+                    let (avail_now, _) = space.headline();
+                    let (avail_after, _) = after.headline();
+                    let _ = writeln!(
+                        out,
+                        "Projects {} on {device}: {} available now ({} free \
+                         now, \u{2248} {} purgeable), at least {} available \
+                         ({} free now) after.",
+                        human_bytes(estimate.on_volume),
+                        human_bytes(avail_now),
+                        human_bytes(space.display_available()),
+                        human_bytes(purgeable),
+                        human_bytes(avail_after),
+                        human_bytes(after.display_available()),
+                    );
+                } else {
+                    let _ = writeln!(
+                        out,
+                        "Projects {} on {device}: {} available now, at least \
+                         {} after.",
+                        human_bytes(estimate.on_volume),
+                        human_bytes(space.display_available()),
+                        human_bytes(after.display_available()),
+                    );
+                }
             }
             None => {
                 let _ = writeln!(
@@ -2990,6 +3014,24 @@ fn estimate_report(estimate: &SelectionEstimate) -> String {
     out
 }
 
+/// Format volume availability for MCP reports, matching macOS Finder's
+/// Available figure with an explicit free-now and purgeable breakdown.
+fn format_mcp_available(space: SpaceInfo) -> String {
+    let (available, _) = space.headline();
+    if cfg!(target_os = "macos")
+        && let Some(purgeable) = space.purgeable().filter(|&bytes| bytes > 0)
+    {
+        format!(
+            "{} available ({} free now, \u{2248} {} purgeable)",
+            human_bytes(available),
+            human_bytes(space.display_available()),
+            human_bytes(purgeable),
+        )
+    } else {
+        format!("{} available", human_bytes(space.display_available()))
+    }
+}
+
 /// Every volume a person would call a disk, fullest first.
 fn volumes_report() -> String {
     let mut out = String::new();
@@ -3001,11 +3043,26 @@ fn volumes_report() -> String {
     for volume in volumes.iter().take(8) {
         match volume.space {
             Some(space) => {
+                let (amount, scope) = space.headline();
+                let caveat = if cfg!(target_os = "macos") {
+                    space.purgeable().filter(|&bytes| bytes > 0).map_or_else(
+                        String::new,
+                        |purgeable| {
+                            format!(
+                                " ({} free now, \u{2248} {} purgeable)",
+                                human_bytes(space.display_available()),
+                                human_bytes(purgeable),
+                            )
+                        },
+                    )
+                } else {
+                    String::new()
+                };
                 let _ = writeln!(
                     out,
-                    "  {}  {} free of {} ({:.0}% used){}",
+                    "  {}  {} {scope}{caveat} of {} ({:.0}% used){}",
                     volume.point.display(),
-                    human_bytes(space.display_available()),
+                    human_bytes(amount),
                     human_bytes(space.total),
                     f64::from(space.used_fraction()) * 100.0,
                     volume
@@ -5541,6 +5598,40 @@ mod tests {
             "{report}"
         );
         assert!(report.contains("not guaranteed freed space"), "{report}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scan_report_headlines_available_with_purgeable_caveat() {
+        let temp = fixture();
+        let mut session = unlinked(temp.path());
+        scanned(&mut session, temp.path());
+        let mut facts = ScanFacts::of_local(&session.scans()[0]);
+        facts.space = Some(Space {
+            total: 2_000_000_000_000,
+            free: 36_000_000_000,
+            available: 36_000_000_000,
+            native: Some(disktree_core::space::NativeSpace {
+                used: Some(1_930_000_000_000),
+                available: Some(155_000_000_000),
+            }),
+        });
+        let report = session.scan_report(&facts);
+        let expected_avail = human_bytes(155_000_000_000);
+        let expected_free = human_bytes(36_000_000_000);
+        let expected_purge = human_bytes(119_000_000_000);
+        assert!(
+            report.contains(&format!("{expected_avail} available")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("{expected_free} free now")),
+            "{report}"
+        );
+        assert!(
+            report.contains(&format!("{expected_purge} purgeable")),
+            "{report}"
+        );
     }
 
     /// Three directories, each holding one full clone of a group APFS

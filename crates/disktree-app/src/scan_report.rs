@@ -17,6 +17,10 @@ use std::time::Instant;
 use disktree_core::identity::HostIdentity;
 use disktree_core::path_style::PathStyle;
 use disktree_core::scan::{ScanOptions, ScanSnapshot};
+#[cfg(any(test, feature = "screenshots"))]
+use disktree_core::space::display_space_info as refresh_space;
+#[cfg(not(any(test, feature = "screenshots")))]
+use disktree_core::space::refresh_display_space_info as refresh_space;
 use disktree_core::space::{self, SpaceInfo};
 use disktree_core::usage_report::{
     self, Capture, DEFAULT_THRESHOLD, Volume, library,
@@ -70,8 +74,18 @@ pub struct Started {
 impl Started {
     /// Samples the volume's space; call it before the walk.
     pub fn now(root: &Path) -> Self {
+        Self::with_space(space::display_space_info(root).ok())
+    }
+
+    /// Samples the volume's space, refreshing the macOS purgeable estimate
+    /// within the per-volume budget; for CLI reports with a cold cache.
+    pub fn now_refreshed(root: &Path) -> Self {
+        Self::with_space(refresh_space(root).ok())
+    }
+
+    fn with_space(space_before: Option<SpaceInfo>) -> Self {
         Self {
-            space_before: space::display_space_info(root).ok(),
+            space_before,
             at: chrono::Utc::now().timestamp(),
             clock: Instant::now(),
         }
@@ -90,13 +104,22 @@ pub struct Ended {
 }
 
 impl Ended {
-    /// Samples the volume's space; call it as the walk ends.
-    pub fn now(root: &Path, started: &Started) -> Self {
+    /// Records an already-sampled post-scan space reading.
+    pub fn with_space(
+        space_after: Option<SpaceInfo>,
+        started: &Started,
+    ) -> Self {
         Self {
-            space_after: space::display_space_info(root).ok(),
+            space_after,
             at: chrono::Utc::now().timestamp(),
             elapsed_ms: u64::try_from(started.clock.elapsed().as_millis()).ok(),
         }
+    }
+
+    /// Samples the volume's space, refreshing the macOS purgeable estimate
+    /// within the per-volume budget; for CLI reports.
+    pub fn now_refreshed(root: &Path, started: &Started) -> Self {
+        Self::with_space(refresh_space(root).ok(), started)
     }
 }
 
@@ -209,8 +232,11 @@ impl Disktree {
     /// Until the next tree lands this is the scan a report is of, even
     /// if a widening is tried and fails in between.
     pub(crate) fn report_landed(&mut self) {
+        let space_after = self
+            .space
+            .or_else(|| space::display_space_info(&self.root_path).ok());
         self.report_landed = self.report_started.take().map(|started| Landed {
-            ended: Ended::now(&self.root_path, &started),
+            ended: Ended::with_space(space_after, &started),
             started,
             progress: self.progress.clone(),
             written: false,

@@ -56,24 +56,95 @@ impl Drop for OwnedCf {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeSample {
+    /// Raw free blocks observed on the volume alongside the native query.
+    raw_available: u64,
+    /// Native macOS important-usage available capacity, always `>= raw_available`.
+    available: u64,
+}
+
 trait CapacityProbe {
-    fn important_available(&mut self, volume: &MountedVolume) -> Option<u64>;
+    fn important_available(
+        &mut self,
+        volume: &MountedVolume,
+    ) -> Option<ProbeSample>;
 }
 
 struct SystemProbe {
-    raw_available: u64,
+    raw_before: u64,
 }
 
 impl CapacityProbe for SystemProbe {
-    fn important_available(&mut self, volume: &MountedVolume) -> Option<u64> {
+    fn important_available(
+        &mut self,
+        volume: &MountedVolume,
+    ) -> Option<ProbeSample> {
         let available = read_important_available(&volume.root)?;
-        // The path can change mounts, or the free blocks can change while
-        // CoreFoundation is measuring. Discard either ambiguous estimate.
-        let raw = crate::space::space_info(&volume.root).ok()?;
-        (raw.available == self.raw_available
-            && volume_uuid(&volume.root) == Some(volume.uuid))
-        .then_some(available)
+        // Discard only if the mount was replaced while CoreFoundation was
+        // measuring. Ordinary background writes on a live disk move `statvfs`
+        // by a few blocks during the XPC call; anchor the sample to the
+        // post-query raw reading rather than discarding a valid estimate.
+        if volume_uuid(&volume.root) != Some(volume.uuid) {
+            return None;
+        }
+        let raw_after = crate::space::space_info(&volume.root).ok()?;
+        validate_probe(
+            self.raw_before,
+            raw_after.available,
+            raw_after.total,
+            available,
+        )
     }
+}
+
+/// Validate a native macOS important-usage reading taken while raw free blocks
+/// moved from `raw_before` to `raw_after`.
+///
+/// macOS can return `0` in a restricted process while raw free blocks are
+/// positive; reject readings below both raw observations or above capacity.
+/// If a zero-purgeable volume frees blocks between the native query and
+/// `raw_after`, clamp up to `raw_after` so `raw_available <= available <= total`
+/// always holds.
+fn validate_probe(
+    raw_before: u64,
+    raw_after: u64,
+    total: u64,
+    reported: u64,
+) -> Option<ProbeSample> {
+    if raw_after > total
+        || reported > total
+        || reported < raw_before.min(raw_after)
+    {
+        return None;
+    }
+    Some(ProbeSample {
+        raw_available: raw_after,
+        available: reported.max(raw_after).min(total),
+    })
+}
+
+/// Reconcile a fresh raw free-space reading (`raw_now`, `total`) with a cached
+/// macOS important-usage probe (`sample`).
+///
+/// - Always stays within `raw_now..=total` (for `raw_now <= total`).
+/// - When raw free blocks grow (`raw_now > sample.raw_available`), macOS may
+///   have purged bytes already counted in `sample.available`, so never add
+///   the cached purgeable delta a second time.
+/// - When raw free blocks shrink (`raw_now < sample.raw_available`), shift the
+///   estimate down by the same delta instead of hiding purgeable capacity on
+///   routine background disk writes.
+fn reconcile(raw_now: u64, total: u64, sample: ProbeSample) -> u64 {
+    if raw_now >= total {
+        return total;
+    }
+    let purgeable = sample.available.saturating_sub(sample.raw_available);
+    let projected = if raw_now >= sample.raw_available {
+        sample.available.max(raw_now)
+    } else {
+        raw_now.saturating_add(purgeable)
+    };
+    projected.clamp(raw_now, total)
 }
 
 // CoreFoundation's important-usage key goes through CacheDelete on macOS
@@ -87,14 +158,14 @@ struct MountedVolume {
     uuid: [u8; 16],
 }
 
+#[derive(Clone, Copy)]
 struct Sample {
     at: Instant,
-    raw_available: u64,
-    available: Option<u64>,
+    probe: Option<ProbeSample>,
 }
 
 enum Entry {
-    InFlight,
+    InFlight { previous: Option<ProbeSample> },
     Ready(Sample),
 }
 
@@ -113,6 +184,7 @@ impl CapacitySampler {
         &self,
         volume: MountedVolume,
         raw_available: u64,
+        total: u64,
         refresh: bool,
         clock: impl Fn() -> Instant,
         probe: &mut impl CapacityProbe,
@@ -120,41 +192,51 @@ impl CapacitySampler {
         {
             let mut samples = self.samples.lock().ok()?;
             let now = clock();
-            match samples.get(&volume) {
-                Some(Entry::InFlight) => return None,
+            let previous = match samples.get(&volume) {
+                Some(Entry::InFlight { previous }) => {
+                    return previous
+                        .map(|sample| reconcile(raw_available, total, sample));
+                }
                 Some(Entry::Ready(sample))
                     if now.duration_since(sample.at) < REFRESH_INTERVAL =>
                 {
-                    // The old estimate includes the old free blocks.
                     return sample
-                        .available
-                        .filter(|_| sample.raw_available == raw_available);
+                        .probe
+                        .map(|sample| reconcile(raw_available, total, sample));
                 }
-                _ => {}
-            }
+                Some(Entry::Ready(sample)) => sample.probe,
+                None => None,
+            };
             if !refresh {
                 return None;
             }
             samples.retain(|_, entry| match entry {
-                Entry::InFlight => true,
+                Entry::InFlight { .. } => true,
                 Entry::Ready(sample) => {
                     now.duration_since(sample.at) < REFRESH_INTERVAL
                 }
             });
             // Keep the reservation for the entire call without blocking
             // readers or refreshes of other volumes.
-            samples.insert(volume.clone(), Entry::InFlight);
+            samples.insert(volume.clone(), Entry::InFlight { previous });
         }
-        let available = probe.important_available(&volume);
+        let probed = probe.important_available(&volume);
         self.samples.lock().ok()?.insert(
             volume,
             Entry::Ready(Sample {
                 at: clock(),
-                raw_available,
-                available,
+                probe: probed,
             }),
         );
-        available
+        probed.map(|sample| reconcile(raw_available, total, sample))
+    }
+
+    fn invalidate(&self, volume: &MountedVolume) {
+        if let Ok(mut samples) = self.samples.lock()
+            && matches!(samples.get(volume), Some(Entry::Ready(_)))
+        {
+            samples.remove(volume);
+        }
     }
 }
 
@@ -268,6 +350,35 @@ fn volume_attribute<const N: usize>(
     Some(buffer)
 }
 
+/// Normalize `/` to `/System/Volumes/Data` when the startup volume group's
+/// writable Data volume is mounted there. Both share one APFS container pool;
+/// probing the writable Data mount avoids read-only sealed-snapshot quirks and
+/// shares one `CacheDelete` budget entry between `/` and paths under Data.
+fn capacity_probe_root(root: &Path) -> PathBuf {
+    if root == Path::new("/")
+        && mount_root(Path::new(MACOS_DATA_VOLUME))
+            .is_some_and(|mounted| mounted == Path::new(MACOS_DATA_VOLUME))
+    {
+        PathBuf::from(MACOS_DATA_VOLUME)
+    } else {
+        root.to_path_buf()
+    }
+}
+
+pub fn invalidate_cache(path: &Path) {
+    let Some(root) = mount_root(path) else {
+        return;
+    };
+    let probe_root = capacity_probe_root(&root);
+    let Some(uuid) = volume_uuid(&probe_root) else {
+        return;
+    };
+    CAPACITY.invalidate(&MountedVolume {
+        root: probe_root,
+        uuid,
+    });
+}
+
 pub fn presentation(
     path: &Path,
     total: u64,
@@ -286,16 +397,23 @@ pub fn presentation(
             volume_used(&root)
         }
         .filter(|used| *used <= total);
+    let probe_root = capacity_probe_root(&root);
     // This API already includes purgeable space. Zero while raw free is
     // positive (as in a restricted process) is unavailable, not a measurement.
-    let available = volume_uuid(&root)
+    let available = volume_uuid(&probe_root)
         .and_then(|uuid| {
             CAPACITY.available(
-                MountedVolume { root, uuid },
+                MountedVolume {
+                    root: probe_root,
+                    uuid,
+                },
                 raw_available,
+                total,
                 refresh,
                 Instant::now,
-                &mut SystemProbe { raw_available },
+                &mut SystemProbe {
+                    raw_before: raw_available,
+                },
             )
         })
         .filter(|available| *available >= raw_available && *available <= total);
@@ -306,6 +424,7 @@ pub fn presentation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::strategy::Strategy as _;
     use std::process::Command;
 
     // One logging backend call is approximately 120 lines on macOS 27.
@@ -314,13 +433,23 @@ mod tests {
 
     struct CountingProbe {
         calls: usize,
-        result: Option<u64>,
+        result: Option<ProbeSample>,
     }
 
     impl CapacityProbe for CountingProbe {
-        fn important_available(&mut self, _: &MountedVolume) -> Option<u64> {
+        fn important_available(
+            &mut self,
+            _: &MountedVolume,
+        ) -> Option<ProbeSample> {
             self.calls += 1;
             self.result
+        }
+    }
+
+    const fn sample(raw_available: u64, available: u64) -> ProbeSample {
+        ProbeSample {
+            raw_available,
+            available,
         }
     }
 
@@ -331,6 +460,35 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Copy, Debug)]
+    enum Action {
+        /// Background non-purgeable writes consume `bytes` of raw free blocks.
+        Write(u64),
+        /// Background non-purgeable delete frees `bytes` of raw free blocks.
+        Free(u64),
+        /// macOS purges `bytes` of purgeable data into raw free blocks.
+        Purge(u64),
+        /// Poll the live meter after `elapsed_ms`.
+        Tick { elapsed_ms: u64, refresh: bool },
+        /// Explicit removal completed; invalidate cached purgeable estimate.
+        Invalidate,
+    }
+
+    fn action_strategy() -> impl proptest::strategy::Strategy<Value = Action> {
+        proptest::prop_oneof![
+            (1_u64..=50_000).prop_map(Action::Write),
+            (1_u64..=50_000).prop_map(Action::Free),
+            (1_u64..=50_000).prop_map(Action::Purge),
+            (0_u64..=75_000, proptest::bool::ANY).prop_map(
+                |(elapsed_ms, refresh)| Action::Tick {
+                    elapsed_ms,
+                    refresh,
+                }
+            ),
+            proptest::strategy::Just(Action::Invalidate),
+        ]
+    }
+
     proptest::proptest! {
         #![proptest_config(proptest::test_runner::Config {
             failure_persistence: None,
@@ -338,78 +496,365 @@ mod tests {
         })]
 
         #[test]
-        fn refreshes_within_a_minute_share_one_probe(
+        fn refreshes_within_a_minute_share_one_probe_and_reconcile_drift(
             offsets in proptest::collection::vec(1..60_000_u64, 1..100),
             raw in 1_u64..100,
-            changed in 100_u64..200,
-            result in proptest::option::of(200_u64..300),
+            changed in 0_u64..200,
+            purgeable in proptest::option::of(0_u64..100),
         ) {
+            let total = 300_u64;
             let sampler = CapacitySampler::new();
-            let mut probe = CountingProbe { calls: 0, result };
+            let probe_sample =
+                purgeable.map(|purgeable| ProbeSample {
+                    raw_available: raw,
+                    available: raw + purgeable,
+                });
+            let mut probe = CountingProbe {
+                calls: 0,
+                result: probe_sample,
+            };
             let start = Instant::now();
             let mut read = |bytes, now| {
-                sampler.available(fixture(1), bytes, true, || now, &mut probe)
+                sampler.available(
+                    fixture(1),
+                    bytes,
+                    total,
+                    true,
+                    || now,
+                    &mut probe,
+                )
             };
-            proptest::prop_assert_eq!(read(raw, start), result);
+            proptest::prop_assert_eq!(
+                read(raw, start),
+                probe_sample.map(|sample| sample.available)
+            );
             for offset in offsets {
                 let now = start + Duration::from_millis(offset);
-                proptest::prop_assert_eq!(read(changed, now), None);
-                proptest::prop_assert_eq!(read(raw, now), result);
+                let expected = probe_sample
+                    .map(|sample| reconcile(changed, total, sample));
+                proptest::prop_assert_eq!(read(changed, now), expected);
+                proptest::prop_assert_eq!(
+                    read(raw, now),
+                    probe_sample.map(|sample| sample.available)
+                );
             }
             proptest::prop_assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
+        }
+
+        #[test]
+        fn sampler_model_preserves_bounds_budget_and_non_double_counting(
+            initial_raw in 0_u64..200_000,
+            initial_purgeable in 0_u64..200_000,
+            initial_retained in 0_u64..200_000,
+            actions in proptest::collection::vec(action_strategy(), 1..40),
+        ) {
+            struct LiveOracleProbe {
+                calls: usize,
+                raw: u64,
+                purgeable: u64,
+                total: u64,
+            }
+            impl CapacityProbe for LiveOracleProbe {
+                fn important_available(
+                    &mut self,
+                    _: &MountedVolume,
+                ) -> Option<ProbeSample> {
+                    self.calls += 1;
+                    let reported =
+                        self.raw.saturating_add(self.purgeable).min(self.total);
+                    validate_probe(self.raw, self.raw, self.total, reported)
+                }
+            }
+
+            let total = initial_raw + initial_purgeable + initial_retained;
+            let sampler = CapacitySampler::new();
+            let mut probe = LiveOracleProbe {
+                calls: 0,
+                raw: initial_raw,
+                purgeable: initial_purgeable,
+                total,
+            };
+            let start = Instant::now();
+            let mut now = start;
+            let mut last_probe_at: Option<Instant> = None;
+            let mut last_probe: Option<ProbeSample> = None;
+            let mut expected_calls = 0_usize;
+
+            for action in actions {
+                match action {
+                    Action::Write(bytes) => {
+                        probe.raw = probe.raw.saturating_sub(bytes);
+                    }
+                    Action::Free(bytes) => {
+                        let used = total.saturating_sub(probe.raw);
+                        let non_purgeable = used.saturating_sub(probe.purgeable);
+                        let freed = bytes.min(non_purgeable);
+                        probe.raw = probe.raw.saturating_add(freed).min(total);
+                    }
+                    Action::Purge(bytes) => {
+                        let purged = bytes.min(probe.purgeable);
+                        probe.purgeable -= purged;
+                        probe.raw = probe.raw.saturating_add(purged).min(total);
+                    }
+                    Action::Invalidate => {
+                        sampler.invalidate(&fixture(1));
+                        last_probe_at = None;
+                        last_probe = None;
+                    }
+                    Action::Tick { elapsed_ms, refresh } => {
+                        now += Duration::from_millis(elapsed_ms);
+                        let fresh = last_probe_at.is_some_and(|at| {
+                            now.duration_since(at) < REFRESH_INTERVAL
+                        });
+                        let result = sampler.available(
+                            fixture(1),
+                            probe.raw,
+                            total,
+                            refresh,
+                            || now,
+                            &mut probe,
+                        );
+                        if fresh {
+                            let sample =
+                                last_probe.expect("fresh model has a sample");
+                            let expected =
+                                reconcile(probe.raw, total, sample);
+                            proptest::prop_assert_eq!(result, Some(expected));
+                            // Reconciled estimate stays in [raw, total] and
+                            // never inflates purgeable above what macOS said.
+                            proptest::prop_assert!(expected >= probe.raw);
+                            proptest::prop_assert!(expected <= total);
+                            let sampled_purge = sample
+                                .available
+                                .saturating_sub(sample.raw_available);
+                            proptest::prop_assert!(
+                                expected - probe.raw <= sampled_purge
+                            );
+                        } else if refresh {
+                            expected_calls += 1;
+                            let sample = ProbeSample {
+                                raw_available: probe.raw,
+                                available: probe
+                                    .raw
+                                    .saturating_add(probe.purgeable)
+                                    .min(total),
+                            };
+                            last_probe_at = Some(now);
+                            last_probe = Some(sample);
+                            proptest::prop_assert_eq!(
+                                result,
+                                Some(sample.available)
+                            );
+                        } else {
+                            proptest::prop_assert_eq!(result, None);
+                        }
+                        proptest::prop_assert_eq!(probe.calls, expected_calls);
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn validate_probe_handles_concurrent_drift_and_rejects_impossibles(
+            total in 1_u64..1_000_000,
+            raw_before in 0_u64..1_000_000,
+            raw_after in 0_u64..1_000_000,
+            reported in 0_u64..1_200_000,
+        ) {
+            let raw_before = raw_before.min(total);
+            let raw_after = raw_after.min(total);
+            let result = validate_probe(raw_before, raw_after, total, reported);
+            if reported > total || reported < raw_before.min(raw_after) {
+                proptest::prop_assert_eq!(result, None);
+            } else {
+                let sample = result.expect("valid probe");
+                proptest::prop_assert_eq!(sample.raw_available, raw_after);
+                proptest::prop_assert!(sample.available >= raw_after);
+                proptest::prop_assert!(sample.available <= total);
+            }
         }
     }
 
     #[test]
-    fn changed_raw_free_space_hides_the_old_estimate() {
-        let cache = CapacitySampler::new();
+    fn four_kib_write_after_probe_keeps_reconciled_available() {
+        let sampler = CapacitySampler::new();
+        let raw0 = 36_058_812_416_u64;
+        let total = 1_995_165_736_960_u64;
         let mut probe = CountingProbe {
             calls: 0,
-            result: Some(110),
+            result: Some(sample(raw0, 154_842_200_027)),
         };
         let start = Instant::now();
-        let mut read = |raw, refresh| {
-            cache.available(fixture(1), raw, refresh, || start, &mut probe)
-        };
-        assert_eq!(read(100, true), Some(110));
-        assert_eq!(read(80, false), None);
-        assert_eq!(read(80, true), None);
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                raw0,
+                total,
+                true,
+                || start,
+                &mut probe
+            ),
+            Some(154_842_200_027)
+        );
+        // 1.2s later, 4 KiB of normal OS writes shrink raw free space.
+        let raw1 = raw0 - 4096;
+        let next = sampler.available(
+            fixture(1),
+            raw1,
+            total,
+            true,
+            || start + Duration::from_millis(1200),
+            &mut probe,
+        );
+        assert_eq!(next, Some(154_842_200_027 - 4096));
         assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
     }
 
     #[test]
-    fn probe_can_take_the_cache_lock() {
+    fn four_kib_drift_during_probe_still_returns_estimate() {
+        let raw_before = 36_058_812_416_u64;
+        let raw_after = raw_before - 4096;
+        let total = 1_995_165_736_960_u64;
+        let reported = 154_842_200_027_u64;
+        let probed =
+            validate_probe(raw_before, raw_after, total, reported).unwrap();
+        assert_eq!(probed.raw_available, raw_after);
+        assert_eq!(probed.available, reported);
+    }
+
+    #[test]
+    fn validate_probe_rejects_zero_sentinel_but_keeps_zero_purgeable_growth() {
+        // Restricted process reports 0 while raw free blocks are positive.
+        assert_eq!(validate_probe(100, 100, 1000, 0), None);
+        // Zero-purgeable volume frees 4 KiB right after CFURL returns 100.
+        let probed = validate_probe(100, 104, 1000, 100).unwrap();
+        assert_eq!(probed.raw_available, 104);
+        assert_eq!(probed.available, 104);
+    }
+
+    #[test]
+    fn macos_purge_does_not_double_count_cached_purgeable() {
+        let sampler = CapacitySampler::new();
+        let total = 2_000_u64;
+        let mut probe = CountingProbe {
+            calls: 0,
+            result: Some(sample(36, 155)),
+        };
+        let start = Instant::now();
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                36,
+                total,
+                true,
+                || start,
+                &mut probe
+            ),
+            Some(155)
+        );
+        // macOS purges 50 into raw free (36 -> 86). Available stays 155, not 205.
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                86,
+                total,
+                false,
+                || start + Duration::from_secs(2),
+                &mut probe,
+            ),
+            Some(155)
+        );
+        // Even if raw free exceeds 155 (175), available rises only to 175.
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                175,
+                total,
+                true,
+                || start + Duration::from_secs(4),
+                &mut probe,
+            ),
+            Some(175)
+        );
+        assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
+    }
+
+    #[test]
+    fn invalidate_triggers_fresh_probe_after_removal() {
+        let sampler = CapacitySampler::new();
+        let total = 2_000_u64;
+        let mut probe = CountingProbe {
+            calls: 0,
+            result: Some(sample(36, 155)),
+        };
+        let start = Instant::now();
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                36,
+                total,
+                true,
+                || start,
+                &mut probe
+            ),
+            Some(155)
+        );
+        // User deletes 50 of non-purgeable data; invalidate so next refresh
+        // asks macOS instead of waiting 60 seconds.
+        sampler.invalidate(&fixture(1));
+        probe.result = Some(sample(86, 205));
+        assert_eq!(
+            sampler.available(
+                fixture(1),
+                86,
+                total,
+                true,
+                || start + Duration::from_secs(5),
+                &mut probe,
+            ),
+            Some(205)
+        );
+        assert_eq!(probe.calls, 2 * CALLS_PER_VOLUME_REFRESH);
+    }
+
+    #[test]
+    fn probe_can_take_the_cache_lock_and_keeps_previous_while_in_flight() {
         struct LockCheckingProbe<'a> {
             cache: &'a CapacitySampler,
             start: Instant,
+            expected_during_flight: Option<u64>,
+            next_result: Option<ProbeSample>,
         }
         impl CapacityProbe for LockCheckingProbe<'_> {
             fn important_available(
                 &mut self,
                 _: &MountedVolume,
-            ) -> Option<u64> {
+            ) -> Option<ProbeSample> {
                 assert!(self.cache.samples.try_lock().is_ok());
                 let mut other = CountingProbe {
                     calls: 0,
-                    result: Some(120),
+                    result: Some(sample(100, 120)),
                 };
                 let later = || self.start + Duration::from_mins(2);
-                // Even a stalled call keeps its reservation, while the
-                // other volume can be read or refreshed independently.
+                // Even a stalled call keeps its reservation (0 extra probes on
+                // fixture 1) and returns the reconciled previous estimate so
+                // concurrent readers do not flash back to raw free space.
                 assert_eq!(
                     self.cache.available(
                         fixture(1),
                         100,
+                        500,
                         true,
                         later,
                         &mut other
                     ),
-                    None
+                    self.expected_during_flight
                 );
                 assert_eq!(
                     self.cache.available(
                         fixture(2),
                         100,
+                        500,
                         false,
                         later,
                         &mut other
@@ -421,6 +866,7 @@ mod tests {
                     self.cache.available(
                         fixture(2),
                         100,
+                        500,
                         true,
                         later,
                         &mut other
@@ -428,18 +874,39 @@ mod tests {
                     Some(120)
                 );
                 assert_eq!(other.calls, CALLS_PER_VOLUME_REFRESH);
-                Some(110)
+                self.next_result
             }
         }
         let cache = CapacitySampler::new();
         let start = Instant::now();
-        let mut probe = LockCheckingProbe {
+        let mut first = LockCheckingProbe {
             cache: &cache,
             start,
+            expected_during_flight: None,
+            next_result: Some(sample(100, 110)),
         };
         assert_eq!(
-            cache.available(fixture(1), 100, true, || start, &mut probe),
+            cache.available(fixture(1), 100, 500, true, || start, &mut first),
             Some(110)
+        );
+        // On a 60s refresh, concurrent reads see the reconciled previous value
+        // (110) while the refresh is in flight instead of flashing `None`.
+        let mut second = LockCheckingProbe {
+            cache: &cache,
+            start: start + Duration::from_mins(2),
+            expected_during_flight: Some(110),
+            next_result: Some(sample(100, 130)),
+        };
+        assert_eq!(
+            cache.available(
+                fixture(1),
+                100,
+                500,
+                true,
+                || start + Duration::from_mins(2),
+                &mut second
+            ),
+            Some(130)
         );
     }
 
@@ -451,8 +918,9 @@ mod tests {
             result: None,
         };
         let start = Instant::now();
-        let mut read =
-            |now| sampler.available(fixture(1), 100, true, || now, &mut probe);
+        let mut read = |now| {
+            sampler.available(fixture(1), 100, 500, true, || now, &mut probe)
+        };
         assert_eq!(read(start), None);
         assert_eq!(read(start + Duration::from_millis(1)), None);
         assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
@@ -463,20 +931,20 @@ mod tests {
         let cache = CapacitySampler::new();
         let mut probe = CountingProbe {
             calls: 0,
-            result: Some(110),
+            result: Some(sample(100, 110)),
         };
         let now = Instant::now;
         assert_eq!(
-            cache.available(fixture(1), 100, true, now, &mut probe),
+            cache.available(fixture(1), 100, 500, true, now, &mut probe),
             Some(110)
         );
-        probe.result = Some(120);
+        probe.result = Some(sample(100, 120));
         assert_eq!(
-            cache.available(fixture(2), 100, false, now, &mut probe),
+            cache.available(fixture(2), 100, 500, false, now, &mut probe),
             None
         );
         assert_eq!(
-            cache.available(fixture(2), 100, true, now, &mut probe),
+            cache.available(fixture(2), 100, 500, true, now, &mut probe),
             Some(120)
         );
         assert_eq!(probe.calls, 2 * CALLS_PER_VOLUME_REFRESH);
@@ -487,11 +955,11 @@ mod tests {
         let sampler = CapacitySampler::new();
         let mut probe = CountingProbe {
             calls: 0,
-            result: Some(110),
+            result: Some(sample(100, 110)),
         };
         let start = Instant::now();
         let mut read = |now, refresh| {
-            sampler.available(fixture(1), 100, refresh, || now, &mut probe)
+            sampler.available(fixture(1), 100, 500, refresh, || now, &mut probe)
         };
         assert_eq!(read(start, false), None);
         assert_eq!(read(start, true), Some(110));
@@ -499,9 +967,16 @@ mod tests {
         let expired = start + Duration::from_mins(1);
         assert_eq!(read(expired, false), None);
         assert_eq!(probe.calls, CALLS_PER_VOLUME_REFRESH);
-        probe.result = Some(120);
+        probe.result = Some(sample(100, 120));
         assert_eq!(
-            sampler.available(fixture(1), 100, true, || expired, &mut probe),
+            sampler.available(
+                fixture(1),
+                100,
+                500,
+                true,
+                || expired,
+                &mut probe
+            ),
             Some(120)
         );
         assert_eq!(probe.calls, 2 * CALLS_PER_VOLUME_REFRESH);

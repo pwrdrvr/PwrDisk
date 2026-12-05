@@ -1180,14 +1180,22 @@ fn compact_space(app: &Disktree) -> String {
     app.space.map_or_else(
         || "Volume space unavailable".to_owned(),
         |space| {
+            let (available, scope) = widgets::capacity_figure(space);
+            let note = widgets::reclaimable_capacity_note(space)
+                .map_or_else(String::new, |note| format!(" ({note})"));
             format!(
-                "{} available of {}; {} marked",
-                human_bytes(space.available),
+                "{} {scope}{note} of {}; {} marked",
+                human_bytes(available),
                 human_bytes(space.total),
                 app.marks.len()
             )
         },
     )
+}
+
+#[cfg(test)]
+pub fn compact_space_for_test(app: &Disktree) -> String {
+    compact_space(app)
 }
 
 fn explore(
@@ -5488,6 +5496,18 @@ fn disk_section(
     let used_after =
         (after.total.saturating_sub(after.display_available()) as f32 / total)
             .clamp(0.0, used_now);
+    let purgeable_bytes = if cfg!(target_os = "macos") {
+        space_info.purgeable().unwrap_or(0)
+    } else {
+        0
+    };
+    let solid_used = (space_info.total.saturating_sub(
+        space_info
+            .display_available()
+            .saturating_add(purgeable_bytes),
+    ) as f32
+        / total)
+        .clamp(0.0, used_after);
 
     section = section.child(
         div()
@@ -5519,8 +5539,18 @@ fn disk_section(
                 )
             }),
     );
-    // Used space from the left; the slice the marks give back is the hatched
-    // end of it, so the gap it leaves is exactly what comes back.
+    if !compact && let Some(note) = reclaimable_note {
+        section = section.child(
+            div()
+                .debug_selector(|| "disk-reclaimable".into())
+                .text_size(text::CAPTION)
+                .text_color(theme.secondary)
+                .child(note),
+        );
+    }
+    // Used space from the left; purgeable space sits at the right edge of
+    // occupied capacity as a lighter band, and the hatched slice is what
+    // the marks give back.
     section = section.child(
         div()
             .relative()
@@ -5533,9 +5563,20 @@ fn disk_section(
                     .left_0()
                     .top_0()
                     .h_full()
-                    .w(relative(used_after))
+                    .w(relative(solid_used))
                     .bg(theme.foreground.opacity(0.28)),
             )
+            .when(used_after > solid_used, |bar| {
+                bar.child(
+                    div()
+                        .absolute()
+                        .left(relative(solid_used))
+                        .top_0()
+                        .h_full()
+                        .w(relative(used_after - solid_used))
+                        .bg(theme.foreground.opacity(0.16)),
+                )
+            })
             .child(
                 div()
                     .absolute()
@@ -5574,21 +5615,13 @@ fn disk_section(
                 .child(format!("{} total", human_bytes(space_info.total))),
         )
         .when(!compact, |section| {
-            section
-                .children(native_breakdown.map(|breakdown| {
-                    div()
-                        .debug_selector(|| "disk-native-usage".into())
-                        .text_size(text::CAPTION)
-                        .text_color(theme.secondary)
-                        .child(breakdown)
-                }))
-                .children(reclaimable_note.map(|note| {
-                    div()
-                        .debug_selector(|| "disk-reclaimable".into())
-                        .text_size(text::CAPTION)
-                        .text_color(theme.secondary)
-                        .child(note)
-                }))
+            section.children(native_breakdown.map(|breakdown| {
+                div()
+                    .debug_selector(|| "disk-native-usage".into())
+                    .text_size(text::CAPTION)
+                    .text_color(theme.secondary)
+                    .child(breakdown)
+            }))
         })
         .children(freed_since_scan(app, theme))
 }

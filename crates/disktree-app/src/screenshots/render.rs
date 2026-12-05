@@ -307,7 +307,10 @@ fn invented_reports(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
             total: 245 * GB,
             free,
             available: free,
-            native: None,
+            native: Some(disktree_core::space::NativeSpace {
+                used: None,
+                available: Some(free + 42 * GB),
+            }),
         };
         let capture = Capture {
             root: root.to_string_lossy().into_owned(),

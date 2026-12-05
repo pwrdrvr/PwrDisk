@@ -756,7 +756,7 @@ impl Space {
         self.as_core().display_available()
     }
 
-    const fn as_core(self) -> disktree_core::space::SpaceInfo {
+    pub const fn as_core(self) -> disktree_core::space::SpaceInfo {
         disktree_core::space::SpaceInfo {
             total: self.total,
             free: self.free,

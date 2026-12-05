@@ -22,7 +22,8 @@ use disktree_core::removal::{
 use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
     SpaceInfo, device_for, display_space_info as space_info,
-    space_info as raw_space_info, volume_root_for,
+    invalidate_display_space_cache, space_info as raw_space_info,
+    volume_root_for,
 };
 use disktree_core::tree::{Metric, Node, Tree, path_of};
 use disktree_core::treemap::{
@@ -2252,8 +2253,32 @@ impl Disktree {
             self.root_path.clone(),
             self.options.clone(),
         ));
+        self.refresh_space_in_background(epoch, cx);
         Self::poll_scan(epoch, cx);
         cx.notify();
+    }
+
+    /// Prime or refresh the live meter off the UI thread for the active local
+    /// scan or finished removal without blocking rendering.
+    fn refresh_space_in_background(&self, epoch: u64, cx: &Context<'_, Self>) {
+        if self.remote.is_some()
+            || self.awaiting_root
+            || self.root_path.as_os_str().is_empty()
+        {
+            return;
+        }
+        let path = self.root_path.clone();
+        let sample_path = path.clone();
+        cx.spawn(async move |this, cx| {
+            let fresh = cx
+                .background_executor()
+                .spawn(async move { refresh_meter(&sample_path).ok() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.apply_space_sample(&path, epoch, fresh, cx);
+            });
+        })
+        .detach();
     }
 
     fn poll_scan(epoch: u64, cx: &Context<'_, Self>) {
@@ -2513,7 +2538,7 @@ impl Disktree {
     ) {
         if self.remote.is_none()
             && !self.awaiting_root
-            && self.tree.is_some()
+            && (self.tree.is_some() || self.scan.is_some())
             && self.root_path == path
             && self.scan_epoch == epoch
             && fresh != self.space
@@ -4751,6 +4776,11 @@ impl Disktree {
             self.marks.clear();
             self.unmarked = None;
             self.screen = Screen::Done;
+            // A finished removal can change raw free blocks and purgeable
+            // storage at once; drop the cached estimate so Done asks the OS
+            // afresh instead of waiting out the 60-second ticker budget.
+            invalidate_display_space_cache(&self.root_path);
+            self.refresh_space_in_background(self.scan_epoch, cx);
             // What went stays drawn, as removed, until a scan: a rescan
             // of a whole disk takes minutes and is asked for, never implied.
             if self.removal_mode == RemovalMode::OwnerCleanup {

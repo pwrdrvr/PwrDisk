@@ -306,35 +306,12 @@ pub fn space_meter(space: SpaceInfo, reclaiming: u64, cx: &App) -> Div {
 
 /// The headline's capacity and its scope label.
 pub const fn capacity_figure(space: SpaceInfo) -> (u64, &'static str) {
-    // Finder's Available includes purgeable storage. Keep that presentation
-    // separate from the raw samples used by guards and removal accounting.
-    if cfg!(target_os = "macos")
-        && let Some(available) = space.reclaimable_available()
-    {
-        return (available, "available");
-    }
-    (space.display_available(), "free")
+    space.headline()
 }
 
 /// Explain the headline without counting the OS's purgeable estimate twice.
 pub fn reclaimable_capacity_note(space: SpaceInfo) -> Option<String> {
-    space
-        .reclaimable_available()
-        .filter(|available| *available > space.available)
-        .map(|available| {
-            if cfg!(target_os = "macos") {
-                format!(
-                    "{} free now · ≈ {} purgeable",
-                    human_bytes(space.available),
-                    human_bytes(available - space.available)
-                )
-            } else {
-                format!(
-                    "≈ {} including reclaimable space",
-                    human_bytes(available)
-                )
-            }
-        })
+    space.purgeable_note()
 }
 
 /// A `key value` hint pair for the bottom bar.

@@ -16459,3 +16459,87 @@ fn the_menu_saves_a_report_of_a_scan_no_chooser_started(
             .is_some_and(|(said, _)| said.contains("already saved"))
     );
 }
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn macos_compact_bar_semantics_and_usage_history_match_finder_available(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::size::human_bytes;
+    use disktree_core::space::{NativeSpace, SpaceInfo};
+    use gpui_kit::AppContext as _;
+
+    cx.update(init);
+    let temp = fixture();
+    let reports = tempfile::tempdir().expect("tempdir");
+    let dir = reports.path().join("usage-reports");
+    let (view, cx) = view_over(temp.path(), cx);
+    let macos_space = SpaceInfo {
+        total: 2_000_000_000_000,
+        free: 36_000_000_000,
+        available: 36_000_000_000,
+        native: Some(NativeSpace {
+            used: Some(1_930_000_000_000),
+            available: Some(155_000_000_000),
+        }),
+    };
+    update(&view, cx, |app, cx| {
+        app.reports_dir = Some(dir.clone());
+        app.space = Some(macos_space);
+        if let Some(landed) = app.report_landed.as_mut() {
+            landed.ended.space_after = Some(macos_space);
+        }
+        cx.notify();
+    });
+
+    let avail = human_bytes(155_000_000_000);
+    let free = human_bytes(36_000_000_000);
+    let purge = human_bytes(119_000_000_000);
+
+    // Accessibility summary reports macOS available + purgeable caveat.
+    let summary = update(&view, cx, |app, _| app.accessibility_status());
+    assert!(summary.contains(&format!("{avail} available")), "{summary}");
+    assert!(summary.contains(&format!("{free} free now")), "{summary}");
+    assert!(summary.contains(&format!("{purge} purgeable")), "{summary}");
+
+    // Narrow window hides the side panel and shows the compact space banner
+    // with macOS available + purgeable caveat.
+    cx.simulate_resize(gpui_kit::size(px(640.), px(720.)));
+    draw(cx);
+    assert!(
+        cx.debug_bounds("side-panel").is_none(),
+        "narrow window folds the side panel into the compact bar"
+    );
+    let compact_label = read(&view, cx, crate::views::compact_space_for_test);
+    assert!(
+        compact_label.contains(&format!("{avail} available")),
+        "{compact_label}"
+    );
+    assert!(
+        compact_label.contains(&format!("{free} free now")),
+        "{compact_label}"
+    );
+    assert!(
+        compact_label.contains(&format!("{purge} purgeable")),
+        "{compact_label}"
+    );
+
+    // Usage History row reports macOS available + purgeable caveat.
+    cx.dispatch_action(crate::app_menu::SaveUsageReport);
+    cx.run_until_parked();
+    let history = cx.update(|_, cx| {
+        cx.new(|cx| crate::usage_history::UsageHistory::new(Some(dir), cx))
+    });
+    let row_label = history
+        .read_with(cx, |view, _| view.row_capacity_summary_for_test(0))
+        .expect("row summary");
+    assert!(
+        row_label.contains(&format!("{avail} available")),
+        "{row_label}"
+    );
+    assert!(row_label.contains(&format!("{free} free")), "{row_label}");
+    assert!(
+        row_label.contains(&format!("{purge} purgeable")),
+        "{row_label}"
+    );
+}

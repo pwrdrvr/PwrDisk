@@ -89,9 +89,12 @@ impl crate::state::Disktree {
         let volume = self.space.map_or_else(
             || "Volume space unavailable".to_owned(),
             |s| {
+                let (available, scope) = crate::widgets::capacity_figure(s);
+                let note = crate::widgets::reclaimable_capacity_note(s)
+                    .map_or_else(String::new, |note| format!(" ({note})"));
                 format!(
-                    "Volume {} free of {} total",
-                    human_bytes(s.available),
+                    "Volume {} {scope}{note} of {} total",
+                    human_bytes(available),
                     human_bytes(s.total)
                 )
             },

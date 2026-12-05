@@ -89,6 +89,46 @@ impl SpaceInfo {
             .map(|available| available - self.available)
     }
 
+    /// Headline capacity figure and scope label (`"available"` when macOS
+    /// reports a valid important-usage estimate, otherwise `"free"`).
+    /// Raw free-block counters remain separate for bars, guards and removal
+    /// accounting.
+    pub const fn headline_for_macos(&self, macos: bool) -> (u64, &'static str) {
+        if macos && let Some(available) = self.reclaimable_available() {
+            return (available, "available");
+        }
+        (self.display_available(), "free")
+    }
+
+    /// [`Self::headline_for_macos`] for the current platform.
+    pub const fn headline(&self) -> (u64, &'static str) {
+        self.headline_for_macos(cfg!(target_os = "macos"))
+    }
+
+    /// Explain the headline without counting the OS's purgeable estimate twice.
+    pub fn purgeable_note_for_macos(&self, macos: bool) -> Option<String> {
+        let available = self
+            .reclaimable_available()
+            .filter(|available| *available > self.available)?;
+        if macos {
+            Some(format!(
+                "{} free now \u{00b7} \u{2248} {} purgeable",
+                crate::size::human_bytes(self.available),
+                crate::size::human_bytes(available - self.available)
+            ))
+        } else {
+            Some(format!(
+                "\u{2248} {} including reclaimable space",
+                crate::size::human_bytes(available)
+            ))
+        }
+    }
+
+    /// [`Self::purgeable_note_for_macos`] for the current platform.
+    pub fn purgeable_note(&self) -> Option<String> {
+        self.purgeable_note_for_macos(cfg!(target_os = "macos"))
+    }
+
     /// Space in use, computed from `free` rather than `available` so the figure
     /// does not jump when a reserve is opened to root.
     pub const fn used(&self) -> u64 {
@@ -188,6 +228,15 @@ pub fn display_space_info(path: &Path) -> io::Result<SpaceInfo> {
 /// mounted volume per minute. Raw free space is always measured afresh.
 pub fn refresh_display_space_info(path: &Path) -> io::Result<SpaceInfo> {
     display_space(path, true)
+}
+
+/// Drop any cached macOS purgeable estimate for `path`'s volume so the next
+/// refresh asks the OS afresh (for example after an explicit removal).
+pub fn invalidate_display_space_cache(path: &Path) {
+    #[cfg(target_os = "macos")]
+    crate::macos::invalidate_space_cache(path);
+    #[cfg(not(target_os = "macos"))]
+    let _ = path;
 }
 
 fn display_space(path: &Path, refresh: bool) -> io::Result<SpaceInfo> {
@@ -1324,7 +1373,7 @@ pub fn volumes() -> Vec<Volume> {
         .map(|point| Volume {
             point: point.clone(),
             device: device_for(point),
-            space: space_info(point).ok(),
+            space: display_space_info(point).ok(),
         })
         .collect();
     sort_by_free_space(&mut volumes);
