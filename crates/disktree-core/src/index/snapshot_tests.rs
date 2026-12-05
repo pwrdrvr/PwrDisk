@@ -931,6 +931,81 @@ fn snapshot_cache_enforces_permissions_free_space_retention_and_clear() {
     assert!(estimate_snapshot_bytes(&tree, &meta_c) > 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn save_snapshot_preserves_existing_parent_dir_permissions() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let shared_dir = temp.path().join("shared");
+    fs::create_dir(&shared_dir).expect("create dir");
+    fs::set_permissions(&shared_dir, fs::Permissions::from_mode(0o755))
+        .expect("chmod 0755");
+
+    let tree = build_exhaustive_tree(SpillPolicy::Off);
+    let meta = sample_meta("/root");
+    let dest = shared_dir.join("export.pwrsnap");
+    save_snapshot(&tree, &meta, &dest, None).expect("save snapshot");
+
+    let dir_mode = fs::metadata(&shared_dir).unwrap().permissions().mode();
+    assert_eq!(
+        dir_mode & 0o777,
+        0o755,
+        "save_snapshot must not chmod arbitrary user-chosen parent directories"
+    );
+    let file_mode = fs::metadata(&dest).unwrap().permissions().mode();
+    assert_eq!(file_mode & 0o777, 0o600, "snapshot file itself stays 0600");
+}
+
+#[test]
+fn prune_for_incoming_preserves_active_temp_files_and_cleans_stale_ones() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let cache_dir = temp.path().join("cache");
+    fs::create_dir_all(&cache_dir).expect("create cache dir");
+    let cache = SnapshotCache::new(cache_dir.clone());
+    let tree = build_exhaustive_tree(SpillPolicy::Off);
+
+    let now_time = std::time::SystemTime::now();
+    let now_unix = i64::try_from(
+        now_time
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("after epoch")
+            .as_secs(),
+    )
+    .expect("fits i64");
+
+    // Active temp file written just now by a concurrent save.
+    let active_tmp = cache_dir.join(".writing-active.tmp");
+    fs::write(&active_tmp, b"in-flight").expect("write active tmp");
+
+    // Stale temp file left behind by a crash 2 hours ago.
+    let stale_tmp = cache_dir.join(".writing-crashed.tmp");
+    let stale_file = fs::File::create(&stale_tmp).expect("create stale tmp");
+    let two_hours_ago = now_time
+        .checked_sub(std::time::Duration::from_hours(2))
+        .expect("subtract 2h");
+    stale_file.set_modified(two_hours_ago).expect("set mtime");
+    drop(stale_file);
+
+    let mut meta = sample_meta("/root-concurrent");
+    meta.scanned_at = now_unix;
+    let policy = CachePolicy::default();
+    fault::with(fault::Plan::space(ample_space()), || {
+        cache
+            .save_for_root(&tree, &meta, &policy, now_unix)
+            .expect("save root");
+    });
+
+    assert!(
+        active_tmp.exists(),
+        "prune_for_incoming must not unlink active .writing-*.tmp files"
+    );
+    assert!(
+        !stale_tmp.exists(),
+        "prune_for_incoming should still clean stale crashed .writing-*.tmp files"
+    );
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_anon_slabs_and_buf_release_phys_footprint_without_malloc_env() {

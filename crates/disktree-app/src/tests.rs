@@ -16944,3 +16944,243 @@ fn settings_scan_cache_defaults_off_and_clears_cached_snapshots(
     assert_eq!(cache.summary(), (0, 0));
     assert!(!snap_path.exists());
 }
+
+#[gpui_kit::test]
+fn mcp_agent_scan_bypasses_cached_snapshot_and_keeps_requested_options(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::snapshot::{
+        SnapshotCache, SnapshotMeta, SnapshotOptions, save_snapshot,
+    };
+    use disktree_link::{Request, Response, ScanOptionsRequest};
+
+    cx.update(init);
+    let root_a = fixture();
+    let root_b = fixture();
+    let cache_dir = tempfile::tempdir().expect("cache tempdir");
+
+    // Seed a cached snapshot for root_b measured with apparent_size = false.
+    let cached_opts = ScanOptions::default();
+    let cached_tree =
+        disktree_core::scan::scan(root_b.path(), cached_opts.clone())
+            .expect("seed scan");
+    let cache = SnapshotCache::new(cache_dir.path().to_path_buf());
+    let snap_path = cache.path_for(root_b.path(), PathStyle::Native);
+    save_snapshot(
+        &cached_tree,
+        &SnapshotMeta {
+            root: root_b.path().to_path_buf(),
+            path_style: PathStyle::Native,
+            options: SnapshotOptions::from(&cached_opts),
+            scanned_at: crate::state::now_seconds() - 300,
+            scan_elapsed_ms: Some(10),
+            unreadable: 0,
+        },
+        &snap_path,
+        None,
+    )
+    .expect("seed cache");
+
+    let (view, cx) = view_over(root_a.path(), cx);
+    update(&view, cx, |app, _| {
+        app.cache_snapshots = true;
+        app.snapshots_dir = Some(cache_dir.path().to_path_buf());
+    });
+
+    // Explicit MCP pwrdisk_scan for root_b with apparent_size = true must run a
+    // live scan and preserve the requested options rather than loading cache.
+    let response = update(&view, cx, |app, cx| {
+        app.answer_agent(
+            &Request::Scan {
+                root: root_b.path().to_path_buf(),
+                options: ScanOptionsRequest {
+                    apparent_size: Some(true),
+                    include_hidden: Some(false),
+                    ..Default::default()
+                },
+            },
+            cx,
+        )
+    });
+    assert!(
+        matches!(response, Response::State(ref state) if state.scanning),
+        "MCP pwrdisk_scan must start a live scan even when a cache exists: \
+         {response:?}"
+    );
+    assert!(!read(&view, cx, Disktree::is_cached_snapshot));
+    assert!(read(&view, cx, |app| app.options.apparent_size));
+    assert!(!read(&view, cx, |app| app.options.include_hidden));
+}
+
+#[gpui_kit::test]
+fn cached_rehydration_checks_scan_options_and_preserves_threads_and_spill(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::index::{SpillBudget, SpillPolicy};
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::scan_threads::ScanThreads;
+    use disktree_core::snapshot::{
+        SnapshotCache, SnapshotMeta, SnapshotOptions, save_snapshot,
+    };
+
+    cx.update(init);
+    let root_a = fixture();
+    let root_b = fixture();
+    let cache_dir = tempfile::tempdir().expect("cache tempdir");
+
+    let cached_opts = ScanOptions::default();
+    let cached_tree =
+        disktree_core::scan::scan(root_b.path(), cached_opts.clone())
+            .expect("seed scan");
+    let cache = SnapshotCache::new(cache_dir.path().to_path_buf());
+    let snap_path = cache.path_for(root_b.path(), PathStyle::Native);
+    save_snapshot(
+        &cached_tree,
+        &SnapshotMeta {
+            root: root_b.path().to_path_buf(),
+            path_style: PathStyle::Native,
+            options: SnapshotOptions::from(&cached_opts),
+            scanned_at: crate::state::now_seconds() - 600,
+            scan_elapsed_ms: Some(12),
+            unreadable: 0,
+        },
+        &snap_path,
+        None,
+    )
+    .expect("seed cache");
+
+    let custom_threads = ScanThreads {
+        max_threads: 2,
+        adaptive: true,
+        ..ScanThreads::default()
+    };
+    let custom_spill = SpillPolicy::Bounded(SpillBudget {
+        max_write_bytes: 64 * 1024 * 1024,
+        ..SpillBudget::default()
+    });
+
+    let (view, cx) = view_over(root_a.path(), cx);
+    update(&view, cx, |app, _| {
+        app.cache_snapshots = true;
+        app.snapshots_dir = Some(cache_dir.path().to_path_buf());
+        app.options.apparent_size = true;
+        app.options.threads = custom_threads;
+        app.options.spill = custom_spill.clone();
+    });
+
+    // Active options differ (apparent_size = true vs cached false): must skip
+    // cache rehydration rather than serving mismatched data or flipping options.
+    let rehydrated = update(&view, cx, |app, cx| {
+        app.try_rehydrate_cached(root_b.path(), cx)
+    });
+    assert!(
+        !rehydrated,
+        "cached snapshot with mismatched ScanOptions must not be rehydrated"
+    );
+    assert!(read(&view, cx, |app| app.options.apparent_size));
+
+    // Explicit snapshot open adopts measurement options from the snapshot while
+    // preserving runtime-only threads and spill policy.
+    update(&view, cx, |app, cx| {
+        app.load_snapshot_now(snap_path.clone(), false, cx)
+            .expect("explicit open");
+    });
+    assert!(!read(&view, cx, |app| app.options.apparent_size));
+    assert_eq!(
+        read(&view, cx, |app| (
+            app.options.threads.max_threads,
+            app.options.threads.adaptive,
+        )),
+        (custom_threads.max_threads, custom_threads.adaptive)
+    );
+    assert_eq!(
+        read(&view, cx, |app| app.options.spill.clone()),
+        custom_spill
+    );
+}
+
+#[gpui_kit::test]
+fn snapshot_load_refuses_during_active_removal_and_resets_per_tree_state(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::snapshot::{
+        SnapshotMeta, SnapshotOptions, load_snapshot, save_snapshot,
+    };
+
+    cx.update(init);
+    let root_a = fixture();
+    let root_b = fixture();
+    let snap_dir = tempfile::tempdir().expect("tempdir");
+    let snap_path = snap_dir.path().join("other.pwrsnap");
+
+    let opts = ScanOptions::default();
+    let tree_b =
+        disktree_core::scan::scan(root_b.path(), opts.clone()).expect("scan b");
+    save_snapshot(
+        &tree_b,
+        &SnapshotMeta {
+            root: root_b.path().to_path_buf(),
+            path_style: PathStyle::Native,
+            options: SnapshotOptions::from(&opts),
+            scanned_at: crate::state::now_seconds() - 120,
+            scan_elapsed_ms: Some(8),
+            unreadable: 0,
+        },
+        &snap_path,
+        None,
+    )
+    .expect("save b");
+
+    let (view, cx) = view_over(root_a.path(), cx);
+
+    // Simulate an active removal on Screen::Running: installing a loaded
+    // snapshot must refuse without touching root_path, screen, or tree.
+    let loaded_b = load_snapshot(&snap_path).expect("load b");
+    let installed_during_removal = update(&view, cx, |app, cx| {
+        app.screen = Screen::Running;
+        app.install_loaded_snapshot(loaded_b, snap_path.clone(), false, cx)
+    });
+    assert!(
+        !installed_during_removal,
+        "snapshot install must refuse while a removal is running"
+    );
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Running);
+    assert_eq!(
+        read(&view, cx, |app| app.root_path.clone()),
+        root_a.path().to_path_buf()
+    );
+    let load_now_err = update(&view, cx, |app, cx| {
+        app.load_snapshot_now(snap_path.clone(), false, cx)
+    });
+    assert!(
+        load_now_err.is_err(),
+        "load_snapshot_now must also refuse while a removal is running"
+    );
+
+    // Once idle, loading the snapshot resets all per-tree UI state cleanly.
+    // Seed a stale `checkout = Some((root_b, true))` (root_b is not a git repo)
+    // to prove `install_loaded_snapshot` clears the cached checkout state.
+    update(&view, cx, |app, cx| {
+        app.screen = Screen::Explore;
+        app.file_page = 3;
+        app.checkout = Some((root_b.path().to_path_buf(), true));
+        app.accessible_progress =
+            Some((std::time::Instant::now(), "stale".to_owned()));
+        app.space_baseline = app.space;
+        app.load_snapshot_now(snap_path.clone(), false, cx)
+            .expect("load when idle");
+    });
+    assert_eq!(
+        read(&view, cx, |app| app.root_path.clone()),
+        root_b.path().to_path_buf()
+    );
+    assert_eq!(read(&view, cx, |app| app.file_page), 0);
+    assert!(
+        !read(&view, cx, |app| app.known_checkout(root_b.path())),
+        "stale cached checkout state must be cleared on snapshot load"
+    );
+    assert!(read(&view, cx, |app| app.accessible_progress.is_none()));
+    assert!(read(&view, cx, |app| app.space_baseline.is_none()));
+}

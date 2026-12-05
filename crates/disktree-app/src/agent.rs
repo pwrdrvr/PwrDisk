@@ -421,7 +421,7 @@ impl Disktree {
         Response::State(self.agent_state())
     }
 
-    /// Scan `root` for an agent. A window still on the source chooser
+    /// Scan `root` live for an agent. A window still on the source chooser
     /// leaves it first: the agent's request names the root explicitly,
     /// and `start_scan` would otherwise only reopen the chooser.
     fn agent_set_root(&mut self, root: &Path, cx: &mut Context<'_, Self>) {
@@ -429,7 +429,7 @@ impl Disktree {
             self.awaiting_root = false;
             self.close_volumes(cx);
         }
-        self.set_root(root.to_path_buf(), cx);
+        self.set_root_live(root.to_path_buf(), cx);
     }
 
     /// The node at `path` in the tree on screen, or why there is none.

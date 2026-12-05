@@ -489,7 +489,7 @@ pub struct Disktree {
     pub remote_scan: Option<disktree_core::remote::RemoteScan>,
     pub remote_progress: disktree_core::remote_progress::Progress,
     pub scan_preview: Option<Arc<disktree_core::scan_preview::Preview>>,
-    preview_updated: Option<Instant>,
+    pub(crate) preview_updated: Option<Instant>,
     remote_platform: String,
     pub remote_identity: Option<disktree_core::identity::HostIdentity>,
     pub home: Option<PathBuf>,
@@ -820,7 +820,7 @@ pub struct Disktree {
     /// Whether the directory the panel describes is a checkout, by path.
     /// Finding out is a `stat`, and the panel draws on every frame, so it
     /// is asked again only when the selection or the tree changes.
-    checkout: Option<(PathBuf, bool)>,
+    pub(crate) checkout: Option<(PathBuf, bool)>,
     /// The device the scanned volume is mounted from.
     pub device: Option<String>,
     /// Whether macOS lets this process read everything: asked once, since a

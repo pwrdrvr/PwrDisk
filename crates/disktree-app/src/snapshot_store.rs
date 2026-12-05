@@ -256,7 +256,7 @@ impl Disktree {
 
     /// File › Open Scan Snapshot…
     pub fn open_snapshot_prompt(&mut self, cx: &mut Context<'_, Self>) {
-        if self.run.is_some() {
+        if self.run.is_some() || self.screen == Screen::Running {
             self.say(
                 "A removal is running. Wait for it to finish before opening a \
                  snapshot.",
@@ -278,7 +278,16 @@ impl Disktree {
             let Some(path) = paths.pop() else {
                 return;
             };
-            let _ = this.update(cx, |_this, cx| {
+            let _ = this.update(cx, |this, cx| {
+                if this.run.is_some() || this.screen == Screen::Running {
+                    this.say(
+                        "A removal is running. Wait for it to finish before \
+                         opening a snapshot.",
+                        Status::Warning,
+                        cx,
+                    );
+                    return;
+                }
                 Self::open_snapshot_async(path, false, cx);
             });
         })
@@ -297,16 +306,28 @@ impl Disktree {
             .spawn(async move { snapshot::load_snapshot(&load_path) });
         cx.spawn(async move |this, cx| {
             let result = loaded.await;
-            let _ = this.update(cx, |this, cx| match result {
-                Ok(snap) => {
-                    this.install_loaded_snapshot(snap, path, cached, cx);
-                }
-                Err(error) => {
-                    this.say_until_closed(
-                        format!("Could not open scan snapshot: {error}"),
+            let _ = this.update(cx, |this, cx| {
+                if this.run.is_some() || this.screen == Screen::Running {
+                    this.say(
+                        "A removal is running. Wait for it to finish before \
+                         opening a snapshot.",
                         Status::Warning,
                         cx,
                     );
+                    return;
+                }
+                match result {
+                    Ok(snap) => {
+                        let _ = this
+                            .install_loaded_snapshot(snap, path, cached, cx);
+                    }
+                    Err(error) => {
+                        this.say_until_closed(
+                            format!("Could not open scan snapshot: {error}"),
+                            Status::Warning,
+                            cx,
+                        );
+                    }
                 }
             });
         })
@@ -321,19 +342,34 @@ impl Disktree {
         cached: bool,
         cx: &mut Context<'_, Self>,
     ) -> io::Result<()> {
+        if self.run.is_some() || self.screen == Screen::Running {
+            return Err(io::Error::other("a removal is running"));
+        }
         let loaded = snapshot::load_snapshot(&path)?;
-        self.install_loaded_snapshot(loaded, path, cached, cx);
+        if !self.install_loaded_snapshot(loaded, path, cached, cx) {
+            return Err(io::Error::other("a removal is running"));
+        }
         Ok(())
     }
 
     /// Install an already-validated [`LoadedSnapshot`] onto the window.
+    /// Returns `false` without mutating state if a removal is currently running.
     pub fn install_loaded_snapshot(
         &mut self,
         loaded: LoadedSnapshot,
         path: PathBuf,
         cached: bool,
         cx: &mut Context<'_, Self>,
-    ) {
+    ) -> bool {
+        if self.run.is_some() || self.screen == Screen::Running {
+            self.say(
+                "A removal is running. Wait for it to finish before opening a \
+                 snapshot.",
+                Status::Warning,
+                cx,
+            );
+            return false;
+        }
         if let Some(scan) = self.scan.take() {
             scan.cancel();
         }
@@ -345,15 +381,27 @@ impl Disktree {
         self.volumes_open = false;
         self.scan_error = None;
         self.scan_preview = None;
+        self.preview_updated = None;
+        self.remote_progress =
+            disktree_core::remote_progress::Progress::default();
         self.report_wanted = None;
         self.report_started = None;
         self.report_landed = None;
         self.space_refresh_in_flight = None;
+        self.accessible_progress = None;
+        self.space_baseline = None;
+        self.scan_started = None;
+        self.confirm_open = false;
 
         let header = loaded.header;
         self.root_path = header.root;
         self.scan_root = self.root_path.clone();
-        self.options = header.options.to_scan_options();
+        // Keep runtime-only execution settings (`threads`, `spill`) so opening
+        // or rehydrating a snapshot never clobbers Power Efficiency or spill.
+        let mut next_options = header.options.to_scan_options();
+        next_options.threads = self.options.threads;
+        next_options.spill = self.options.spill.clone();
+        self.options = next_options;
         self.scanned_at = header.scanned_at;
         self.scan_elapsed = header.scan_elapsed_ms.map(Duration::from_millis);
         self.progress = disktree_core::scan::ScanSnapshot {
@@ -378,6 +426,13 @@ impl Disktree {
         self.removed.clear();
         self.unmarked = None;
         self.clear_filter();
+        self.legend_matches = None;
+        self.legend_epoch += 1;
+        self.file_page = 0;
+        self.insights.clear();
+        self.agent_insights.clear();
+        self.git.clear();
+        self.checkout = None;
         self.crumbs.clear();
         self.view = View::default();
         self.transition = None;
@@ -393,16 +448,22 @@ impl Disktree {
 
         self.replace_tree_from_snapshot(Arc::new(loaded.tree), cx);
         cx.notify();
+        true
     }
 
     /// Try to rehydrate a valid, non-expired cached snapshot for `root` when
-    /// the opt-in scan cache is enabled. Returns `true` when loaded.
+    /// the opt-in scan cache is enabled and the cached snapshot matches the
+    /// window's active scan options. Returns `true` when loaded.
     pub fn try_rehydrate_cached(
         &mut self,
         root: &Path,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if !self.cache_snapshots || self.remote.is_some() {
+        if !self.cache_snapshots
+            || self.remote.is_some()
+            || self.run.is_some()
+            || self.screen == Screen::Running
+        {
             return false;
         }
         let Some(dir) = self.snapshots_dir.clone() else {
@@ -417,6 +478,9 @@ impl Disktree {
         ) else {
             return false;
         };
+        if found.header.options != SnapshotOptions::from(&self.options) {
+            return false;
+        }
         self.load_snapshot_now(found.path, true, cx).is_ok()
     }
 

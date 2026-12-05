@@ -270,7 +270,7 @@ pub fn save_snapshot(
         check_snapshot_write_budget(probe_dir, budget, estimated)?;
     }
 
-    make_private_dir(dir)?;
+    fs::create_dir_all(dir)?;
     let mut temp = tempfile::Builder::new()
         .prefix(".writing-")
         .suffix(".tmp")
@@ -2199,6 +2199,7 @@ impl SnapshotCache {
         })?;
         check_snapshot_write_budget(probe_dir, &policy.budget, estimated)?;
 
+        make_private_dir(&self.dir)?;
         let dest = self.path_for(&meta.root, meta.path_style);
         self.prune_for_incoming(&dest, estimated, policy, now_unix);
 
@@ -2216,6 +2217,10 @@ impl SnapshotCache {
         policy: &CachePolicy,
         now_unix: i64,
     ) {
+        /// Only unlink orphaned `.writing-*.tmp` files older than one hour so
+        /// concurrent background cache writers never delete each other's active
+        /// temporary files mid-write.
+        const STALE_TEMP_AGE_SECS: u64 = 3_600;
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return;
         };
@@ -2224,9 +2229,11 @@ impl SnapshotCache {
             let path = entry.path();
             let name = entry.file_name();
             let name_str = name.to_string_lossy();
-            // Clean up any stale temp files left by a prior crash.
+            // Clean up only stale temp files left by a prior crash.
             if name_str.starts_with(".writing-") && name_str.ends_with(".tmp") {
-                let _ = fs::remove_file(&path);
+                if is_stale_temp(&path, now_unix, STALE_TEMP_AGE_SECS) {
+                    let _ = fs::remove_file(&path);
+                }
                 continue;
             }
             if path.extension().is_none_or(|ext| ext != SNAPSHOT_EXTENSION) {
@@ -2305,7 +2312,11 @@ impl SnapshotCache {
                 continue;
             }
             let len = meta.len();
-            fs::remove_file(&path)?;
+            match fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            }
             if is_snapshot {
                 report.removed_files += 1;
                 report.removed_bytes = report.removed_bytes.saturating_add(len);
@@ -2320,6 +2331,22 @@ const fn is_expired(scanned_at: i64, now_unix: i64, max_age_secs: u64) -> bool {
         return false;
     }
     now_unix.saturating_sub(scanned_at).unsigned_abs() > max_age_secs
+}
+
+fn is_stale_temp(path: &Path, now_unix: i64, max_age_secs: u64) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    let Ok(modified) = meta.modified() else {
+        return false;
+    };
+    let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+        return true;
+    };
+    let Ok(mtime_unix) = i64::try_from(since_epoch.as_secs()) else {
+        return false;
+    };
+    is_expired(mtime_unix, now_unix, max_age_secs)
 }
 
 fn existing_ancestor(path: &Path) -> Option<&Path> {
