@@ -5782,13 +5782,16 @@ fn mouse_side_buttons_go_back_and_forward(cx: &mut TestAppContext) {
 #[test]
 fn restart_arguments_parse_back_to_the_same_scan() {
     use crate::toolbar::Sizes;
-    use disktree_core::tree::Metric;
+    use disktree_core::tree::{Metric, SpillBudget, SpillPolicy};
     let temp = removable_tempdir();
     let root = temp.path().join("a folder");
     std::fs::create_dir(&root).expect("mkdir");
     let root = dunce::canonicalize(&root).expect("canonical root");
-    let changed = ScanOptions {
-        apparent_size: true,
+    let scratch = temp.path().join("spill scratch");
+    std::fs::create_dir(&scratch).expect("mkdir scratch");
+    let scratch = dunce::canonicalize(&scratch).expect("canonical scratch");
+    let blocks = ScanOptions {
+        apparent_size: false,
         follow_links: true,
         include_hidden: false,
         one_filesystem: false,
@@ -5799,11 +5802,24 @@ fn restart_arguments_parse_back_to_the_same_scan() {
             retained_throughput: 0.85,
             system_cpu_limit: Some(0.70),
         },
+        spill: SpillPolicy::Bounded(SpillBudget::default()),
         ..ScanOptions::default()
     };
-    let blocks = ScanOptions {
-        apparent_size: false,
-        ..changed.clone()
+    let changed = ScanOptions {
+        apparent_size: true,
+        spill: SpillPolicy::Bounded(SpillBudget {
+            dir: Some(scratch),
+            ..SpillBudget::default()
+        }),
+        ..blocks
+    };
+    let saved_scratch = temp.path().join("saved spill scratch");
+    std::fs::create_dir(&saved_scratch).expect("mkdir saved scratch");
+    let saved_scratch =
+        dunce::canonicalize(&saved_scratch).expect("canonical saved scratch");
+    let saved_on = crate::spill::SpillSettings {
+        enabled: true,
+        dir: Some(saved_scratch),
     };
     // Private weights are a Sizes choice, not a scan option: they come
     // back on the command line too, and under apparent sizes, which have
@@ -5816,7 +5832,12 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         (ScanOptions::default(), false, 1, Sizes::Allocated),
     ] {
         let args = crate::state::restart_args(&options, private, depth, &root);
-        let parsed = crate::parse_args(args.into_iter()).expect("parses");
+        let parsed = crate::parse_args_with_saved(
+            args.into_iter(),
+            crate::power::PowerEfficiency::default(),
+            saved_on.clone(),
+        )
+        .expect("parses");
         assert_eq!(parsed.sizes, Some(sizes));
         assert_eq!(parsed.root, root);
         assert_eq!(parsed.depth, depth);
@@ -5833,6 +5854,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
             got.threads.system_cpu_limit,
             options.threads.system_cpu_limit
         );
+        assert_eq!(got.spill, options.spill);
         assert_eq!(
             (
                 got.apparent_size,
@@ -5850,6 +5872,25 @@ fn restart_arguments_parse_back_to_the_same_scan() {
             )
         );
     }
+
+    // An unavailable saved scratch folder (for example an unmounted external
+    // volume) must still launch cleanly after Restart as Administrator and
+    // stay in RAM rather than failing CLI validation or spilling to boot temp.
+    let unavailable = ScanOptions {
+        spill: SpillPolicy::Bounded(SpillBudget {
+            dir: Some(temp.path().join("unmounted-volume")),
+            ..SpillBudget::default()
+        }),
+        ..ScanOptions::default()
+    };
+    let args = crate::state::restart_args(&unavailable, false, 3, &root);
+    let parsed = crate::parse_args_with_saved(
+        args.into_iter(),
+        crate::power::PowerEfficiency::default(),
+        saved_on,
+    )
+    .expect("unavailable scratch dir still launches");
+    assert_eq!(parsed.options.spill, SpillPolicy::Off);
 }
 
 #[cfg(target_os = "macos")]
@@ -14962,6 +15003,186 @@ fn size_units_settings_apply_and_save_every_choice(cx: &mut TestAppContext) {
         assert!(settings.read_with(cx, |settings, _| settings.note.is_none()));
         assert!(cx.debug_bounds("size-units").is_some());
     }
+}
+
+/// Settings › General › Memory persists disk-spill choices, updates any open
+/// window for the next scan, and keeps scratch paths out of Diagnostics.
+#[gpui_kit::test]
+fn disk_spill_settings_apply_save_and_notify_open_window(
+    cx: &mut TestAppContext,
+) {
+    use crate::settings::{
+        Pane, SPILL_CHOOSE_ID, SPILL_RESET_ID, SettingsWindow,
+    };
+    use crate::spill::{self, SpillMode, SpillSettings};
+    use disktree_core::tree::{SpillBudget, SpillPolicy};
+
+    cx.update(init);
+    let temp = fixture();
+    let scratch_holder = removable_tempdir();
+    let scratch = scratch_holder.path().join("private-spill-scratch");
+    std::fs::create_dir(&scratch).expect("scratch dir");
+    let settings_dir = tempfile::tempdir().expect("settings dir");
+
+    let (main, _) = view_over(temp.path(), cx);
+    let (settings, cx) = cx.add_window_view(|_, cx| {
+        let mut view = SettingsWindow::new(Pane::General, cx);
+        view.updates_dir = Some(settings_dir.path().to_path_buf());
+        view.reload_spill();
+        view
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("disk-spill").is_some());
+    assert!(cx.debug_bounds("disk-spill-dir").is_some());
+    assert!(cx.debug_bounds(SPILL_CHOOSE_ID).is_some());
+    assert!(cx.debug_bounds(SPILL_RESET_ID).is_none());
+    assert_eq!(
+        main.read_with(cx, |app, _| app.options.spill.clone()),
+        SpillPolicy::Off
+    );
+
+    // Enable Bounded spill -> persists and notifies the main window.
+    settings.update(cx, |view, cx| {
+        view.pick_disk_spill(SpillMode::Bounded, cx);
+    });
+    draw(cx);
+    assert!(settings.read_with(cx, |view, _| view.note.is_none()));
+    assert_eq!(
+        spill::load(Some(settings_dir.path())).expect("saved"),
+        SpillSettings {
+            enabled: true,
+            dir: None,
+        }
+    );
+    assert_eq!(
+        main.read_with(cx, |app, _| app.options.spill.clone()),
+        SpillPolicy::Bounded(SpillBudget::default())
+    );
+
+    // Pick a custom scratch folder -> shows Use default, persists, updates
+    // main window, and never leaks the folder into Diagnostics.
+    settings.update(cx, |view, cx| {
+        view.pick_spill_dir(Some(scratch.clone()), cx);
+    });
+    draw(cx);
+    assert!(settings.read_with(cx, |view, _| view.note.is_none()));
+    assert!(cx.debug_bounds(SPILL_RESET_ID).is_some());
+    assert_eq!(
+        spill::load(Some(settings_dir.path())).expect("saved dir"),
+        SpillSettings {
+            enabled: true,
+            dir: Some(scratch.clone()),
+        }
+    );
+    assert_eq!(
+        main.read_with(cx, |app, _| app.options.spill.clone()),
+        SpillPolicy::Bounded(SpillBudget {
+            dir: Some(scratch.clone()),
+            ..SpillBudget::default()
+        })
+    );
+    let report = settings.read_with(cx, |view, _| view.diagnostics.report());
+    assert!(
+        report.contains("Disk spill: Off (next scan: Bounded)"),
+        "{report}"
+    );
+    assert!(!report.contains("private-spill-scratch"), "{report}");
+
+    // Unavailable scratch folder is probed on update/show, never per draw.
+    let missing_scratch = scratch_holder.path().join("unmounted-scratch");
+    settings.update(cx, |view, cx| {
+        view.pick_spill_dir(Some(missing_scratch.clone()), cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("disk-spill-dir-missing").is_some());
+    std::fs::create_dir(&missing_scratch).expect("remount scratch");
+    // Drawing again does not re-stat on the UI thread.
+    draw(cx);
+    assert!(cx.debug_bounds("disk-spill-dir-missing").is_some());
+    // Re-entering General re-probes availability and clears the warning.
+    settings.update(cx, |view, cx| {
+        view.show(Pane::About, cx);
+        view.show(Pane::General, cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("disk-spill-dir-missing").is_none());
+
+    // Restore `scratch` before testing relative-path rejection.
+    settings.update(cx, |view, cx| {
+        view.pick_spill_dir(Some(scratch.clone()), cx);
+    });
+    draw(cx);
+
+    // Relative folder override is rejected without touching saved settings.
+    settings.update(cx, |view, cx| {
+        view.pick_spill_dir(Some(PathBuf::from("relative/bad")), cx);
+    });
+    draw(cx);
+    assert!(settings.read_with(cx, |view, _| view.note.is_some()));
+    assert_eq!(
+        spill::load(Some(settings_dir.path())).expect("unchanged"),
+        SpillSettings {
+            enabled: true,
+            dir: Some(scratch),
+        }
+    );
+
+    // Reset folder and disable back to Off.
+    settings.update(cx, |view, cx| {
+        view.pick_spill_dir(None, cx);
+        view.pick_disk_spill(SpillMode::Off, cx);
+    });
+    draw(cx);
+    assert!(cx.debug_bounds(SPILL_RESET_ID).is_none());
+    assert_eq!(
+        spill::load(Some(settings_dir.path())).expect("reset"),
+        SpillSettings::default()
+    );
+    assert_eq!(
+        main.read_with(cx, |app, _| app.options.spill.clone()),
+        SpillPolicy::Off
+    );
+
+    // Failed save still updates the open window for this session and reports a
+    // note without crashing, and navigating away and back to General preserves
+    // the session-only pick instead of reloading stale disk state.
+    let blocker = settings_dir.path().join("not-a-dir");
+    std::fs::write(&blocker, b"file").expect("blocker");
+    settings.update(cx, |view, cx| {
+        view.updates_dir = Some(blocker);
+        view.pick_disk_spill(SpillMode::Bounded, cx);
+    });
+    draw(cx);
+    assert!(settings.read_with(cx, |view, _| view.note.is_some()));
+    assert_eq!(
+        main.read_with(cx, |app, _| app.options.spill.clone()),
+        SpillPolicy::Bounded(SpillBudget::default())
+    );
+    settings.update(cx, |view, cx| {
+        view.show(Pane::About, cx);
+        view.show(Pane::General, cx);
+    });
+    draw(cx);
+    assert_eq!(
+        settings.read_with(cx, |view, _| view.spill.clone()),
+        Ok(SpillSettings {
+            enabled: true,
+            dir: None,
+        })
+    );
+
+    // Navigating to General on an isolated test SettingsWindow never reads the
+    // host's saved disk-spill.json.
+    let (isolated, iso_cx) =
+        cx.add_window_view(|_, cx| SettingsWindow::new(Pane::About, cx));
+    isolated.update(iso_cx, |view, cx| {
+        view.show(Pane::General, cx);
+    });
+    draw(iso_cx);
+    assert_eq!(
+        isolated.read_with(iso_cx, |view, _| view.spill.clone()),
+        Ok(SpillSettings::default())
+    );
 }
 
 /// A saved report of a contrived tree under `/r`: `folders` are
