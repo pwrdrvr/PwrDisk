@@ -45,6 +45,7 @@ Read this before adding code, or when unsure which file owns a behavior.
 | Changelog, License, Third-Party Notices, Logs windows | `doc_window.rs`, `logs_window.rs`, framed by `aux_window.rs` |
 | what goes in `main.log`, and where it lives | `crates/disktree-app/src/diag_log.rs` — never a scanned path |
 | `THIRD_PARTY_LICENSES` | `cargo xtask licenses` (cargo-about), then commit it; non-crate parts in `licenses/bundled.txt` |
+| upstream (`tobi/disktree`) triage ledger and status check | `docs/upstream-triage.toml`, `xtask/src/upstream.rs` (`cargo xtask upstream-status`) |
 | the macOS icon, in any of its looks | `packaging/macos/` — the SVGs and `AppIcon.icon`, then `make dock-icons` |
 | checking, downloading and applying updates | `crates/disktree-app/src/updater.rs` |
 | what the window says about updates, and its notices: the toasts, the strip's ready chip | `crates/disktree-app/src/toasts.rs`, the chip in `views.rs` |

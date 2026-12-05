@@ -24,7 +24,9 @@
   [table of owners](where-changes-belong.md): `core`, `scan`,
   `ssh`, `removal`, `macos`, `windows`, `app`, `ci`, `release`, `docs`. A
   port of an upstream PR says so in the title, `(port of tobi/disktree#N)`,
-  and keeps the upstream commits and their authorship.
+  keeps the upstream commits and their authorship, and updates its entry in
+  [docs/upstream-triage.toml](../upstream-triage.toml) (check sync status with
+  `cargo xtask upstream-status --fetch`).
 * **Don't edit `CHANGELOG.md` in feature or fix PRs.** Every open PR that
   adds a line conflicts with every other one. Put the user-facing summary in
   the PR body; one release commit (`chore(release): vX.Y.Z`) writes the

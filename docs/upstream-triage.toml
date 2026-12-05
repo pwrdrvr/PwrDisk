@@ -1,0 +1,318 @@
+# Upstream Triage Ledger (tobi/disktree -> pwrdrvr/PwrDisk)
+#
+# Tracks every first-parent commit on `tobi/disktree` `main` after the fork
+# base so PwrDisk knows how in sync it is without rebasing or merging rejected
+# upstream changes.
+#
+# Check sync status at any time:
+#   cargo xtask upstream-status --fetch
+#
+# To triage new upstream commits:
+#   1. Run `cargo xtask upstream-status --fetch` to list untriaged commits.
+#   2. Review each commit and add an `[[entry]]` block below (newest first).
+#   3. Advance `last_triaged` (and `last_triaged_date`) to the newest reviewed
+#      upstream commit SHA.
+#   4. Re-run `cargo xtask upstream-status --check` to verify 100% coverage.
+#
+# Valid `status` values:
+#   ported          - Brought over to PwrDisk (set `pwrdisk_pr`).
+#   adapted         - Solved differently in PwrDisk (set `pwrdisk_pr` if applicable).
+#   already-covered - Already fixed or superseded by PwrDisk's own work.
+#   todo            - Approved to bring over; not yet ported.
+#   benchmark       - Worth benchmarking before deciding whether to adopt.
+#   deferred        - Separable idea we may revisit later.
+#   skipped         - Intentional divergence or upstream-only housekeeping.
+
+upstream_repo = "tobi/disktree"
+upstream_branch = "main"
+fork_base = "9b18b272ca3c5a145f6ff58eaf89dc4d311eeaea"
+last_triaged = "73bdbb305d86dc7dbea60041c0df7e6963903790"
+last_triaged_date = "2026-12-05"
+
+[[entry]]
+commit = "73bdbb305d86dc7dbea60041c0df7e6963903790"
+date = "2026-11-27"
+status = "skipped"
+title = "release 1.5.0"
+note = "Upstream release bookkeeping; PwrDisk manages its own releases."
+
+[[entry]]
+commit = "c02259a6bdd22c9f9502c66249f8fe08b86c8e39"
+date = "2026-11-27"
+status = "skipped"
+title = "fix(ci): make non-Linux resolved_face stub a const fn for macOS/Windows clippy"
+note = "Follow-up to upstream Omarchy font integration (#126), which PwrDisk skips."
+
+[[entry]]
+commit = "0ee5c89dfa13f27f66dccb17f80e43daa842cfa3"
+date = "2026-11-27"
+status = "already-covered"
+pwrdisk_pr = "#37"
+title = "fix(ci): clear macOS/Windows needless-return & mft lints and wait for both RLIMIT_AS + RLIMIT_CORE in stdio test"
+note = "PwrDisk already waits for both RLIMIT_AS and RLIMIT_CORE in #37; remaining changes are upstream CI lints."
+
+[[entry]]
+commit = "5a25568d57ba796bd814832edc503efeb3073a16"
+date = "2026-11-27"
+status = "skipped"
+title = "fix(ci): clear remaining macOS/Windows clippy lints and stabilize temp_db drop race on Linux arm64"
+note = "Specific to upstream disktree-scanner and its redb temp_db tests."
+
+[[entry]]
+commit = "e2bf29f01d1cfe008827f426ab848b618b9b7419"
+date = "2026-11-27"
+status = "already-covered"
+pwrdisk_pr = "#74, #77"
+title = "fix(ci): fix macOS/Windows scanner cfg/type mismatches and stop gpui-omarchy inotify watcher in headless tests"
+note = "PwrDisk already stops the theme watcher in headless window and agent-link tests (#74, #77); scanner cfg fixes apply only to disktree-scanner."
+
+[[entry]]
+commit = "be79d03b3c34061832474f82b83d0490015ab880"
+date = "2026-11-26"
+status = "skipped"
+title = "fix(remote,export): eliminate 8.56 GiB live_root OOM with pruned summaries, full-duplex depth-5 prefetch + Focus expansion, persistent error log, clearer prompt host checks"
+note = "Specific to upstream disktree-scanner's connected SSH protocol; PwrDisk avoids tree bloat via compact storage (#190)."
+
+[[entry]]
+commit = "b3b6b930afdc5c29afc5c32b5119d3faa5b121f8"
+date = "2026-11-26"
+status = "skipped"
+title = "chore(remote): satisfy clippy significant-drop-tightening in send_command"
+note = "Specific to upstream's --connected remote command loop."
+
+[[entry]]
+commit = "00456903cabbdc2f1cc153bbd4ac949ebd1f0ac5"
+date = "2026-11-26"
+status = "skipped"
+title = "feat(remote,ui): full-duplex --connected mode with depth-4 wire pruning, helper_version, O(N) shard splice, and unified dense sidebar progress card"
+note = "Tied to upstream's disktree-scanner wire protocol; adopting would require revalidating PwrDisk's read-only SSH invariants."
+
+[[entry]]
+commit = "18aef47200b5af716e0451015d5f573e04375a95"
+date = "2026-11-26"
+status = "benchmark"
+title = "feat(scanner,ui): strategy-invariant ScanBackend with optional Linux io_uring, buffered calm refreshes with 200ms tile glide, clear sidebar activity card"
+note = "Benchmark the optional Linux io_uring walker alongside getdents64+statx; the ScanBackend/UI pieces are tied to disktree-scanner."
+
+[[entry]]
+commit = "2203025021009811670c2084a9b22df59415c132"
+date = "2026-11-26"
+status = "benchmark"
+title = "perf(scanner): Linux openat+getdents64+statx, zero-alloc direct subtree walker, SoA LeafSlab, bulk O(N) arena graft, drop dead StringPool hash table"
+note = "Benchmark the Linux openat+getdents64+statx walker against PwrDisk's Linux scanner for speed, RAM, and accounting parity; PwrDisk already has compact SoA storage (#190)."
+
+[[entry]]
+commit = "7abb7a2ae0397df38a44c742a7a29d417f9f34b9"
+date = "2026-11-26"
+status = "skipped"
+title = "feat(scanner,remote): cadence-based incremental checkpointing and live remote treemap previews"
+note = "Tied to upstream disktree-scanner checkpointing; PwrDisk already shows live remote treemap previews."
+
+[[entry]]
+commit = "3cbbec651a6a324e0b6f5e1dd36dad27e3009c1a"
+date = "2026-11-26"
+status = "deferred"
+title = "feat(ssh,scanner): save connected SSH hosts, cut walk RAM 3.2x, scale remote RLIMIT_AS, stream live progress stats"
+note = "Saved SSH hosts and scaling remote RLIMIT_AS are separable feature ideas to revisit later; PwrDisk already cut walk RAM via #190."
+
+[[entry]]
+commit = "26b8a6da7b3944e002cb38cde95e306f82ed4373"
+date = "2026-11-26"
+status = "skipped"
+title = "feat(remote): back --stdio-v1 with remote host's own redb SWR cache and parallel scanner"
+note = "Depends on upstream's redb SWR cache architecture."
+
+[[entry]]
+commit = "b1edd42da8077e14f29a92b81d05e1b400a80308"
+date = "2026-11-25"
+status = "skipped"
+title = "feat(remote,ui): cache remote SSH scans with SWR, smooth 200ms freshness fades, raise remote deadline to 30m"
+note = "Depends on upstream's redb SWR cache; adjust remote deadline independently if needed."
+
+[[entry]]
+commit = "8df1c08f7d58ffb427efaf97c83f75fb31882ce1"
+date = "2026-11-25"
+status = "todo"
+title = "fix(ssh,ui): read /proc/self/exe, open Tailscale SSH approval links, soften freshness fades, remove Apparent size checkbox, tidy selection icons"
+note = "Port the /proc/self/exe fix so Linux .deb upgrades while PwrDisk is running do not break the embedded SSH helper. Skip removing Apparent size; Tailscale approval links are separable."
+
+[[entry]]
+commit = "cc22df95f7f65b1b0b6843fd6d3297b89d4293ca"
+date = "2026-11-25"
+status = "skipped"
+title = "release 1.0.0"
+note = "Upstream release bookkeeping."
+
+[[entry]]
+commit = "e0a4927b50e494064d5eae504ed75f3cd0ec7569"
+date = "2026-11-25"
+status = "skipped"
+title = "app: shade stale, queued-for-refresh, and actively updating tiles distinctly"
+note = "Specific to upstream's redb stale-while-revalidate refresh state."
+
+[[entry]]
+commit = "1d2225cd7324749094bb8f4efa6c86a9f638eaab"
+date = "2026-11-25"
+status = "skipped"
+title = "app: compact static-height selection card with top-right open, mark and refresh icons"
+note = "PwrDisk has its own audited side-panel layout, pinned headers, and short-window folding (#99, #106)."
+
+[[entry]]
+commit = "a8da67feacd7057714efe5490467b39ee32f1930"
+date = "2026-11-25"
+status = "deferred"
+title = "feat: unify disktree-scan into disktree-cli, package predictable release binaries, and offer one-click SSH install"
+note = "PwrDisk already publishes predictable release URLs (#24) and Debian packages (#182); one-click remote SSH helper install is a separable idea to revisit."
+
+[[entry]]
+commit = "730885a40bcc8644ffab9dc47e7b44c8e6c1380c"
+date = "2026-11-25"
+status = "adapted"
+pwrdisk_pr = "#116"
+title = "app: replace worker-count UI with scanner heuristic; simplify CLI fresh badge"
+note = "PwrDisk tunes default macOS worker counts while preserving explicit worker budgets (#116); CLI fresh badge is specific to redb."
+
+[[entry]]
+commit = "e24e9ade3567533d21f98132b0ba5e79f49c0862"
+date = "2026-11-25"
+status = "skipped"
+title = "refactor: make implicit state machines explicit with pure State/Event/Effect/step"
+note = "Coupled to upstream's disktree-scanner app rewrite; PwrDisk maintains its own tested state, removal, and cleanup models."
+
+[[entry]]
+commit = "b22fd263f21180980a616a65ab8f4b0cd484bd52"
+date = "2026-11-25"
+status = "skipped"
+title = "feat(scanner): prioritize unscanned directories ahead of stale ones (oldest first) and splice immediate refreshes"
+note = "Specific to upstream's redb SWR refresh queue."
+
+[[entry]]
+commit = "75e0c3f7019fd8b312271a528ca11a8c3b9db3fd"
+date = "2026-11-25"
+status = "skipped"
+title = "fix(scan): never display partial ancestor stubs as complete trees and emit live snapshots before DB persist"
+note = "Specific to upstream's disktree-scanner DB persistence path."
+
+[[entry]]
+commit = "e85f8a749bfea0f57ae85e1f540d8088de47c1ab"
+date = "2026-11-25"
+status = "skipped"
+title = "refactor: switch workspace all-in on disktree-scanner and remove legacy scanners"
+note = "Intentional divergence: PwrDisk keeps its APFS-aware disktree-core scanner, compact tree storage (#190), bounded disk spill (#188, #196), and usage reports (#163)."
+
+[[entry]]
+commit = "2f5b1a4b92a4e7b120dc3358500c3b76c63575fe"
+date = "2026-11-25"
+status = "skipped"
+title = "app: scan home directly, default depth 4, and clean up location chooser"
+note = "Intentional divergence: PwrDisk keeps an explicit source and recent-root chooser (#177) so nothing scans unprompted."
+
+[[entry]]
+commit = "018c3bea1a60f2cd3a2f0eb01223a2d453718905"
+date = "2026-11-25"
+upstream_pr = 84
+status = "todo"
+title = "Merge pull request #84 from armada45-pixel/perf-and-hardening"
+note = "Port NTFS MFT bounds/overflow checks, link-guard hardening, and remaining Git hardening. Visible-only treemap ranking (#186), per-frame disk-read removal (#86), and CI action pinning (#35) are already in PwrDisk."
+
+[[entry]]
+commit = "dfb97ac66d1a932cf96b129f68f51208c8d46452"
+date = "2026-11-25"
+upstream_pr = 89
+status = "already-covered"
+pwrdisk_pr = "#44"
+title = "Merge pull request #89 from armada45-pixel/help-close"
+note = "PwrDisk already closes overlays by button, outside click, and Escape (#44)."
+
+[[entry]]
+commit = "c3ce568e54890337da5dd1b10b29ddd3a100ad7f"
+date = "2026-11-25"
+upstream_pr = 126
+status = "skipped"
+title = "Merge pull request #126 from jamerrq/follow-omarchy-font"
+note = "PwrDisk manages its own cross-platform typography tokens."
+
+[[entry]]
+commit = "b72ec05b54723742ba7a0e2e439d4180a45ec1e2"
+date = "2026-11-25"
+upstream_pr = 108
+status = "already-covered"
+pwrdisk_pr = "#8"
+title = "Merge pull request #108 from ai94iq/feat/windows-installer"
+note = "PwrDisk ships signed Velopack Setup.exe, MSI, and portable zips for Windows x64 and ARM64 with in-app updates (#8)."
+
+[[entry]]
+commit = "6d8c453e00000daaefa66f89c89ddc1647b903de"
+date = "2026-11-25"
+status = "todo"
+title = "test: pass PathStyle::Native to path_of in lossy removal tests"
+note = "Companion test update for upstream #82 (refusing removal through ambiguous lossy paths)."
+
+[[entry]]
+commit = "fbfac532232b2db3da14b108ea4437ac21af81fb"
+date = "2026-11-25"
+upstream_pr = 81
+status = "todo"
+title = "Merge pull request #81 from phibkro/fix/git-inspection-safety"
+note = "Keep PwrDisk's bounded, cancellable Git probe (#88, #184) and adopt upstream's config isolation and explicit transport block."
+
+[[entry]]
+commit = "dd3bd98814b78c2270ce259c6742fc9dcf2ecadb"
+date = "2026-11-25"
+upstream_pr = 82
+status = "todo"
+title = "Merge pull request #82 from phibkro/fix/lossy-name-safety"
+note = "Refuse removal of ambiguous lossy-name targets and unresolved parents; make the U+FFFD tradeoff explicit in the port."
+
+[[entry]]
+commit = "7dd189457901c580cfd8d15d0442729b3e03b51c"
+date = "2026-11-25"
+upstream_pr = 112
+status = "ported"
+pwrdisk_pr = "#35"
+title = "Merge pull request #112 from bostonaholic/pin-ci-actions"
+note = "Ported in PwrDisk #35."
+
+[[entry]]
+commit = "89483bfee7c7b89dd610911c61edaf54961cbad4"
+date = "2026-11-25"
+upstream_pr = 106
+status = "ported"
+pwrdisk_pr = "#32"
+title = "Merge pull request #106 from bet4it/fix/filter-pseudo-volumes"
+note = "Ported in PwrDisk #32."
+
+[[entry]]
+commit = "61049e0af4fa9ffebfc9474d3525d2003cc473de"
+date = "2026-11-25"
+upstream_pr = 109
+status = "ported"
+pwrdisk_pr = "#33"
+title = "Merge pull request #109 from bet4it/fix/test-delayed-allocation-sync"
+note = "Ported in PwrDisk #33."
+
+[[entry]]
+commit = "448fe520dd6caa7ce1c3eabe82a933efcaa74558"
+date = "2026-11-25"
+upstream_pr = 128
+status = "skipped"
+title = "Merge pull request #128 from dhh/themed-icon"
+note = "PwrDisk uses its own Icon Composer bundle icon and Dock icon (#7)."
+
+[[entry]]
+commit = "2c85ea33f38d7fce5164bcbf7d8375353e42ab7b"
+date = "2026-11-25"
+upstream_pr = 115
+status = "ported"
+pwrdisk_pr = "#30"
+title = "Merge pull request #115 from huntharo/fix/remote-path-separators"
+note = "Ported in PwrDisk #30."
+
+[[entry]]
+commit = "98051f625daf93d83e104862affd4d7353b2d38e"
+date = "2026-11-25"
+upstream_pr = 114
+status = "already-covered"
+pwrdisk_pr = "#1"
+title = "Merge pull request #114 from huntharo/fix/upstream-ci-macos-windows"
+note = "Originated in PwrDisk #1 and contributed upstream as tobi/disktree#114."
