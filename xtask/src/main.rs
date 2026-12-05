@@ -11,6 +11,7 @@ mod bundle;
 mod licenses;
 mod portable;
 mod release;
+mod upstream;
 
 use std::process::{Command, ExitCode, Stdio};
 
@@ -38,6 +39,10 @@ tasks:
   release-check --tag vX.Y.Z [--notes-file PATH]
             the tag, Cargo.toml version and CHANGELOG.md agree; optionally
             write that version's notes
+  upstream-status [--remote NAME] [--ref REF] [--fetch] [--check] [--all]
+                  [--ledger-only]
+            check docs/upstream-triage.toml against tobi/disktree, list
+            untriaged upstream commits and open port/benchmark items
 ";
 
 fn main() -> ExitCode {
@@ -55,6 +60,7 @@ fn main() -> ExitCode {
         "release-check" => release::check(&args[1..]),
         "portable" => portable::build(),
         "licenses" => licenses::licenses(args.iter().any(|a| a == "--check")),
+        "upstream-status" => upstream::status(&args[1..]),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -75,8 +81,9 @@ fn main() -> ExitCode {
 }
 
 fn lint() -> Result<(), String> {
-    // First, as it is instant and needs no build.
+    // First, as they are instant and need no build.
     agents_size::check_root()?;
+    upstream::check_ledger()?;
     fmt(false).and_then(|()| clippy())
 }
 
