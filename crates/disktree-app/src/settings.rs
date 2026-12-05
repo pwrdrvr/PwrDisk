@@ -64,6 +64,8 @@ pub const RESTART_ID: &str = "updates-restart";
 pub const COPY_DIAGNOSTICS_ID: &str = "diagnostics-copy";
 pub const COPY_BUILD_ID: &str = "about-copy-build";
 pub const COPY_PROMPT_ID: &str = "agents-copy-prompt";
+pub const SPILL_CHOOSE_ID: &str = "disk-spill-choose";
+pub const SPILL_RESET_ID: &str = "disk-spill-reset";
 /// How long a copy button says "Copied": PwrSnap's and PwrAgnt's 1.5 s.
 pub const COPY_FEEDBACK: std::time::Duration =
     std::time::Duration::from_millis(1500);
@@ -232,6 +234,20 @@ pub struct SettingsWindow {
     /// opens, whenever Safety is shown and after a pick is saved, never
     /// while drawing, which runs on every frame.
     pub safety: Result<crate::safety::Policy, String>,
+    /// The saved disk-spill choice, as General shows it: read when the window
+    /// opens, whenever General is shown and after a pick is saved, never
+    /// while drawing.
+    pub spill: Result<crate::spill::SpillSettings, String>,
+    /// Cached `dir.is_dir()` probe for the configured scratch folder, updated
+    /// alongside `spill` so `general()` performs zero filesystem I/O on draw.
+    spill_dir_available: bool,
+    /// True after a failed save kept a disk-spill pick session-only, so
+    /// returning to General does not overwrite it with stale disk state.
+    spill_session_only: bool,
+    /// Whether `show(Pane::General)` may reload `disk-spill.json`. Disabled by
+    /// default in tests and screenshot builds until a test calls
+    /// `reload_spill()` against its own temporary settings folder.
+    spill_reload_enabled: bool,
     focus: FocusHandle,
     pub pane_scroll: gpui_kit::ScrollHandle,
     strip_drag: bool,
@@ -247,10 +263,23 @@ impl SettingsWindow {
     pub fn new(pane: Pane, cx: &Context<'_, Self>) -> Self {
         let installed = updater::installed_version();
         let updates_dir = updater::settings_dir();
+        // Screenshot runs and headless tests must never read the operator's
+        // saved spill preference or leak a scratch folder path.
+        let spill_reload_enabled = !cfg!(any(test, feature = "screenshots"));
+        let spill = if spill_reload_enabled {
+            crate::spill::load(updates_dir.as_deref())
+        } else {
+            Ok(crate::spill::SpillSettings::default())
+        };
+        let spill_dir_available = Self::probe_spill_dir(&spill);
         Self {
             pane,
             updates_row: updater::selection().resolve(&installed).index(),
             safety: crate::safety::load_policy(updates_dir.as_deref()),
+            spill,
+            spill_dir_available,
+            spill_session_only: false,
+            spill_reload_enabled,
             updates_dir,
             diagnostics: diagnostics::collect(cx),
             copied: None,
@@ -267,12 +296,21 @@ impl SettingsWindow {
         }
     }
 
-    fn show(&mut self, pane: Pane, cx: &mut Context<'_, Self>) {
+    pub(crate) fn show(&mut self, pane: Pane, cx: &mut Context<'_, Self>) {
         self.pane = pane;
         self.copied = None;
         self.diagnostics = diagnostics::collect(cx);
         if pane == Pane::Safety {
             self.reload_safety();
+        } else if pane == Pane::General {
+            if self.spill_reload_enabled
+                && !self.spill_session_only
+                && self.updates_dir.is_some()
+            {
+                self.reload_spill();
+            } else {
+                self.spill_dir_available = Self::probe_spill_dir(&self.spill);
+            }
         }
         cx.notify();
     }
@@ -288,6 +326,24 @@ impl SettingsWindow {
         self.safety = crate::safety::load_policy(self.updates_dir.as_deref());
         #[cfg(test)]
         work::SAFETY_LOADS.set(work::SAFETY_LOADS.get() + 1);
+    }
+
+    fn probe_spill_dir(
+        spill: &Result<crate::spill::SpillSettings, String>,
+    ) -> bool {
+        spill
+            .as_ref()
+            .ok()
+            .and_then(|settings| settings.dir.as_deref())
+            .is_none_or(std::path::Path::is_dir)
+    }
+
+    /// Read the saved disk-spill preference again.
+    pub fn reload_spill(&mut self) {
+        self.spill_reload_enabled = true;
+        self.spill_session_only = false;
+        self.spill = crate::spill::load(self.updates_dir.as_deref());
+        self.spill_dir_available = Self::probe_spill_dir(&self.spill);
     }
 
     fn copy(
@@ -641,6 +697,82 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// Save the disk-spill mode for subsequent scans; a failed save is
+    /// session-only.
+    pub fn pick_disk_spill(
+        &mut self,
+        mode: crate::spill::SpillMode,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let mut next = self.spill.clone().unwrap_or_default();
+        next.enabled = mode.is_enabled();
+        self.apply_spill(next, cx);
+    }
+
+    /// Save or clear the optional disk-spill scratch folder; a failed save is
+    /// session-only.
+    pub fn pick_spill_dir(
+        &mut self,
+        dir: Option<PathBuf>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Err(error) = crate::spill::validate_dir(dir.as_deref()) {
+            self.note = Some(error);
+            cx.notify();
+            return;
+        }
+        let mut next = self.spill.clone().unwrap_or_default();
+        next.dir = dir;
+        self.apply_spill(next, cx);
+    }
+
+    fn apply_spill(
+        &mut self,
+        next: crate::spill::SpillSettings,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let policy = next.to_policy();
+        let saved = crate::spill::save(self.updates_dir.as_deref(), &next);
+        match saved {
+            Ok(()) => {
+                self.note = None;
+                self.reload_spill();
+            }
+            Err(error) => {
+                self.note = Some(format!(
+                    "Disk spill applies until PwrDisk quits: {error}"
+                ));
+                self.spill_session_only = true;
+                self.spill = Ok(next);
+                self.spill_dir_available = Self::probe_spill_dir(&self.spill);
+            }
+        }
+        cx.set_global(crate::spill::Saved(policy));
+        self.diagnostics = diagnostics::collect(cx);
+        cx.notify();
+    }
+
+    fn browse_spill_dir(cx: &Context<'_, Self>) {
+        let chosen = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Use as scratch folder".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.pick_spill_dir(Some(path), cx);
+            });
+        })
+        .detach();
+    }
+
     fn general(
         &self,
         theme: &Theme,
@@ -676,15 +808,178 @@ impl SettingsWindow {
         } else {
             "Platform default on Windows and Linux: Binary."
         };
-        div().flex().flex_col().gap(space::LG)
-            .child(head("PwrDisk", "General", "How sizes appear throughout PwrDisk.", None, theme))
-            .child(card("Display", None, theme)
-                .child(field("Size units", Some("Applies to sizes and reports. Byte measurements stay the same."), vec![picker.into_any_element()], theme))
-                .child(field("Units", Some(platform), vec![
-                    value_text("Decimal: 1 kB = 1,000 bytes; MB, GB, TB.".to_owned()),
-                    value_text("Binary: 1 KiB = 1,024 bytes; MiB, GiB, TiB.".to_owned()),
-                ], theme)))
-            .children(self.note.as_deref().map(|note| alert_note(note, theme)))
+        let spill_current = &self.spill;
+        let spill_picked = spill_current.as_ref().ok().and_then(|settings| {
+            crate::spill::SpillMode::ALL
+                .iter()
+                .position(|&mode| mode == settings.mode())
+        });
+        let entity = cx.entity().downgrade();
+        let spill_picker =
+            div()
+                .debug_selector(|| "disk-spill".into())
+                .child(button_group(
+                    "disk-spill",
+                    crate::spill::SpillMode::ALL
+                        .into_iter()
+                        .map(|mode| ChoiceItem::new(mode.key(), mode.label()))
+                        .collect(),
+                    spill_picked,
+                    move |index, window, cx| {
+                        let _ = entity.update(cx, |this, cx| {
+                            this.pick_disk_spill(
+                                crate::spill::SpillMode::ALL[index],
+                                cx,
+                            );
+                            window.focus(&this.focus, cx);
+                        });
+                    },
+                    window,
+                    cx,
+                ));
+        let spill_dir = spill_current
+            .as_ref()
+            .ok()
+            .and_then(|settings| settings.dir.as_ref());
+        let mut dir_values: Vec<AnyElement> = match spill_dir {
+            None => vec![
+                readable("disk-spill-dir", "System temporary folder")
+                    .debug_selector(|| "disk-spill-dir".into())
+                    .child("System temporary folder")
+                    .into_any_element(),
+            ],
+            Some(path) => {
+                let shown = crate::marks::display_path(
+                    path,
+                    std::env::home_dir().as_deref(),
+                    PathStyle::Native,
+                );
+                let mut rows = vec![
+                    readable("disk-spill-dir", shown.clone())
+                        .debug_selector(|| "disk-spill-dir".into())
+                        .font_family(theme.mono_font.clone())
+                        .text_color(theme.foreground)
+                        .child(shown)
+                        .into_any_element(),
+                ];
+                if !self.spill_dir_available {
+                    rows.push(
+                        readable(
+                            "disk-spill-dir-missing",
+                            "Folder is currently unavailable; scans stay in RAM.",
+                        )
+                        .debug_selector(|| "disk-spill-dir-missing".into())
+                        .text_size(text::CAPTION)
+                        .text_color(theme.warning)
+                        .child(
+                            "Folder is currently unavailable; scans stay in RAM.",
+                        )
+                        .into_any_element(),
+                    );
+                }
+                rows
+            }
+        };
+        let mut dir_actions = div().flex().flex_row().gap(space::SM).child(
+            button(
+                SPILL_CHOOSE_ID,
+                "Choose\u{2026}",
+                ButtonVariant::Outline,
+                cx,
+            )
+            .debug_selector(|| SPILL_CHOOSE_ID.into())
+            .on_click(cx.listener(|_, _, _, cx| {
+                Self::browse_spill_dir(cx);
+            })),
+        );
+        if spill_dir.is_some() {
+            dir_actions = dir_actions.child(
+                button(
+                    SPILL_RESET_ID,
+                    "Use default",
+                    ButtonVariant::Outline,
+                    cx,
+                )
+                .debug_selector(|| SPILL_RESET_ID.into())
+                .on_click(cx.listener(
+                    |this, _, window, cx| {
+                        this.pick_spill_dir(None, cx);
+                        window.focus(&this.focus, cx);
+                    },
+                )),
+            );
+        }
+        dir_values.push(dir_actions.into_any_element());
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap(space::LG)
+            .child(head(
+                "PwrDisk",
+                "General",
+                "Display and scanning preferences for PwrDisk.",
+                None,
+                theme,
+            ))
+            .child(
+                card("Display", None, theme)
+                    .child(field(
+                        "Size units",
+                        Some(
+                            "Applies to sizes and reports. Byte measurements \
+                             stay the same.",
+                        ),
+                        vec![picker.into_any_element()],
+                        theme,
+                    ))
+                    .child(field(
+                        "Units",
+                        Some(platform),
+                        vec![
+                            value_text(
+                                "Decimal: 1 kB = 1,000 bytes; MB, GB, TB."
+                                    .to_owned(),
+                            ),
+                            value_text(
+                                "Binary: 1 KiB = 1,024 bytes; MiB, GiB, TiB."
+                                    .to_owned(),
+                            ),
+                        ],
+                        theme,
+                    )),
+            )
+            .child(
+                card("Memory", None, theme)
+                    .child(field(
+                        "Disk spill",
+                        Some(
+                            "Spill cold scan tables to unlinked temporary \
+                             files on large scans (up to 2 GiB). Applies to \
+                             the next scan; falls back to RAM when free space \
+                             is low.",
+                        ),
+                        vec![spill_picker.into_any_element()],
+                        theme,
+                    ))
+                    .child(field(
+                        "Scratch folder",
+                        Some(
+                            "Unlinked temporary files only, deleted on exit. \
+                             Needs at least 4 GiB and 5% free.",
+                        ),
+                        dir_values,
+                        theme,
+                    )),
+            );
+        if let Err(reason) = spill_current {
+            body = body.child(
+                readable("disk-spill-error", reason.clone())
+                    .role(Role::Alert)
+                    .text_color(theme.warning)
+                    .child(reason.clone()),
+            );
+        }
+        body.children(self.note.as_deref().map(|note| alert_note(note, theme)))
     }
 
     fn safety_pane(

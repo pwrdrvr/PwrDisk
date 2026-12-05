@@ -3403,6 +3403,11 @@ impl Tree {
         );
     }
 
+    /// Spill policy this tree was built with.
+    pub const fn spill_policy(&self) -> &SpillPolicy {
+        &self.store.spill.policy
+    }
+
     /// Accounting for ephemeral disk spilling performed on this tree.
     pub fn spill_stats(&self) -> SpillStats {
         SpillStats {

@@ -340,3 +340,63 @@ Covered by unit, fault-injection, and 128-case `proptest` differential tests in
 - `Tree::clone`, `reorder` (copy-on-write writing 0 extra bytes),
   `Builder::copy_named` (`absorb`), and `treemap::layout` parity against the
   in-RAM oracle.
+
+### Post-merge verification on final PR #188 + PR #190 HEAD (`3bc8813`)
+
+Re-measured after PR #188's final review and model-hunt fixes under a dedicated
+full-machine 18-CPU checkout (default macOS scan, APFS clone accounting on):
+
+#### Whole disk `/` (~43.27M entries: 36.54M files / 6.73M dirs)
+
+| Mode | Scan time | Steady `phys_footprint` | Peak `phys_footprint` | VFS writes (`diskio_written`) | Spilled / Storage | Block outputs |
+| --- | --- | --- | --- | --- | --- | --- |
+| `Off` (default) | 197.8 s | **769.7 MiB** | **957.0 MiB** | **0.0 MiB** | 0 / 722.8 MiB | 0 |
+| `Bounded` — Stage 1 (`leaves`) | **166.0 s** | **481.0 MiB** (-37.5%) | **558.2 MiB** (**-41.7%**) | **371.0 MiB** (8.6 MiB/M) | 403.7 / 746.8 MiB (54.1%) | 0 |
+| `Bounded` — Two-stage (default `2 GiB` cap) | **175.2 s** | **567.9 MiB** (-26.2%) | **577.8 MiB** (**-39.6%**) | **680.0 MiB** (15.7 MiB/M) | **705.0 / 750.5 MiB (93.9%)** | 0 |
+
+*(Two-stage breakdown on `/`: `623.9 MiB` `dirs` + `leaves`, `62.3 MiB` `names`,
+`18.7 MiB` `allocations`, `fallback=None` — ~34% of the 2 GiB cap even when raw
+`df` free space was 12 GiB because macOS Finder reclaimable headroom was used.)*
+
+#### Agent worktrees (~14.19M entries: 12.43M files / 1.75M dirs, clones ON)
+
+- **`scan_bench`:** `Off` **193.0 MiB** steady / **198.5 MiB** peak (`44.6 s`) →
+  `Stage 1` **119.7 MiB** (-38.0%) / **119.7 MiB** (-39.7%, `87.7 MiB` written) →
+  `Two-stage` **110.1 MiB** (-43.0%) / **113.5 MiB** (-42.8%, `147.1 MiB`
+  written, `151.1 / 161.9 MiB` = 93.3% spilled) → `Two-stage (MallocLargeCache=0)`
+  **22.8 MiB** steady (**-88.2%**) / **91.7 MiB** peak (**-53.8%**); `0` block
+  outputs across all runs.
+- **`tree_memory` (`clone` + `reorder(Files)` + `aggregate` + `classify`):**
+  `Off` post-scan `209 MiB` / post-reorder peak **534 MiB** → `Stage 1`
+  `110 MiB` / **373 MiB** (-30.1%) → `Two-stage` `107 MiB` / **300 MiB**
+  (**-43.8%**, `147 MiB` written, `0` extra writes during `clone`/`reorder`,
+  `0` major drop faults).
+
+---
+
+## 4. User-Facing Settings & CLI Wiring
+
+Because two-stage bounded spill cuts peak scan and reorder memory by ~40–45%
+(and steady-state memory by ~88–94% under memory pressure) while staying well
+inside the 2 GiB write cap and strictly safe on a zero-bytes-free volume, it is
+exposed as an opt-in preference with `Off` as the default:
+
+- **Settings › General › Memory:**
+  - **Disk spill:** `Off` (default) or `Bounded` (2 GiB write cap, 4 GiB / 5%
+    free-space floor, 1/10 fractional cap). Saved atomically to
+    `disk-spill.json` in PwrDisk's settings directory and applied to open
+    windows for subsequent scans.
+  - **Scratch folder:** defaults to the system temporary folder; optional folder
+    picker override (`Choose…` / `Use default`) for directing scratch files to a
+    secondary internal volume.
+- **CLI flags (`pwrdisk` and `pwrdisk report`):**
+  - `--disk-spill`: enable bounded spill for this launch (overrides Settings).
+  - `--no-disk-spill`: force all-in-RAM for this launch (overrides Settings).
+  - `--spill-dir DIR`: explicit scratch directory (implies `--disk-spill`).
+  - Preserved across `restart_as_administrator` (`restart_args`).
+- **Privacy & SSH safety:**
+  - `Settings › Diagnostics` reports spill state and byte counts only — never
+    the scratch directory path.
+  - `RemoteScan` strips `ScanOptions::spill` to `Off` on the SSH wire request
+    so local scratch paths never leave the client, while applying the client's
+    local spill policy when building the received tree.
