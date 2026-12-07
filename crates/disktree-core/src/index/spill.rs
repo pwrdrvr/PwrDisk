@@ -1940,67 +1940,261 @@ impl StrChunk {
 #[derive(Debug)]
 pub(super) struct ChunkSpillWriter {
     budget: SpillBudget,
-    /// Unlinked Stage 1 file, opened lazily once completed RAM chunks reach
-    /// `budget.min_spill_bytes`.
-    file: Option<File>,
-    /// Directory where `file` lives, used for periodic live free-space checks.
-    spill_dir: Option<PathBuf>,
-    /// Committed bytes already written to `file`.
-    file_len: usize,
-    /// Cumulative logical bytes written (preserved even after rollback).
+    phase: SpillPhase,
+    /// Includes committed writes even if the chunks later return to RAM.
     bytes_written: u64,
-    /// Value of `file_len` at the last free-space check.
-    last_space_check: usize,
-    /// Bytes of dropped RAM chunks accumulated since the last allocator purge.
-    dropped_since_purge: usize,
-    /// Active byte cap for Stage 1 writes derived from budget and free space.
-    effective_cap: usize,
-    /// Index of the next chunk to consider spilling.
-    next_chunk: usize,
-    /// Number of leading completed chunks already accumulated into
-    /// `pending_bytes` while waiting to pass `budget.min_spill_bytes`.
-    counted_chunks: usize,
-    /// Cumulative completed RAM chunk bytes observed before opening the
-    /// Stage 1 file (`O(1)` per chunk instead of rescanning `0..completed`).
-    pending_bytes: u64,
-    /// Last Finder/OS reclaimable-available sample observed during Stage 1.
     reclaimable_sample: Option<ReclaimableSample>,
-    /// Once set, no further Stage 1 writes are attempted.
-    fallback: Option<SpillFallback>,
+}
+
+#[derive(Debug)]
+enum SpillPhase {
+    /// Count each completed chunk once while waiting for the threshold.
+    Waiting(SpillThreshold),
+    Writing(ActiveSpill),
+    /// The budget ran out. Earlier chunks can still be read and mapped.
+    Capped(StagedFile),
+    /// Open failed or all staged chunks have been recovered.
+    Ram(SpillFallback),
+}
+
+#[derive(Debug)]
+struct SpillThreshold {
+    counted: usize,
+    bytes: u64,
+}
+
+impl SpillThreshold {
+    const fn new() -> Self {
+        Self {
+            counted: 0,
+            bytes: 0,
+        }
+    }
+
+    /// Size of the first nonempty chunk once enough completed bytes exist.
+    fn first_ready(
+        &mut self,
+        completed: &[ByteChunk],
+        minimum: u64,
+    ) -> Option<usize> {
+        for chunk in completed.iter().skip(self.counted) {
+            #[cfg(test)]
+            MAYBE_SPILL_CHUNK_VISITS.set(MAYBE_SPILL_CHUNK_VISITS.get() + 1);
+            self.bytes = self.bytes.saturating_add(chunk.len() as u64);
+            self.counted += 1;
+        }
+        if self.bytes == 0 || self.bytes < minimum {
+            return None;
+        }
+        completed.iter().map(ByteChunk::len).find(|&len| len > 0)
+    }
+}
+
+#[derive(Debug)]
+struct StagedFile {
+    file: File,
+    len: usize,
+}
+
+#[derive(Debug)]
+struct ActiveSpill {
+    staged: StagedFile,
+    dir: PathBuf,
+    effective_cap: usize,
+    next_chunk: usize,
+    last_space_check: usize,
+    dropped_since_purge: usize,
 }
 
 impl ChunkSpillWriter {
     pub(super) const fn new(budget: SpillBudget) -> Self {
         Self {
             budget,
-            file: None,
-            spill_dir: None,
-            file_len: 0,
+            phase: SpillPhase::Waiting(SpillThreshold::new()),
             bytes_written: 0,
-            last_space_check: 0,
-            dropped_since_purge: 0,
-            effective_cap: 0,
-            next_chunk: 0,
-            counted_chunks: 0,
-            pending_bytes: 0,
             reclaimable_sample: None,
-            fallback: None,
         }
     }
 
-    /// Read one length-prefixed leaf block from a chunk already staged in the
-    /// Stage 1 scratch file, restoring the file cursor to `self.file_len` so
-    /// subsequent Stage 1 writes keep appending at EOF.
     pub(super) fn read_staged_block(
         &mut self,
         chunk_offset: usize,
         chunk_len: usize,
         block_offset: usize,
     ) -> io::Result<Vec<u8>> {
-        let file = self
-            .file
-            .as_mut()
-            .ok_or_else(|| io::Error::other("missing Stage 1 scratch file"))?;
+        let staged = match &mut self.phase {
+            SpillPhase::Writing(active) => &mut active.staged,
+            SpillPhase::Capped(staged) => staged,
+            _ => return Err(io::Error::other("missing Stage 1 scratch file")),
+        };
+        staged.read_staged_block(chunk_offset, chunk_len, block_offset)
+    }
+
+    /// Spill whole completed chunks, leaving the tail alone until finish.
+    pub(super) fn maybe_spill(
+        &mut self,
+        chunks: &mut [ByteChunk],
+        completed: usize,
+    ) {
+        let phase = std::mem::replace(
+            &mut self.phase,
+            SpillPhase::Waiting(SpillThreshold::new()),
+        );
+        let mut active = match phase {
+            SpillPhase::Waiting(mut threshold) => {
+                let Some(first_len) = threshold.first_ready(
+                    &chunks[..completed],
+                    self.budget.min_spill_bytes,
+                ) else {
+                    self.phase = SpillPhase::Waiting(threshold);
+                    return;
+                };
+                match ActiveSpill::open(
+                    &self.budget,
+                    first_len,
+                    &mut self.reclaimable_sample,
+                ) {
+                    Ok(active) => active,
+                    Err(reason) => {
+                        self.phase = SpillPhase::Ram(reason);
+                        return;
+                    }
+                }
+            }
+            SpillPhase::Writing(active) => active,
+            stopped => {
+                self.phase = stopped;
+                return;
+            }
+        };
+
+        let result = active.spill_range(
+            &mut chunks[..completed],
+            &self.budget,
+            &mut self.bytes_written,
+            &mut self.reclaimable_sample,
+        );
+        if matches!(result, Ok(()) | Err(SpillFallback::BudgetReached))
+            && active.dropped_since_purge >= SPACE_RECHECK_BYTES
+        {
+            active.dropped_since_purge = 0;
+            release_allocator_cache();
+        }
+        self.phase = match result {
+            Ok(()) => SpillPhase::Writing(active),
+            Err(SpillFallback::BudgetReached) => {
+                SpillPhase::Capped(active.staged)
+            }
+            Err(reason) => {
+                active.staged.rollback(chunks);
+                SpillPhase::Ram(reason)
+            }
+        };
+    }
+
+    /// Flush the final tail and consume the file to seal its staged chunks.
+    pub(super) fn finish(
+        mut self,
+        chunks: &mut [ByteChunk],
+        state: &mut SpillState,
+    ) {
+        self.maybe_spill(chunks, chunks.len());
+        let fallback = match self.phase {
+            SpillPhase::Waiting(_) => None,
+            SpillPhase::Ram(reason) => Some(reason),
+            SpillPhase::Writing(active) => active.staged.seal(chunks).err(),
+            SpillPhase::Capped(staged) => Some(
+                staged
+                    .seal(chunks)
+                    .err()
+                    .unwrap_or(SpillFallback::BudgetReached),
+            ),
+        };
+        state.bytes_written =
+            state.bytes_written.saturating_add(self.bytes_written);
+        if self.reclaimable_sample.is_some() {
+            state.reclaimable_sample = self.reclaimable_sample;
+        }
+        state.fallback = state.fallback.or(fallback);
+    }
+}
+
+impl ActiveSpill {
+    fn open(
+        budget: &SpillBudget,
+        first_len: usize,
+        sample: &mut Option<ReclaimableSample>,
+    ) -> Result<Self, SpillFallback> {
+        let dir = resolve_spill_dir(budget)?;
+        let space =
+            query_space(&dir, 0, sample).map_err(|_| SpillFallback::IoError)?;
+        let effective_cap = effective_write_cap(budget, space, 0)?;
+        if first_len > effective_cap {
+            return Err(SpillFallback::BudgetReached);
+        }
+        let file =
+            create_scratch_file(&dir).map_err(|_| SpillFallback::IoError)?;
+        Ok(Self {
+            staged: StagedFile { file, len: 0 },
+            dir,
+            effective_cap,
+            next_chunk: 0,
+            last_space_check: 0,
+            dropped_since_purge: 0,
+        })
+    }
+
+    fn spill_range(
+        &mut self,
+        completed: &mut [ByteChunk],
+        budget: &SpillBudget,
+        bytes_written: &mut u64,
+        sample: &mut Option<ReclaimableSample>,
+    ) -> Result<(), SpillFallback> {
+        while self.next_chunk < completed.len() {
+            if self.staged.len.saturating_sub(self.last_space_check)
+                >= SPACE_RECHECK_BYTES
+            {
+                let space = query_space(&self.dir, *bytes_written, sample)
+                    .map_err(|_| SpillFallback::IoError)?;
+                let remaining =
+                    effective_write_cap(budget, space, *bytes_written)?;
+                self.effective_cap = self.staged.len.saturating_add(remaining);
+                self.last_space_check = self.staged.len;
+            }
+            let chunk = &mut completed[self.next_chunk];
+            if let ByteChunk::Ram(vec) = chunk
+                && !vec.as_slice().is_empty()
+            {
+                let len = vec.len();
+                if len > self.effective_cap.saturating_sub(self.staged.len) {
+                    return Err(SpillFallback::BudgetReached);
+                }
+                write_checked(&mut self.staged.file, vec.as_slice())
+                    .map_err(|_| SpillFallback::IoError)?;
+                let offset = self.staged.len;
+                self.staged.len += len;
+                *bytes_written = bytes_written.saturating_add(len as u64);
+                *chunk = ByteChunk::Staged { offset, len };
+                self.dropped_since_purge += len;
+            }
+            self.next_chunk += 1;
+        }
+        Ok(())
+    }
+}
+
+impl StagedFile {
+    /// Read one length-prefixed leaf block from a chunk already staged in the
+    /// Stage 1 scratch file, restoring the file cursor to `self.len` so
+    /// subsequent Stage 1 writes keep appending at EOF.
+    fn read_staged_block(
+        &mut self,
+        chunk_offset: usize,
+        chunk_len: usize,
+        block_offset: usize,
+    ) -> io::Result<Vec<u8>> {
+        let file = &mut self.file;
         if block_offset >= chunk_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -2040,185 +2234,23 @@ impl ChunkSpillWriter {
             file.read_exact(&mut out)?;
             Ok(out)
         })();
-        let restore_result = file.seek(SeekFrom::Start(self.file_len as u64));
+        let restore_result = file.seek(SeekFrom::Start(self.len as u64));
         let block = read_result?;
         restore_result?;
         Ok(block)
     }
 
-    /// Spill any completed `ByteChunk::Ram` chunks in `chunks[..completed]`
-    /// once accumulated bytes pass `min_spill_bytes`.
-    pub(super) fn maybe_spill(
-        &mut self,
-        chunks: &mut [ByteChunk],
-        completed: usize,
-    ) {
-        if self.fallback.is_some() || completed <= self.next_chunk {
-            return;
-        }
-        if self.file.is_none() {
-            while self.counted_chunks < completed {
-                #[cfg(test)]
-                MAYBE_SPILL_CHUNK_VISITS
-                    .set(MAYBE_SPILL_CHUNK_VISITS.get() + 1);
-                self.pending_bytes = self
-                    .pending_bytes
-                    .saturating_add(chunks[self.counted_chunks].len() as u64);
-                self.counted_chunks += 1;
-            }
-            if self.pending_bytes < self.budget.min_spill_bytes {
-                return;
-            }
-            let first_len = chunks[self.next_chunk..completed]
-                .iter()
-                .map(ByteChunk::len)
-                .find(|&len| len > 0)
-                .unwrap_or(0);
-            if !self.open_file(first_len) {
-                return;
-            }
-        }
-        self.spill_range(chunks, completed);
-    }
-
-    fn open_file(&mut self, first_chunk_len: usize) -> bool {
-        if first_chunk_len == 0 {
-            return false;
-        }
-        let dir = match resolve_spill_dir(&self.budget) {
-            Ok(dir) => dir,
-            Err(reason) => {
-                self.fallback = Some(reason);
-                return false;
-            }
-        };
-        let Ok(space) =
-            query_space(&dir, self.bytes_written, &mut self.reclaimable_sample)
-        else {
-            self.fallback = Some(SpillFallback::IoError);
-            return false;
-        };
-        let cap = match effective_write_cap(
-            &self.budget,
-            space,
-            self.bytes_written,
-        ) {
-            Ok(cap) => cap,
-            Err(reason) => {
-                self.fallback = Some(reason);
-                return false;
-            }
-        };
-        if first_chunk_len > cap {
-            self.fallback = Some(SpillFallback::BudgetReached);
-            return false;
-        }
-        let Ok(file) = create_scratch_file(&dir) else {
-            self.fallback = Some(SpillFallback::IoError);
-            return false;
-        };
-        self.file = Some(file);
-        self.spill_dir = Some(dir);
-        self.effective_cap = cap;
-        self.last_space_check = 0;
-        true
-    }
-
-    fn spill_range(&mut self, chunks: &mut [ByteChunk], end: usize) {
-        while self.next_chunk < end {
-            if self.fallback.is_some() || self.file.is_none() {
-                break;
-            }
-            // Periodically verify live volume free space while streaming.
-            if self.file_len.saturating_sub(self.last_space_check)
-                >= SPACE_RECHECK_BYTES
-                && let Some(dir) = self.spill_dir.as_deref()
-            {
-                match query_space(
-                    dir,
-                    self.bytes_written,
-                    &mut self.reclaimable_sample,
-                )
-                .map_err(|_| SpillFallback::IoError)
-                .and_then(|space| {
-                    effective_write_cap(&self.budget, space, self.bytes_written)
-                }) {
-                    Ok(remaining) => {
-                        self.effective_cap =
-                            self.file_len.saturating_add(remaining);
-                        self.last_space_check = self.file_len;
-                    }
-                    Err(SpillFallback::BudgetReached) => {
-                        self.effective_cap = self.file_len;
-                        self.fallback = Some(SpillFallback::BudgetReached);
-                        break;
-                    }
-                    Err(reason) => {
-                        self.rollback_to_ram(chunks, reason);
-                        return;
-                    }
-                }
-            }
-
-            let idx = self.next_chunk;
-            let ByteChunk::Ram(vec) = &chunks[idx] else {
-                self.next_chunk += 1;
-                continue;
-            };
-            let len = vec.len();
-            if len == 0 {
-                self.next_chunk += 1;
-                continue;
-            }
-            let remaining = self.effective_cap.saturating_sub(self.file_len);
-            if len > remaining {
-                self.fallback = Some(SpillFallback::BudgetReached);
-                break;
-            }
-            let write_res = {
-                let Some(file) = self.file.as_mut() else {
-                    break;
-                };
-                write_checked(file, vec.as_slice())
-            };
-            if write_res.is_ok() {
-                let offset = self.file_len;
-                self.file_len += len;
-                self.bytes_written =
-                    self.bytes_written.saturating_add(len as u64);
-                chunks[idx] = ByteChunk::Staged { offset, len };
-                self.dropped_since_purge += len;
-                self.next_chunk += 1;
-            } else {
-                self.rollback_to_ram(chunks, SpillFallback::IoError);
-                return;
-            }
-        }
-        if self.dropped_since_purge >= SPACE_RECHECK_BYTES {
-            self.dropped_since_purge = 0;
-            release_allocator_cache();
-        }
-    }
-
-    /// Recover every staged chunk from the unlinked Stage 1 file back into RAM
-    /// and close the file so the OS reclaims 100% of scratch blocks.
-    fn rollback_to_ram(
-        &mut self,
-        chunks: &mut [ByteChunk],
-        reason: SpillFallback,
-    ) {
-        self.fallback = Some(reason);
-        let Some(mut file) = self.file.take() else {
-            return;
-        };
+    /// Recover all committed chunks before the unlinked file is dropped.
+    fn rollback(mut self, chunks: &mut [ByteChunk]) {
         for chunk in chunks {
             let ByteChunk::Staged { offset, len } = *chunk else {
                 continue;
             };
             let mut recovered = vec![0u8; len];
-            let read_ok = file
+            let read_ok = self
+                .file
                 .seek(SeekFrom::Start(offset as u64))
-                .and_then(|_| file.read_exact(&mut recovered))
+                .and_then(|_| self.file.read_exact(&mut recovered))
                 .is_ok();
             assert!(
                 read_ok,
@@ -2226,77 +2258,32 @@ impl ChunkSpillWriter {
             );
             *chunk = ByteChunk::Ram(ChunkBytes::from_vec(recovered));
         }
-        drop(file);
-        self.file_len = 0;
     }
 
-    /// Seal Stage 1 at the end of `Tree::build`: flush remaining in-budget
-    /// chunks (including the final tail chunk), map the unlinked file
-    /// read-only, and convert every staged chunk into `ByteChunk::Spilled`.
-    pub(super) fn finish(
-        mut self,
-        chunks: &mut [ByteChunk],
-        state: &mut SpillState,
-    ) {
-        if self.fallback.is_none() {
-            if self.file.is_none() {
-                while self.counted_chunks < chunks.len() {
-                    self.pending_bytes = self.pending_bytes.saturating_add(
-                        chunks[self.counted_chunks].len() as u64,
-                    );
-                    self.counted_chunks += 1;
-                }
-                if self.pending_bytes >= self.budget.min_spill_bytes {
-                    let first_len = chunks[self.next_chunk..]
-                        .iter()
-                        .map(ByteChunk::len)
-                        .find(|&len| len > 0)
-                        .unwrap_or(0);
-                    let _ = self.open_file(first_len);
-                }
-            }
-            if self.file.is_some() {
-                self.spill_range(chunks, chunks.len());
+    fn seal(self, chunks: &mut [ByteChunk]) -> Result<(), SpillFallback> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        let mapped = self
+            .file
+            .try_clone()
+            .and_then(|dup| ReadMapping::map(dup, self.len));
+        let Ok(mapping) = mapped else {
+            self.rollback(chunks);
+            return Err(SpillFallback::IoError);
+        };
+        let mapping = Arc::new(mapping);
+        for chunk in chunks {
+            if let ByteChunk::Staged { offset, len } = *chunk {
+                *chunk = ByteChunk::Spilled(Arc::new(MappedSlice::new(
+                    Arc::clone(&mapping),
+                    offset,
+                    len,
+                )));
             }
         }
-        if self.file.is_some() && self.file_len > 0 {
-            let mapped = self
-                .file
-                .as_ref()
-                .expect("file present")
-                .try_clone()
-                .and_then(|dup| ReadMapping::map(dup, self.file_len));
-            match mapped {
-                Ok(mapping) => {
-                    self.file = None;
-                    let mapping = Arc::new(mapping);
-                    for chunk in chunks {
-                        if let ByteChunk::Staged { offset, len } = *chunk {
-                            *chunk =
-                                ByteChunk::Spilled(Arc::new(MappedSlice::new(
-                                    Arc::clone(&mapping),
-                                    offset,
-                                    len,
-                                )));
-                        }
-                    }
-                    release_allocator_cache();
-                }
-                Err(_) => {
-                    self.rollback_to_ram(chunks, SpillFallback::IoError);
-                }
-            }
-        } else {
-            self.file = None;
-        }
-        state.bytes_written =
-            state.bytes_written.saturating_add(self.bytes_written);
-        if self.reclaimable_sample.is_some() {
-            state.reclaimable_sample = self.reclaimable_sample;
-        }
-        if state.fallback.is_none() {
-            state.fallback = self.fallback;
-        }
+        release_allocator_cache();
+        Ok(())
     }
 }
 
@@ -3670,7 +3657,137 @@ mod tests {
             0,
             "must not open a scratch file when not even chunk 0 fits in cap"
         );
-        assert_eq!(writer.fallback, Some(SpillFallback::BudgetReached));
+        assert!(matches!(
+            writer.phase,
+            SpillPhase::Ram(SpillFallback::BudgetReached)
+        ));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 64,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        // The oracle takes the longest prefix of *whole* blocks that fits.
+        // An I/O failure restores that prefix to RAM, a cap preserves it.
+        #[test]
+        fn stage_one_keeps_exact_blocks_across_cap_rollback_and_seal(
+            sizes in proptest::collection::vec(1_usize..8, 1..9),
+            threshold in 0_u64..24,
+            cap in 0_u64..32,
+            fail_after in proptest::option::of(0_usize..32),
+            tail in 0_usize..9,
+        ) {
+            check_stage_one(&sizes, threshold, cap, fail_after, tail);
+        }
+    }
+
+    fn check_stage_one(
+        sizes: &[usize],
+        threshold: u64,
+        cap: u64,
+        fail_after: Option<usize>,
+        tail: usize,
+    ) {
+        let blocks: Vec<Vec<u8>> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, size)| {
+                let mut bytes = vec![i as u8; size + 1];
+                bytes[0] = *size as u8;
+                bytes
+            })
+            .collect();
+        let mut chunks: Vec<_> = blocks
+            .iter()
+            .map(|b| ByteChunk::Ram(ChunkBytes::from_vec(b.clone())))
+            .collect();
+        let dir = tempfile::tempdir().expect("scratch directory");
+        let budget = SpillBudget {
+            min_spill_bytes: threshold,
+            max_write_bytes: cap,
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            max_free_divisor: 0,
+            dir: Some(dir.path().to_owned()),
+            spill_sealed_nodes: false,
+        };
+        let space = SpaceInfo {
+            total: 1024,
+            free: 1024,
+            available: 1024,
+            native: None,
+        };
+        let mut writer = ChunkSpillWriter::new(budget);
+        let expected = |completed: usize| {
+            let mut written = 0;
+            if blocks[..completed].iter().map(Vec::len).sum::<usize>() as u64
+                >= threshold
+            {
+                for block in &blocks[..completed] {
+                    let next = written + block.len();
+                    if next as u64 > cap {
+                        return (
+                            written,
+                            written,
+                            Some(SpillFallback::BudgetReached),
+                        );
+                    }
+                    if fail_after.is_some_and(|limit| next > limit) {
+                        return (written, 0, Some(SpillFallback::IoError));
+                    }
+                    written = next;
+                }
+            }
+            (written, written, None)
+        };
+        fault::with(
+            fault::Plan {
+                fail_write_after: fail_after,
+                ..fault::Plan::space(space)
+            },
+            || {
+                for completed in 0..=chunks.len().saturating_sub(tail) {
+                    writer.maybe_spill(&mut chunks, completed);
+                    let (written, staged, _) = expected(completed);
+                    assert_eq!(writer.bytes_written, written as u64);
+                    let mut offset = 0;
+                    for (chunk, block) in chunks.iter().zip(&blocks) {
+                        if offset < staged {
+                            let ByteChunk::Staged { offset: at, len } = chunk
+                            else {
+                                panic!("expected staged prefix")
+                            };
+                            assert_eq!((*at, *len), (offset, block.len()));
+                            assert_eq!(
+                                writer
+                                    .read_staged_block(*at, *len, 0)
+                                    .expect("read staged"),
+                                block[1..]
+                            );
+                        } else {
+                            assert_eq!(chunk.as_slice(), block);
+                        }
+                        offset += block.len();
+                    }
+                }
+
+                let mut state = SpillState::default();
+                writer.finish(&mut chunks, &mut state);
+                let (written, mapped, fallback) = expected(chunks.len());
+                assert_eq!(state.bytes_written, written as u64);
+                assert_eq!(state.fallback, fallback);
+                assert_eq!(
+                    chunks.iter().map(ByteChunk::spilled_bytes).sum::<u64>(),
+                    mapped as u64
+                );
+                for (chunk, block) in chunks.iter().zip(&blocks) {
+                    assert_eq!(chunk.as_slice(), block);
+                }
+            },
+        );
     }
 
     #[test]

@@ -14845,9 +14845,45 @@ fn an_agent_confirms_cache_decisions_by_path_with_both_intents_named(
             rescan: false,
         })
     };
+    // Every new preparation revokes its predecessor, including a request
+    // that only lists proposals or fails before it can produce a preview.
+    let mut ready = preview;
+    for replacement in [proposals, decide(None)] {
+        let listing = matches!(
+            &replacement,
+            Request::PrepareRemoval {
+                decisions: None,
+                ..
+            }
+        );
+        let response = ask(cx, replacement);
+        if listing {
+            assert!(
+                matches!(response, Response::RemovalPreview(proposals) if proposals.confirmation.is_empty())
+            );
+        } else {
+            assert!(
+                matches!(response, Response::Error { message } if message.contains("Trash or permanent"))
+            );
+        }
+        for _ in 0..2 {
+            let replay = ask(cx, confirmed(&ready, RUN_AND_DELETE));
+            assert!(
+                matches!(replay, Response::Error { message } if message.contains("No unused removal preview"))
+            );
+        }
+        assert!(stale.exists());
+        assert!(!bin.path().join("invocation").exists());
+        let Response::RemovalPreview(next) =
+            ask(cx, decide(Some(RemovalChoice::Permanent)))
+        else {
+            panic!("new decided preview");
+        };
+        ready = next;
+    }
     // Owner approval alone is not approval to delete files.
     assert!(matches!(
-        ask(cx, confirmed(&preview, "RUN OWNER CLEANUP")),
+        ask(cx, confirmed(&ready, "RUN OWNER CLEANUP")),
         Response::Error { .. }
     ));
     assert!(stale.exists());
