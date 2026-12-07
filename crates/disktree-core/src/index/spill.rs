@@ -3684,6 +3684,22 @@ mod tests {
         }
     }
 
+    // Linux may put TMPDIR on tmpfs, which the writer deliberately refuses.
+    #[cfg(target_os = "linux")]
+    fn spill_oracle_dir() -> tempfile::TempDir {
+        let mounts = crate::space::mount_table().expect("read mount table");
+        [
+            std::env::temp_dir(),
+            PathBuf::from("/var/tmp"),
+            PathBuf::from("."),
+        ]
+        .into_iter()
+        .filter_map(|parent| parent.canonicalize().ok())
+        .filter(|parent| !is_memory_backed_mount(&mounts, parent))
+        .find_map(|parent| tempfile::tempdir_in(parent).ok())
+        .expect("set TMPDIR to a writable disk-backed directory")
+    }
+
     fn check_stage_one(
         sizes: &[usize],
         threshold: u64,
@@ -3704,6 +3720,9 @@ mod tests {
             .iter()
             .map(|b| ByteChunk::Ram(ChunkBytes::from_vec(b.clone())))
             .collect();
+        #[cfg(target_os = "linux")]
+        let dir = spill_oracle_dir();
+        #[cfg(not(target_os = "linux"))]
         let dir = tempfile::tempdir().expect("scratch directory");
         let budget = SpillBudget {
             min_spill_bytes: threshold,
