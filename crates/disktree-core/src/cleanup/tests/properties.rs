@@ -1847,6 +1847,15 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         if !expected_cache {
             assert!(result.is_ok(), "seed {seed}: {result:?}");
             assert_eq!(
+                metrics.entry_stats(),
+                1,
+                "seed {seed}: portable walk should only stat the root target"
+            );
+            assert!(
+                metrics.entries_read() > 0,
+                "seed {seed}: portable walk must read directory entries"
+            );
+            assert_eq!(
                 metrics.shape_stats(),
                 0,
                 "seed {seed}: decoys must not trigger shape stats"
@@ -1870,6 +1879,11 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         assert!(
             matches!(bounded, Err(WalkError::Bound(_) | WalkError::Visitor(_))),
             "seed {seed}: expected Bound or Visitor, got {bounded:?}"
+        );
+        assert!(
+            metrics.entries_read() <= 2,
+            "seed {seed}: bounded walk read {} entries past bound 2",
+            metrics.entries_read()
         );
 
         // External cancel stops immediately with WalkError::Cancelled.

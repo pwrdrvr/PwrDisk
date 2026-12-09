@@ -61,7 +61,9 @@ pub struct WalkMetrics {
     shape_stats: AtomicUsize,
     entries_read: AtomicUsize,
     ancestor_reads: AtomicUsize,
+    #[cfg(unix)]
     open_dirs: AtomicUsize,
+    #[cfg(unix)]
     peak_open_dirs: AtomicUsize,
 }
 
@@ -74,7 +76,9 @@ impl WalkMetrics {
             shape_stats: AtomicUsize::new(0),
             entries_read: AtomicUsize::new(0),
             ancestor_reads: AtomicUsize::new(0),
+            #[cfg(unix)]
             open_dirs: AtomicUsize::new(0),
+            #[cfg(unix)]
             peak_open_dirs: AtomicUsize::new(0),
         }
     }
@@ -270,7 +274,7 @@ pub struct Budget<'a> {
 }
 
 impl<'a> Budget<'a> {
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub const fn new(visited: &'a AtomicUsize, maximum: usize) -> Self {
         Self {
             visited,
