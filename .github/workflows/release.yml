@@ -156,6 +156,7 @@ jobs:
           test "$(dpkg-query -W -f='${Architecture}' pwrdisk)" = "$arch"
           cmp target/portable/pwrdisk /usr/bin/pwrdisk
           desktop-file-validate /usr/share/applications/pwrdisk.desktop
+          scripts/release/test-linux-deb-migration.sh
           /usr/bin/pwrdisk --help
           for scanner in x86_64 aarch64; do
             /usr/bin/pwrdisk extract-scanner "$scanner" "$RUNNER_TEMP/scan-$scanner"

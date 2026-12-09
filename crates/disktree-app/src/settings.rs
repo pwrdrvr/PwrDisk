@@ -1429,11 +1429,7 @@ impl SettingsWindow {
                 "Checks GitHub Releases at startup and every six hours. A \
                  download installs when you restart or quit."
             }
-            Installation::NotInstalled { .. } => {
-                "Not installed from the DMG, Setup.exe or the MSI, so this \
-                 copy does not update itself. The channel still says which \
-                 releases a check reads."
-            }
+            Installation::NotInstalled { .. } => updater::manual_update_help(),
         };
 
         // Stable over Beta, Latest beside Prerelease: the grid the family's
