@@ -18,7 +18,7 @@ use super::names::{LeafName, NameDict};
 use super::records;
 use super::{Extra, Facts, MAX_NAME_BYTES, Unread};
 use crate::classify::{Category, Reclaim};
-use crate::tree::NodeKind;
+use crate::tree::{Metric, NodeKind};
 
 /// Block header flag bits (byte 0 of every non-empty leaf block).
 pub(super) const BLOCK_HAS_INODES: u8 = 1 << 0;
@@ -29,6 +29,13 @@ pub(super) const BLOCK_SORTED_FILES: u8 = 1 << 4;
 pub(super) const BLOCK_HAS_EXTRA: u8 = 1 << 5;
 pub(super) const BLOCK_HAS_UNREAD: u8 = 1 << 6;
 pub(super) const BLOCK_HAS_LEAF_SHARING: u8 = 1 << 7;
+
+pub(super) const fn sorted_flag(metric: Metric) -> u8 {
+    match metric {
+        Metric::Bytes => BLOCK_SORTED_BYTES,
+        Metric::Files => BLOCK_SORTED_FILES,
+    }
+}
 
 /// Stride of the trailing skip-offset table appended to blocks with more than
 /// `SKIP_STRIDE` leaves. Keeping checkpoints out of smaller blocks adds zero

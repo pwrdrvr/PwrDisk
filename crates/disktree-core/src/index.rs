@@ -782,6 +782,61 @@ fn remap_map<V>(map: &mut FxHashMap<u32, V>, target: &[u32], reached: u32) {
 }
 
 impl Store {
+    /// Commit the parallel pass's sibling permutations before placing leaf
+    /// blocks. Workers recorded both repacks and overflows under the old IDs.
+    fn apply_child_order(
+        &mut self,
+        perms: Mutex<Vec<(u32, Vec<usize>)>>,
+        updates: Mutex<Vec<(u32, Vec<u8>)>>,
+    ) -> FxHashMap<u32, u32> {
+        let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
+        let moved = build_perm_map(&perms);
+        if !moved.is_empty() {
+            remap_sparse(&mut self.dir_allocs, &moved);
+            remap_sparse(&mut self.large_files, &moved);
+            remap_sparse(&mut self.large_dirs, &moved);
+            remap_sparse(&mut self.large_modified, &moved);
+            remap_sparse(&mut self.wide_dirs, &moved);
+            remap_sparse(&mut self.wide_leaves, &moved);
+            self.dir_sharings.remap_perms(&perms, &moved);
+        }
+        let repacked =
+            updates.into_inner().unwrap_or_else(PoisonError::into_inner);
+        for (dir_idx, bytes) in repacked {
+            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
+            self.replace_leaf_block(dir_idx, &bytes);
+        }
+        moved
+    }
+
+    fn replace_leaf_block(&mut self, dir_idx: u32, bytes: &[u8]) {
+        let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
+        slot.leaf_loc = self.leaves.replace(slot.leaf_loc, bytes);
+    }
+
+    fn repack_leaves(
+        &mut self,
+        dir_idx: u32,
+        leaves: &[(OwnedName, Facts, Extra)],
+        sorted_flags: u8,
+    ) {
+        let slot = &self.dirs[dir_idx as usize];
+        let records = leaves.iter().map(|(name, facts, extra)| LeafRecord {
+            name: name.as_encoded(),
+            facts: *facts,
+            extra: *extra,
+        });
+        let mut bytes =
+            Vec::with_capacity(self.leaves.get(slot.leaf_loc).len());
+        encode_block_iter(
+            records,
+            slot.parent_class(),
+            sorted_flags,
+            &mut bytes,
+        );
+        self.replace_leaf_block(dir_idx, &bytes);
+    }
+
     fn index(len: usize) -> u32 {
         u32::try_from(len).expect("fewer than four billion directories")
     }
@@ -932,18 +987,7 @@ impl Store {
                         rec.extra,
                     ));
                 }
-                let recs: Vec<LeafRecord<'_>> = decoded
-                    .iter()
-                    .map(|(name, facts, extra)| LeafRecord {
-                        name: name.as_encoded(),
-                        facts: *facts,
-                        extra: *extra,
-                    })
-                    .collect();
-                let mut buf = Vec::with_capacity(raw.len());
-                encode_block(&recs, new_parent, sorted_flags, &mut buf);
-                let new_loc = self.leaves.replace(slot_copy.leaf_loc, &buf);
-                self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
+                self.repack_leaves(dir_idx, &decoded, sorted_flags);
             }
         }
     }
@@ -1128,18 +1172,7 @@ impl Store {
                 Extra::new(Extra::SHARING, self.both.len() - 1)
             }
         };
-        let recs: Vec<LeafRecord<'_>> = decoded
-            .iter()
-            .map(|(name, facts, extra)| LeafRecord {
-                name: name.as_encoded(),
-                facts: *facts,
-                extra: *extra,
-            })
-            .collect();
-        let mut buf = Vec::new();
-        encode_block(&recs, parent, sorted_flags, &mut buf);
-        let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
-        self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
+        self.repack_leaves(dir_idx, &decoded, sorted_flags);
     }
 
     /// Clear stored sharing from multiple leaves in one directory in a single
@@ -1197,18 +1230,7 @@ impl Store {
         if !changed {
             return;
         }
-        let recs: Vec<LeafRecord<'_>> = decoded
-            .iter()
-            .map(|(name, facts, extra)| LeafRecord {
-                name: name.as_encoded(),
-                facts: *facts,
-                extra: *extra,
-            })
-            .collect();
-        let mut buf = Vec::with_capacity(old_block.len());
-        encode_block(&recs, parent, sorted_flags, &mut buf);
-        let new_loc = self.leaves.replace(slot.leaf_loc, &buf);
-        self.dirs.make_mut_slice()[dir_idx as usize].leaf_loc = new_loc;
+        self.repack_leaves(dir_idx, &decoded, sorted_flags);
     }
 
     /// Reorder `self.dirs` in place so every subtree's directories are one
@@ -1601,10 +1623,7 @@ impl<'t> Children<'t> {
                     .order
                     .metric()
                     .expect("ordered merge has metric");
-                let needed_flag = match metric {
-                    Metric::Bytes => BLOCK_SORTED_BYTES,
-                    Metric::Files => BLOCK_SORTED_FILES,
-                };
+                let needed_flag = leaves::sorted_flag(metric);
                 let slot = &self.store.dirs[self.dir_idx as usize];
                 let flags =
                     BlockHeader::parse(self.store.leaves.get(slot.leaf_loc))
@@ -2121,20 +2140,7 @@ impl<'t> NodeMut<'t> {
                 ));
             }
             decoded[target as usize].1 = facts;
-            let recs: Vec<LeafRecord<'_>> = decoded
-                .iter()
-                .map(|(name, facts, extra)| LeafRecord {
-                    name: name.as_encoded(),
-                    facts: *facts,
-                    extra: *extra,
-                })
-                .collect();
-            let mut buf = Vec::new();
-            encode_block(&recs, parent, 0, &mut buf);
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
+            self.store.repack_leaves(dir_idx, &decoded, 0);
         }
     }
 
@@ -3570,10 +3576,7 @@ impl Tree {
             return;
         }
 
-        let sorted_flag = match metric {
-            Metric::Bytes => BLOCK_SORTED_BYTES,
-            Metric::Files => BLOCK_SORTED_FILES,
-        };
+        let sorted_flag = leaves::sorted_flag(metric);
         let updates: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
         let overflows: Mutex<DirOverflows> = Mutex::default();
         let perms: Mutex<Vec<(u32, Vec<usize>)>> = Mutex::default();
@@ -3617,26 +3620,7 @@ impl Tree {
         }
 
         // Apply any repacked leaf blocks, sibling permutations, and overflows.
-        let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let moved = build_perm_map(&perms);
-        if !moved.is_empty() {
-            remap_sparse(&mut self.store.dir_allocs, &moved);
-            remap_sparse(&mut self.store.large_files, &moved);
-            remap_sparse(&mut self.store.large_dirs, &moved);
-            remap_sparse(&mut self.store.large_modified, &moved);
-            remap_sparse(&mut self.store.wide_dirs, &moved);
-            remap_sparse(&mut self.store.wide_leaves, &moved);
-            self.store.dir_sharings.remap_perms(&perms, &moved);
-        }
-        let repacked =
-            updates.into_inner().unwrap_or_else(PoisonError::into_inner);
-        for (dir_idx, bytes) in repacked {
-            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
-        }
+        let moved = self.store.apply_child_order(perms, updates);
         let ov = overflows
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
@@ -3680,10 +3664,7 @@ impl Tree {
             self.store.custom_order.clear();
             return;
         }
-        let sorted_flag = match metric {
-            Metric::Bytes => BLOCK_SORTED_BYTES,
-            Metric::Files => BLOCK_SORTED_FILES,
-        };
+        let sorted_flag = leaves::sorted_flag(metric);
         let updates: Mutex<Vec<(u32, Vec<u8>)>> = Mutex::default();
         let perms: Mutex<Vec<(u32, Vec<usize>)>> = Mutex::default();
         {
@@ -3719,26 +3700,7 @@ impl Tree {
                 .expect("a tree has a root");
             reorder_dir(root, 0, region, 1, 0, &ctx);
         }
-        let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let moved = build_perm_map(&perms);
-        if !moved.is_empty() {
-            remap_sparse(&mut self.store.dir_allocs, &moved);
-            remap_sparse(&mut self.store.large_files, &moved);
-            remap_sparse(&mut self.store.large_dirs, &moved);
-            remap_sparse(&mut self.store.large_modified, &moved);
-            remap_sparse(&mut self.store.wide_dirs, &moved);
-            remap_sparse(&mut self.store.wide_leaves, &moved);
-            self.store.dir_sharings.remap_perms(&perms, &moved);
-        }
-        let repacked =
-            updates.into_inner().unwrap_or_else(PoisonError::into_inner);
-        for (dir_idx, bytes) in repacked {
-            let dir_idx = moved.get(&dir_idx).copied().unwrap_or(dir_idx);
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
-        }
+        self.store.apply_child_order(perms, updates);
         self.store.order = ChildOrder::for_metric(metric);
         self.store.custom_order.clear();
     }
@@ -3871,10 +3833,7 @@ impl Tree {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         for (dir_idx, bytes) in repacked {
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
+            self.store.replace_leaf_block(dir_idx, &bytes);
         }
 
         // Bottom-up reclaim guard: clear a directory's reclaim when any child
@@ -3907,10 +3866,7 @@ impl Tree {
             .into_inner()
             .unwrap_or_else(PoisonError::into_inner);
         for (dir_idx, bytes) in clear_repacks {
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &bytes);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
+            self.store.replace_leaf_block(dir_idx, &bytes);
         }
     }
 
@@ -3962,86 +3918,13 @@ impl Tree {
                 ));
             }
         }
-        // Build `Block` in the directory's current visible child order.
-        let order_positions: Vec<ChildPos> =
-            self.current_child_positions(dir_idx, dlen, llen, &decoded_leaves);
         let mut dir_facts = self.store.dir_facts(dir_idx);
-        let (new_positions, dir_updates, leaf_updates) = {
-            let mut items: Vec<BlockItem> = order_positions
-                .iter()
-                .map(|&pos| match pos {
-                    ChildPos::Dir(i) => {
-                        let cid = slot.first_dir + i;
-                        BlockItem {
-                            pos,
-                            facts: self.store.dir_facts(cid),
-                            name: self.store.dir_name(cid).into(),
-                            dirty: false,
-                        }
-                    }
-                    ChildPos::Leaf(i) => {
-                        let (ref name, facts, _) = decoded_leaves[i as usize];
-                        BlockItem {
-                            pos,
-                            facts,
-                            name: name.as_str(&self.store.names).into(),
-                            dirty: false,
-                        }
-                    }
-                })
-                .collect();
-            let mut order_changed = false;
-            directory(
-                &mut dir_facts,
-                Block {
-                    items: &mut items,
-                    order_changed: &mut order_changed,
-                },
-            );
-            let new_positions: Option<Vec<ChildPos>> =
-                order_changed.then(|| items.iter().map(|it| it.pos).collect());
-            let mut dir_updates: Vec<(u32, Facts)> = Vec::new();
-            let mut leaf_updates: Vec<(usize, Facts)> = Vec::new();
-            for item in items {
-                if item.dirty {
-                    match item.pos {
-                        ChildPos::Dir(i) => {
-                            dir_updates.push((slot.first_dir + i, item.facts));
-                        }
-                        ChildPos::Leaf(i) => {
-                            leaf_updates.push((i as usize, item.facts));
-                        }
-                    }
-                }
-            }
-            (new_positions, dir_updates, leaf_updates)
-        };
-        for (idx, facts) in leaf_updates {
-            decoded_leaves[idx].1 = facts;
-        }
-        for (cid, facts) in dir_updates {
-            self.store.write_dir_facts(cid, facts);
-        }
+        self.visit_child_block(dir_idx, dlen, &mut decoded_leaves, |block| {
+            directory(&mut dir_facts, block);
+        });
         self.store.write_dir_facts(dir_idx, dir_facts);
         if llen > 0 {
-            let parent = self.store.dirs[dir_idx as usize].parent_class();
-            let recs: Vec<LeafRecord<'_>> = decoded_leaves
-                .iter()
-                .map(|(name, facts, extra)| LeafRecord {
-                    name: name.as_encoded(),
-                    facts: *facts,
-                    extra: *extra,
-                })
-                .collect();
-            let mut buf = Vec::new();
-            encode_block(&recs, parent, 0, &mut buf);
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
-        }
-        if let Some(pos) = new_positions {
-            self.store.custom_order.insert(dir_idx, pos);
+            self.store.repack_leaves(dir_idx, &decoded_leaves, 0);
         }
     }
 
@@ -4176,82 +4059,73 @@ impl Tree {
                 ));
             }
         }
-        let order_positions =
-            self.current_child_positions(dir_idx, dlen, llen, &decoded_leaves);
-        let (new_positions, dir_updates, leaf_updates) = {
-            let mut items: Vec<BlockItem> = order_positions
-                .iter()
-                .map(|&pos| match pos {
-                    ChildPos::Dir(i) => {
-                        let cid = slot.first_dir + i;
-                        BlockItem {
-                            pos,
-                            facts: self.store.dir_facts(cid),
-                            name: self.store.dir_name(cid).into(),
-                            dirty: false,
-                        }
-                    }
-                    ChildPos::Leaf(i) => {
-                        let (ref name, facts, _) = decoded_leaves[i as usize];
-                        BlockItem {
-                            pos,
-                            facts,
-                            name: name.as_str(&self.store.names).into(),
-                            dirty: false,
-                        }
-                    }
-                })
-                .collect();
-            let mut order_changed = false;
-            visit(Block {
-                items: &mut items,
-                order_changed: &mut order_changed,
-            });
-            let new_positions: Option<Vec<ChildPos>> =
-                order_changed.then(|| items.iter().map(|it| it.pos).collect());
-            let mut dir_updates = Vec::new();
-            let mut leaf_updates = Vec::new();
-            for item in items {
-                if item.dirty {
-                    match item.pos {
-                        ChildPos::Dir(i) => {
-                            dir_updates.push((slot.first_dir + i, item.facts));
-                        }
-                        ChildPos::Leaf(i) => {
-                            leaf_updates.push((i as usize, item.facts));
-                        }
+        if self.visit_child_block(dir_idx, dlen, &mut decoded_leaves, visit) {
+            self.store.repack_leaves(dir_idx, &decoded_leaves, 0);
+        }
+    }
+
+    /// Visit children in visible order, then write edits to their original
+    /// positions. Returns whether the caller needs to repack edited leaves.
+    fn visit_child_block(
+        &mut self,
+        dir_idx: u32,
+        dlen: u32,
+        decoded_leaves: &mut [(OwnedName, Facts, Extra)],
+        visit: impl FnOnce(Block<'_>),
+    ) -> bool {
+        let slot = self.store.dirs[dir_idx as usize];
+        let order_positions = self.current_child_positions(
+            dir_idx,
+            dlen,
+            decoded_leaves.len() as u32,
+            decoded_leaves,
+        );
+        let mut items: Vec<BlockItem> = order_positions
+            .into_iter()
+            .map(|pos| match pos {
+                ChildPos::Dir(i) => {
+                    let cid = slot.first_dir + i;
+                    BlockItem {
+                        pos,
+                        facts: self.store.dir_facts(cid),
+                        name: self.store.dir_name(cid).into(),
+                        dirty: false,
                     }
                 }
+                ChildPos::Leaf(i) => {
+                    let (ref name, facts, _) = decoded_leaves[i as usize];
+                    BlockItem {
+                        pos,
+                        facts,
+                        name: name.as_str(&self.store.names).into(),
+                        dirty: false,
+                    }
+                }
+            })
+            .collect();
+        let mut order_changed = false;
+        visit(Block {
+            items: &mut items,
+            order_changed: &mut order_changed,
+        });
+        if order_changed {
+            self.store
+                .custom_order
+                .insert(dir_idx, items.iter().map(|item| item.pos).collect());
+        }
+        let mut leaf_dirty = false;
+        for item in items.into_iter().filter(|item| item.dirty) {
+            match item.pos {
+                ChildPos::Dir(i) => {
+                    self.store.write_dir_facts(slot.first_dir + i, item.facts);
+                }
+                ChildPos::Leaf(i) => {
+                    decoded_leaves[i as usize].1 = item.facts;
+                    leaf_dirty = true;
+                }
             }
-            (new_positions, dir_updates, leaf_updates)
-        };
-        let any_leaf_dirty = !leaf_updates.is_empty();
-        for (idx, facts) in leaf_updates {
-            decoded_leaves[idx].1 = facts;
         }
-        for (cid, facts) in dir_updates {
-            self.store.write_dir_facts(cid, facts);
-        }
-        if any_leaf_dirty && llen > 0 {
-            let parent = self.store.dirs[dir_idx as usize].parent_class();
-            let recs: Vec<LeafRecord<'_>> = decoded_leaves
-                .iter()
-                .map(|(name, facts, extra)| LeafRecord {
-                    name: name.as_encoded(),
-                    facts: *facts,
-                    extra: *extra,
-                })
-                .collect();
-            let mut buf = Vec::new();
-            encode_block(&recs, parent, 0, &mut buf);
-            let old_loc = self.store.dirs[dir_idx as usize].leaf_loc;
-            let new_loc = self.store.leaves.replace(old_loc, &buf);
-            self.store.dirs.make_mut_slice()[dir_idx as usize].leaf_loc =
-                new_loc;
-        }
-        if let Some(pos) = new_positions {
-            self.store.custom_order.insert(dir_idx, pos);
-        }
+        leaf_dirty
     }
 
     /// Records in each side table, for measuring what they cost.
@@ -5559,6 +5433,38 @@ mod tests {
     }
 
     #[test]
+    fn sorting_a_visitor_block_keeps_edits_with_the_named_children() {
+        let mut root = Draft::directory("root");
+        root.children = vec![
+            Draft::entry("c", NodeKind::File, 30),
+            Draft::directory("b"),
+            Draft::entry("a", NodeKind::File, 10),
+        ];
+        let edit = |mut block: Block<'_>| {
+            if !block.is_empty() {
+                block.sort_by(|left, right| left.name.cmp(right.name));
+                block.facts_mut(0).modified = 11;
+                block.facts_mut(1).modified = 22;
+            }
+        };
+        for bottom_up in [true, false] {
+            let mut tree = Tree::from(&root);
+            if bottom_up {
+                tree.par_bottom_up(|_| {}, |_, block| edit(block));
+            } else {
+                tree.par_top_down(|_, block| edit(block), |_, _| {});
+            }
+            let children: Vec<_> = tree
+                .root()
+                .children()
+                .iter()
+                .map(|node| (node.name(), node.modified))
+                .collect();
+            assert_eq!(children, [("a", 11), ("b", 22), ("c", 0)]);
+        }
+    }
+
+    #[test]
     fn top_down_writes_every_node_once_from_its_parent() {
         fn draft(name: &str, depth: usize) -> Draft {
             let mut node = Draft::directory(name);
@@ -5691,6 +5597,7 @@ mod tests {
         assert_eq!(node.category, draft.category);
         assert_eq!(node.reclaim, draft.reclaim);
         assert_eq!(node.inode, draft.inode);
+        assert_eq!(node.allocation(), draft.allocation.as_deref().copied());
         assert_eq!(node.children().len(), draft.children.len());
         // Verify both forward and reverse iteration match the oracle.
         let forward: Vec<_> = node.children().iter().collect();
@@ -5748,18 +5655,30 @@ mod tests {
                 (
                     name,
                     any::<bool>(),
+                    any::<Option<u32>>(),
                     prop::collection::vec(arb_draft(depth - 1), 0..6),
                 )
-                    .prop_map(|(n, err, children)| {
-                        let mut d = Draft::directory(n);
-                        d.unread = Unread::own(err);
-                        let mut seen = rustc_hash::FxHashSet::default();
-                        d.children = children
-                            .into_iter()
-                            .filter(|c| seen.insert(c.name.clone()))
-                            .collect();
-                        d
-                    })
+                    .prop_map(
+                        |(n, err, identity, children)| {
+                            let mut d = Draft::directory(n);
+                            d.allocation = identity.map(|id| {
+                                Box::new(Allocation {
+                                    bytes: 4096,
+                                    identity: Some((1, u64::from(id))),
+                                    links: 2,
+                                    followed: false,
+                                    clone: None,
+                                })
+                            });
+                            d.unread = Unread::own(err);
+                            let mut seen = rustc_hash::FxHashSet::default();
+                            d.children = children
+                                .into_iter()
+                                .filter(|c| seen.insert(c.name.clone()))
+                                .collect();
+                            d
+                        }
+                    )
             ]
             .boxed()
         }
