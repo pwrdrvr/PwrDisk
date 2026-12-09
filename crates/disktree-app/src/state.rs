@@ -1450,6 +1450,7 @@ impl Disktree {
             path: self.root_path.clone(),
             tree,
         };
+        self.raw_inspection = None;
         self.scan = Some(ScanHandle::spawn_with(
             above,
             self.options.clone(),
@@ -2378,6 +2379,7 @@ impl Disktree {
         // space after it: one `statvfs`.
         self.report_started =
             Some(crate::scan_report::Started::now(&self.root_path));
+        self.raw_inspection = None;
         self.scan = Some(ScanHandle::spawn(
             self.root_path.clone(),
             self.options.clone(),
@@ -3651,6 +3653,7 @@ impl Disktree {
         }
         let path = target.path.clone();
         let style = self.path_style();
+        self.raw_inspection = None;
         if self.marks.toggle(target, self.path_style()) {
             // The person's own mark now, whoever marked it before.
             self.agent_marked.remove(&path);
@@ -3701,6 +3704,7 @@ impl Disktree {
     }
 
     pub fn unmark(&mut self, path: &Path, cx: &mut Context<'_, Self>) {
+        self.raw_inspection = None;
         self.marks.remove(path, self.path_style());
         cx.notify();
     }
@@ -3713,6 +3717,7 @@ impl Disktree {
         }
         let taken = self.marks.items().to_vec();
         let count = taken.len();
+        self.raw_inspection = None;
         self.marks.clear();
         self.unmarked = Some(taken);
         // Export and Unmark all are disabled now; neither may keep focus.
@@ -3754,6 +3759,9 @@ impl Disktree {
             self.marks.toggle(target, style);
             self.marks.absorb(&path, style);
             restored += 1;
+        }
+        if restored > 0 {
+            self.raw_inspection = None;
         }
         self.say(
             if restored == 0 {
@@ -4828,6 +4836,7 @@ impl Disktree {
             before: before.map(|space| space.available),
             started: std::time::SystemTime::now(),
         });
+        self.raw_inspection = None;
         self.run_epoch += 1;
         let epoch = self.run_epoch;
         self.run_list =

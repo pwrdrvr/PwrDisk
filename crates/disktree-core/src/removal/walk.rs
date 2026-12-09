@@ -1,14 +1,21 @@
 //! Read-only removal preflight using the remover's directory boundaries.
 
+#[cfg(unix)]
 use std::ffi::{CStr, CString, OsStr};
+#[cfg(unix)]
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt as _;
+#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::sync::{Arc, OnceLock};
 
+#[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Stat, statat};
 
+#[cfg(unix)]
 use super::{Volume, open_dir};
 
 /// Entries batched before updating the shared selection budget, avoiding
@@ -18,6 +25,30 @@ const BUDGET_BATCH: usize = 256;
 
 const BOUND_ERROR: &str =
     "Raw removal inspection exceeded its bound; inspect a smaller selection";
+
+/// Why a bounded preflight walk stopped before finishing a target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WalkError {
+    /// The caller's visitor stopped the walk (e.g. a cleanable cache found).
+    Visitor(String),
+    /// A filesystem, permission, or mount-boundary error prevented inspection.
+    Io(String),
+    /// The shared selection entry budget was exhausted.
+    Bound(String),
+    /// The caller cancelled the inspection.
+    Cancelled,
+}
+
+impl WalkError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Visitor(message)
+            | Self::Io(message)
+            | Self::Bound(message) => message,
+            Self::Cancelled => "Cache inspection was cancelled".into(),
+        }
+    }
+}
 
 /// Per-invocation operation counters for deterministic performance tests.
 /// Isolated per call so concurrent tests never pollute one another and every
@@ -29,6 +60,7 @@ pub struct WalkMetrics {
     entry_stats: AtomicUsize,
     shape_stats: AtomicUsize,
     entries_read: AtomicUsize,
+    ancestor_reads: AtomicUsize,
     open_dirs: AtomicUsize,
     peak_open_dirs: AtomicUsize,
 }
@@ -41,6 +73,7 @@ impl WalkMetrics {
             entry_stats: AtomicUsize::new(0),
             shape_stats: AtomicUsize::new(0),
             entries_read: AtomicUsize::new(0),
+            ancestor_reads: AtomicUsize::new(0),
             open_dirs: AtomicUsize::new(0),
             peak_open_dirs: AtomicUsize::new(0),
         }
@@ -62,11 +95,17 @@ impl WalkMetrics {
         self.entries_read.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_ancestor_read(&self) {
+        self.ancestor_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(unix)]
     pub fn record_open_dir(&self) {
         let open = self.open_dirs.fetch_add(1, Ordering::Relaxed) + 1;
         self.peak_open_dirs.fetch_max(open, Ordering::Relaxed);
     }
 
+    #[cfg(unix)]
     pub fn record_close_dir(&self) {
         self.open_dirs.fetch_sub(1, Ordering::Relaxed);
     }
@@ -87,10 +126,16 @@ impl WalkMetrics {
         self.entries_read.load(Ordering::Relaxed)
     }
 
+    pub fn ancestor_reads(&self) -> usize {
+        self.ancestor_reads.load(Ordering::Relaxed)
+    }
+
+    #[cfg(unix)]
     pub fn open_dirs(&self) -> usize {
         self.open_dirs.load(Ordering::Relaxed)
     }
 
+    #[cfg(unix)]
     pub fn peak_open_dirs(&self) -> usize {
         self.peak_open_dirs.load(Ordering::Relaxed)
     }
@@ -118,18 +163,24 @@ impl WalkMetrics {
 
     pub const fn record_entry_read(&self) {}
 
+    pub const fn record_ancestor_read(&self) {}
+
+    #[cfg(unix)]
     pub const fn record_open_dir(&self) {}
 
+    #[cfg(unix)]
     pub const fn record_close_dir(&self) {}
 }
 
 /// An open directory descriptor counted against [`WalkMetrics`] until closed
 /// or transferred into a [`TrackedDir`] stream.
+#[cfg(unix)]
 struct DirFd<'m> {
     fd: Option<OwnedFd>,
     metrics: &'m WalkMetrics,
 }
 
+#[cfg(unix)]
 impl<'m> DirFd<'m> {
     fn open(
         parent: impl std::os::fd::AsFd,
@@ -181,6 +232,7 @@ impl<'m> DirFd<'m> {
     }
 }
 
+#[cfg(unix)]
 impl Drop for DirFd<'_> {
     fn drop(&mut self) {
         if self.fd.is_some() {
@@ -189,11 +241,13 @@ impl Drop for DirFd<'_> {
     }
 }
 
+#[cfg(unix)]
 struct TrackedDir<'m> {
     dir: Dir,
     metrics: &'m WalkMetrics,
 }
 
+#[cfg(unix)]
 impl Drop for TrackedDir<'_> {
     fn drop(&mut self) {
         self.metrics.record_close_dir();
@@ -204,35 +258,58 @@ impl Drop for TrackedDir<'_> {
 ///
 /// `visited` is shared across all planned marks in a selection; `stop` cancels
 /// only sibling workers of the current target so Review can still inspect
-/// subsequent marks after one mark is refused for holding a cache.
+/// subsequent marks after one mark is refused for holding a cache. An optional
+/// `external_cancel` flag lets the UI abort an abandoned inspection across all
+/// workers and marks.
 #[derive(Debug)]
 pub struct Budget<'a> {
     visited: &'a AtomicUsize,
     maximum: usize,
     stop: AtomicBool,
+    external_cancel: Option<&'a AtomicBool>,
 }
 
 impl<'a> Budget<'a> {
+    #[cfg(test)]
     pub const fn new(visited: &'a AtomicUsize, maximum: usize) -> Self {
         Self {
             visited,
             maximum,
             stop: AtomicBool::new(false),
+            external_cancel: None,
         }
     }
 
-    fn stopped(&self) -> bool {
-        self.stop.load(Ordering::Relaxed)
+    pub const fn with_cancel(
+        visited: &'a AtomicUsize,
+        maximum: usize,
+        cancel: &'a AtomicBool,
+    ) -> Self {
+        Self {
+            visited,
+            maximum,
+            stop: AtomicBool::new(false),
+            external_cancel: Some(cancel),
+        }
     }
 
-    fn cancel(&self) {
+    pub fn externally_cancelled(&self) -> bool {
+        self.external_cancel
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+    }
+
+    pub fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed) || self.externally_cancelled()
+    }
+
+    pub fn cancel(&self) {
         self.stop.store(true, Ordering::Relaxed);
     }
 
     /// Batch size for the next listing chunk: `BUDGET_BATCH` when plenty of
     /// budget remains, shrinking to `remaining + 1` near the cap so wide
     /// directories stop reading right when the bound is crossed.
-    fn batch_limit(&self) -> usize {
+    pub fn batch_limit(&self) -> usize {
         let seen = self.visited.load(Ordering::Relaxed);
         self.maximum
             .saturating_sub(seen)
@@ -240,20 +317,24 @@ impl<'a> Budget<'a> {
             .min(BUDGET_BATCH)
     }
 
-    fn claim(&self, count: usize) -> Result<(), String> {
-        if count == 0 || self.stopped() {
+    pub fn claim(&self, count: usize) -> Result<(), WalkError> {
+        if self.externally_cancelled() {
+            return Err(WalkError::Cancelled);
+        }
+        if count == 0 || self.stop.load(Ordering::Relaxed) {
             return Ok(());
         }
         let previous = self.visited.fetch_add(count, Ordering::Relaxed);
         if previous.saturating_add(count) > self.maximum {
             self.cancel();
-            return Err(BOUND_ERROR.into());
+            return Err(WalkError::Bound(BOUND_ERROR.into()));
         }
         Ok(())
     }
 }
 
 /// Single-pass directory observer driven by [`inspect`].
+#[cfg(unix)]
 pub trait Visitor: Sync {
     type DirState;
 
@@ -280,6 +361,7 @@ pub trait Visitor: Sync {
     ) -> Result<(), String>;
 }
 
+#[cfg(unix)]
 fn entry_stat(
     parent: impl std::os::fd::AsFd,
     name: impl rustix::path::Arg,
@@ -289,32 +371,37 @@ fn entry_stat(
     statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
 }
 
+#[cfg(unix)]
 fn open_child<'m>(
     parent: BorrowedFd<'_>,
     name: &CStr,
     child_path: &Path,
     top: &Volume,
     metrics: &'m WalkMetrics,
-) -> Result<DirFd<'m>, String> {
+) -> Result<DirFd<'m>, WalkError> {
     let dir = DirFd::open(parent, name, metrics).map_err(|error| {
-        format!("Cannot open {}: {error}", child_path.display())
+        WalkError::Io(format!("Cannot open {}: {error}", child_path.display()))
     })?;
     let volume = Volume::of(dir.owned()).map_err(|error| {
-        format!("Cannot inspect {}: {error}", child_path.display())
+        WalkError::Io(format!(
+            "Cannot inspect {}: {error}",
+            child_path.display()
+        ))
     })?;
     if !top.contains(&volume) {
-        return Err(format!(
+        return Err(WalkError::Io(format!(
             "Cannot inspect {}: another filesystem is mounted there",
             child_path.display()
-        ));
+        )));
     }
     Ok(dir)
 }
 
+#[cfg(unix)]
 fn record_error(
     budget: &Budget<'_>,
-    first_error: &OnceLock<String>,
-    error: String,
+    first_error: &OnceLock<WalkError>,
+    error: WalkError,
 ) {
     let _ = first_error.set(error);
     budget.cancel();
@@ -329,36 +416,43 @@ fn record_error(
 /// `rayon::scope` with one shared `Arc<DirFd>` parent descriptor so neither
 /// worker call stacks nor open descriptors grow with directory width or
 /// branching depth.
+#[cfg(unix)]
 pub fn inspect<V: Visitor>(
     path: &Path,
     budget: &Budget<'_>,
     visitor: &V,
     metrics: &WalkMetrics,
-) -> Result<(), String> {
+) -> Result<(), WalkError> {
     crate::scan::walk_pool()
         .install(|| inspect_in_current_pool(path, budget, visitor, metrics))
 }
 
 /// Same traversal as [`inspect`], using whichever Rayon pool the caller is
 /// installed on (for deterministic single-worker and differential tests).
+#[cfg(unix)]
 pub fn inspect_in_current_pool<V: Visitor>(
     path: &Path,
     budget: &Budget<'_>,
     visitor: &V,
     metrics: &WalkMetrics,
-) -> Result<(), String> {
+) -> Result<(), WalkError> {
+    if budget.externally_cancelled() {
+        return Err(WalkError::Cancelled);
+    }
     if budget.stopped() {
         return Ok(());
     }
-    let failure = |error| format!("Cannot inspect {}: {error}", path.display());
+    let failure = |error| {
+        WalkError::Io(format!("Cannot inspect {}: {error}", path.display()))
+    };
     let stat = entry_stat(CWD, path, metrics).map_err(failure)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         budget.claim(1)?;
-        return visitor.visit_non_dir(path);
+        return visitor.visit_non_dir(path).map_err(WalkError::Visitor);
     }
     let dir = DirFd::open(CWD, path, metrics).map_err(failure)?;
     let top = Volume::of(dir.owned()).map_err(|error| {
-        format!("Cannot inspect {}: {error}", path.display())
+        WalkError::Io(format!("Cannot inspect {}: {error}", path.display()))
     })?;
     budget.claim(1)?;
     let first_error = OnceLock::new();
@@ -377,9 +471,13 @@ pub fn inspect_in_current_pool<V: Visitor>(
     if let Some(error) = first_error.into_inner() {
         return Err(error);
     }
+    if budget.externally_cancelled() {
+        return Err(WalkError::Cancelled);
+    }
     Ok(())
 }
 
+#[cfg(unix)]
 #[allow(
     clippy::too_many_arguments,
     reason = "Scoped worker references stay flat instead of boxing a context"
@@ -392,7 +490,7 @@ fn walk_dir<'scope, V: Visitor>(
     budget: &'scope Budget<'scope>,
     visitor: &'scope V,
     metrics: &'scope WalkMetrics,
-    first_error: &'scope OnceLock<String>,
+    first_error: &'scope OnceLock<WalkError>,
 ) {
     loop {
         if budget.stopped() {
@@ -401,7 +499,7 @@ fn walk_dir<'scope, V: Visitor>(
         let mut state = match visitor.enter_dir(&current) {
             Ok(state) => state,
             Err(error) => {
-                record_error(budget, first_error, error);
+                record_error(budget, first_error, WalkError::Visitor(error));
                 return;
             }
         };
@@ -411,7 +509,10 @@ fn walk_dir<'scope, V: Visitor>(
                 record_error(
                     budget,
                     first_error,
-                    format!("Cannot list {}: {error}", current.display()),
+                    WalkError::Io(format!(
+                        "Cannot list {}: {error}",
+                        current.display()
+                    )),
                 );
                 return;
             }
@@ -419,7 +520,7 @@ fn walk_dir<'scope, V: Visitor>(
         let mut subdirs: Vec<CString> = Vec::new();
         let mut pending_entries = 0_usize;
         let mut flush_at = budget.batch_limit();
-        let mut bound_error: Option<String> = None;
+        let mut bound_error: Option<WalkError> = None;
 
         while let Some(entry) = listing.dir.next() {
             if budget.stopped() {
@@ -431,7 +532,10 @@ fn walk_dir<'scope, V: Visitor>(
                     record_error(
                         budget,
                         first_error,
-                        format!("Cannot list {}: {error}", current.display()),
+                        WalkError::Io(format!(
+                            "Cannot list {}: {error}",
+                            current.display()
+                        )),
                     );
                     return;
                 }
@@ -449,10 +553,10 @@ fn walk_dir<'scope, V: Visitor>(
                         record_error(
                             budget,
                             first_error,
-                            format!(
+                            WalkError::Io(format!(
                                 "Cannot inspect {}: {error}",
                                 current.display()
-                            ),
+                            )),
                         );
                         return;
                     }
@@ -465,10 +569,10 @@ fn walk_dir<'scope, V: Visitor>(
                         record_error(
                             budget,
                             first_error,
-                            format!(
+                            WalkError::Io(format!(
                                 "Cannot inspect {}: {error}",
                                 entry_path.display()
-                            ),
+                            )),
                         );
                         return;
                     }
@@ -502,7 +606,10 @@ fn walk_dir<'scope, V: Visitor>(
                 record_error(
                     budget,
                     first_error,
-                    format!("Cannot inspect {}: {error}", current.display()),
+                    WalkError::Io(format!(
+                        "Cannot inspect {}: {error}",
+                        current.display()
+                    )),
                 );
                 return;
             }
@@ -512,7 +619,7 @@ fn walk_dir<'scope, V: Visitor>(
         // entries than the selection bound.
         if let Err(error) = visitor.finish_dir(&current, dir_fd, state, metrics)
         {
-            record_error(budget, first_error, error);
+            record_error(budget, first_error, WalkError::Visitor(error));
             return;
         }
         if let Some(error) = bound_error {
@@ -563,10 +670,10 @@ fn walk_dir<'scope, V: Visitor>(
                         record_error(
                             budget,
                             first_error,
-                            format!(
+                            WalkError::Io(format!(
                                 "Cannot inspect {}: {error}",
                                 current.display()
-                            ),
+                            )),
                         );
                         return;
                     }
@@ -574,6 +681,9 @@ fn walk_dir<'scope, V: Visitor>(
                 drop(listing);
                 let parent_path = Arc::new(current);
                 for child_name in subdirs {
+                    if budget.stopped() {
+                        break;
+                    }
                     let parent_fd = Arc::clone(&parent_fd);
                     let parent_path = Arc::clone(&parent_path);
                     scope.spawn(move |scope| {
@@ -615,7 +725,7 @@ fn walk_dir<'scope, V: Visitor>(
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::sync::{Condvar, Mutex};
@@ -637,7 +747,7 @@ mod tests {
     }
 
     impl Recorder {
-        fn new() -> Self {
+        const fn new() -> Self {
             Self {
                 found: Mutex::new(BTreeMap::new()),
             }
@@ -714,7 +824,10 @@ mod tests {
         let metrics = WalkMetrics::default();
         let reason = inspect(&root, &budget, &recorder, &metrics)
             .expect_err("foreign volume");
-        assert!(reason.contains("another filesystem"), "{reason}");
+        assert!(
+            matches!(&reason, WalkError::Io(message) if message.contains("another filesystem")),
+            "{reason:?}"
+        );
         assert_eq!(metrics.open_dirs(), 0);
         let seen = recorder.into_map();
         assert!(!seen.keys().any(|path| path.starts_with(&mounted)));
@@ -782,7 +895,10 @@ mod tests {
                 inspect_in_current_pool(&root, &budget, &visitor, &metrics)
             })
             .expect_err("inspection missed the renamed directory");
-        assert!(error.contains("Cannot open"), "{error}");
+        assert!(
+            matches!(&error, WalkError::Io(message) if message.contains("Cannot open")),
+            "{error:?}"
+        );
         assert_eq!(metrics.open_dirs(), 0);
         assert!(root.join("new/payload").is_file());
     }
@@ -1027,8 +1143,8 @@ mod tests {
                     })
                     .expect_err("must refuse past bound");
                 assert!(
-                    error.contains("exceeded its bound"),
-                    "subdirs={subdirs}, maximum={maximum}: {error}"
+                    matches!(&error, WalkError::Bound(message) if message.contains("exceeded its bound")),
+                    "subdirs={subdirs}, maximum={maximum}: {error:?}"
                 );
                 assert_eq!(metrics.open_dirs(), 0);
                 assert_eq!(

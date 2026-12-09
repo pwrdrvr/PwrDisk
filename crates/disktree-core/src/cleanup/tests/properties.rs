@@ -1677,3 +1677,217 @@ fn parallel_raw_inspection_enforces_shared_bounds_and_per_target_cancellation()
         "mark 0 cancellation must not skip cache in mark 2: {results:?}"
     );
 }
+
+/// Scaling probe (`n`, `2n`, `4n`): ancestor cache checks across many marks
+/// sharing a directory prefix must stay O(depth), not O(marks * depth).
+#[test]
+fn raw_inspection_ancestor_work_is_independent_of_mark_count() {
+    let fixture = Fixture::new();
+    let deep = fixture.env.home.join("a/b/c/d/e/f/g/h");
+    std::fs::create_dir_all(&deep).expect("deep prefix");
+    let mut files = Vec::new();
+    for i in 0..40 {
+        let file = deep.join(format!("item-{i:02}.bin"));
+        std::fs::write(&file, b"data").expect("file");
+        files.push(target(&file));
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("pool");
+    let mut counts = Vec::new();
+    for n in [10_usize, 20, 40] {
+        let metrics = crate::removal::WalkMetrics::default();
+        let res = pool.install(|| {
+            inspect_raw_on_current_pool(
+                &files[..n],
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &metrics,
+            )
+        });
+        assert!(res.iter().all(Result::is_ok));
+        counts.push(metrics.ancestor_reads());
+    }
+    assert_eq!(
+        counts[0], counts[1],
+        "ancestor reads grew from n=10 to 20: {counts:?}"
+    );
+    assert_eq!(
+        counts[0], counts[2],
+        "ancestor reads grew with mark count (n=10,20,40): {counts:?}"
+    );
+    assert!(
+        counts[0] > 0 && counts[0] <= 24,
+        "expected O(depth) ancestor reads, got {counts:?}"
+    );
+}
+
+/// External cancellation must fail closed (`RawRefusal::Blocked`, never `Ok`
+/// or `RawRefusal::Cache`) and stop without listing the remaining tree.
+#[test]
+fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
+    let fixture = Fixture::new();
+    let root = fixture.env.home.join("wide");
+    for i in 0..32 {
+        let dir = root.join(format!("d-{i:02}"));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("leaf"), b"x").expect("leaf");
+    }
+    let second = fixture.env.home.join("second");
+    std::fs::create_dir_all(&second).expect("second");
+    let targets = [target(&root), target(&second)];
+
+    let cancel = AtomicBool::new(true);
+    let metrics = crate::removal::WalkMetrics::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    let results = pool.install(|| {
+        inspect_raw_on_current_pool_cancellable(
+            &targets,
+            &fixture.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+        )
+    });
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(
+            matches!(result, Err(RawRefusal::Blocked(_))),
+            "cancelled inspection must fail closed as Blocked: {result:?}"
+        );
+    }
+    assert_eq!(
+        metrics.dir_listings(),
+        0,
+        "pre-cancelled inspection must not list any directory"
+    );
+    assert_eq!(
+        metrics.ancestor_reads(),
+        0,
+        "pre-cancelled inspection must not read ancestors"
+    );
+}
+
+/// The portable parallel tree walker (used in production on Windows) must
+/// match the cleanable-cache oracle across generated trees, respect selection
+/// bounds, stop on cancellation, and avoid decoy shape stats.
+#[test]
+fn portable_raw_tree_walk_matches_oracle_and_bounds() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    for seed in seeds(16) {
+        let mut rng = Rng::new(seed);
+        let fixture = Fixture::new();
+        let selected = fixture.env.home.join("portable");
+        std::fs::create_dir(&selected).expect("selected");
+        let roots = recognize::roots(&fixture.env);
+        let mut expected_cache = false;
+
+        for branch in 0..count(&mut rng, 2, 6) {
+            let dir = selected.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            for file in 0..count(&mut rng, 1, 6) {
+                std::fs::write(dir.join(format!("f-{file}")), b"x")
+                    .expect("file");
+            }
+            match count(&mut rng, 0, 5) {
+                0 => {
+                    // Decoy: Cargo target CACHEDIR.TAG without uv bucket.
+                    std::fs::write(dir.join("CACHEDIR.TAG"), b"tag")
+                        .expect("tag");
+                }
+                1 => {
+                    // Decoy: pnpm v3/files (not cleanable).
+                    std::fs::create_dir_all(dir.join("v3/files"))
+                        .expect("pnpm");
+                }
+                2 if !expected_cache => {
+                    // Real relocated pip cache.
+                    std::fs::create_dir(dir.join("wheels")).expect("wheels");
+                    std::fs::create_dir(dir.join("http-v2")).expect("http-v2");
+                    expected_cache = true;
+                }
+                3 if !expected_cache => {
+                    // Real relocated uv cache.
+                    std::fs::write(dir.join("CACHEDIR.TAG"), b"tag")
+                        .expect("tag");
+                    std::fs::create_dir(dir.join("wheels-v5"))
+                        .expect("uv bucket");
+                    expected_cache = true;
+                }
+                _ => {}
+            }
+        }
+
+        let visited = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let metrics = crate::removal::WalkMetrics::default();
+        let result = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                MAX_PREFLIGHT_ENTRIES,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert_eq!(
+            matches!(result, Err(WalkError::Visitor(_))),
+            expected_cache,
+            "seed {seed}: {result:?}"
+        );
+        if !expected_cache {
+            assert!(result.is_ok(), "seed {seed}: {result:?}");
+            assert_eq!(
+                metrics.shape_stats(),
+                0,
+                "seed {seed}: decoys must not trigger shape stats"
+            );
+        }
+
+        // Bound enforcement: bound of 2 refuses any multi-entry tree.
+        let visited = AtomicUsize::new(0);
+        let metrics = crate::removal::WalkMetrics::default();
+        let bounded = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                2,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert!(
+            matches!(bounded, Err(WalkError::Bound(_) | WalkError::Visitor(_))),
+            "seed {seed}: expected Bound or Visitor, got {bounded:?}"
+        );
+
+        // External cancel stops immediately with WalkError::Cancelled.
+        let cancel = AtomicBool::new(true);
+        let visited = AtomicUsize::new(0);
+        let metrics = crate::removal::WalkMetrics::default();
+        let cancelled = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                MAX_PREFLIGHT_ENTRIES,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert_eq!(cancelled, Err(WalkError::Cancelled));
+        assert_eq!(metrics.dir_listings(), 0);
+    }
+}

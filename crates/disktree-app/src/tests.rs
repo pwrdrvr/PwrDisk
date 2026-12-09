@@ -12137,6 +12137,131 @@ fn review_inspection_discards_replaced_selection_and_scan(
     assert!(temp.path().join("junk/blob.bin").exists());
 }
 
+/// Rejected MCP `PrepareRemoval` requests must not launch wasted background
+/// raw-inspection walks, and changing marks clears any cached/in-flight
+/// inspection immediately.
+#[gpui_kit::test]
+fn agent_prepare_removal_skips_walk_on_rejected_request_and_clears_on_unmark(
+    cx: &mut TestAppContext,
+) {
+    use disktree_link::{RemovalChoice, Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let sockets = socket_dir();
+    #[cfg(not(windows))]
+    let socket = sockets.path().join("rejected-prepare.sock");
+    #[cfg(windows)]
+    let socket = PathBuf::from(format!(
+        r"\\.\pipe\pwrdisk-rejected-prepare-{}",
+        sockets
+            .path()
+            .file_name()
+            .expect("temp name")
+            .to_string_lossy()
+    ));
+    let listener = disktree_link::Listener::bind_at(&socket).expect("link");
+    update(&view, cx, |app, cx| {
+        app.attach_agent(listener, cx);
+        let crumbs = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&crumbs, cx);
+    });
+    // Decisions apply only to owner_cleanup: rejected before any walk starts.
+    let invalid = Request::PrepareRemoval {
+        mode: RemovalChoice::Permanent,
+        decisions: Some(Vec::new()),
+        files: None,
+    };
+    let reply = update(&view, cx, |app, cx| app.answer_agent(&invalid, cx));
+    assert!(
+        matches!(reply, Response::Error { ref message } if message.contains("owner_cleanup")),
+        "expected owner_cleanup validation error, got {reply:?}"
+    );
+    read(&view, cx, |app| {
+        assert!(
+            app.raw_inspection.is_none(),
+            "rejected PrepareRemoval must not spawn a background raw inspection"
+        );
+    });
+
+    // A valid request starts raw inspection; unmarking immediately clears it
+    // (dropping RawInspection cancels the background walk).
+    let valid = Request::PrepareRemoval {
+        mode: RemovalChoice::Permanent,
+        decisions: None,
+        files: None,
+    };
+    let reply = update(&view, cx, |app, cx| app.answer_agent(&valid, cx));
+    assert!(
+        matches!(reply, Response::Error { ref message } if message.contains("preparing"))
+    );
+    read(&view, cx, |app| {
+        assert!(app.raw_inspection.is_some());
+    });
+    update(&view, cx, |app, cx| {
+        app.unmark(&temp.path().join("junk"), cx);
+    });
+    read(&view, cx, |app| {
+        assert!(
+            app.raw_inspection.is_none(),
+            "unmarking must clear and cancel in-flight raw inspection"
+        );
+    });
+}
+
+/// Non-cache inspection failures (such as unreadable subdirectories) must
+/// keep raw removal blocked with their refusal reason without falsely
+/// routing Review into Cache cleanup.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn review_keeps_raw_mode_when_inspection_fails_for_non_cache_reason(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct Restore(PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(
+                &self.0,
+                std::fs::Permissions::from_mode(0o755),
+            );
+        }
+    }
+
+    cx.update(init);
+    let temp = fixture();
+    let locked = temp.path().join("junk/locked");
+    std::fs::create_dir(&locked).expect("locked dir");
+    std::fs::write(locked.join("secret"), b"x").expect("secret");
+    let (view, cx) = view_over(temp.path(), cx);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+        .expect("chmod 000");
+    let _restore = Restore(locked);
+
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        app.removal_mode = RemovalMode::Permanent;
+        app.open_review(cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    read(&view, cx, |app| {
+        let hint = app
+            .raw_inspection_hint()
+            .expect("refusal must remain visible");
+        assert!(!hint.contains("preparing"), "{hint}");
+        assert_eq!(
+            app.removal_mode,
+            RemovalMode::Permanent,
+            "non-cache failure must not switch Review to OwnerCleanup: {hint}"
+        );
+        assert!(!app.confirm_open);
+    });
+}
+
 /// Exporting a cache selection cannot substitute raw deletion for its owner.
 #[gpui_kit::test]
 fn cache_exports_keep_marks_and_refuse_raw_scripts(cx: &mut TestAppContext) {

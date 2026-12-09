@@ -1624,7 +1624,6 @@ static WALK_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
 });
 
 /// Shared I/O walk pool, kept separate from Rayon's global compute pool.
-#[cfg(unix)]
 pub(crate) fn walk_pool() -> &'static rayon::ThreadPool {
     &WALK_POOL
 }
