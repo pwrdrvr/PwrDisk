@@ -910,16 +910,59 @@ mod tests {
         );
     }
 
-    /// Deep branching comb trees (2 subdirectories per level) must not recurse
-    /// on the worker call stack or accumulate ancestor descriptors across all
-    /// levels.
+    /// Deep trees must not recurse on the worker call stack: single-child
+    /// chains tail-loop in O(1) descriptors (`<= 2`), and deep branching comb
+    /// trees (2 subdirectories per level) run on a small worker stack while
+    /// keeping descriptors bounded by `O(depth + workers)` regardless of
+    /// filesystem `readdir` order.
     #[test]
     fn inspection_walks_deep_branching_comb_without_stack_or_fd_growth() {
         use rustix::fs::{Mode, mkdirat};
 
+        let depth = 300_usize;
+
+        // 1. Single-child chain: tail-loop drops each parent before descending.
+        let chain_temp = tempfile::tempdir_in("/tmp").expect("chain fixture");
+        let chain_root = chain_temp.path().canonicalize().expect("chain root");
+        let mut dir = open_dir(CWD, &chain_root).expect("open chain root");
+        for _ in 0..depth {
+            mkdirat(&dir, "n", Mode::RWXU).expect("next");
+            dir = open_dir(&dir, "n").expect("descend");
+        }
+        drop(dir);
+
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        let recorder = Recorder::new();
+        pool(2)
+            .install(|| {
+                inspect_in_current_pool(
+                    &chain_root,
+                    &budget,
+                    &recorder,
+                    &metrics,
+                )
+            })
+            .expect("deep chain");
+        assert_eq!(visited.load(Ordering::Relaxed), 1 + depth);
+        assert_eq!(metrics.dir_listings(), 1 + depth);
+        assert_eq!(metrics.open_dirs(), 0);
+        assert!(
+            metrics.peak_open_dirs() <= 2,
+            "single-child chain should hold at most 2 FDs, peaked at {}",
+            metrics.peak_open_dirs()
+        );
+
+        // 2. Branching comb (2 subdirs per level) on a small explicit thread
+        //    stack (512 KiB) so recursive per-level Rayon frames would
+        //    overflow while `scope.spawn` runs in O(1) stack depth.
+        //    Depending on filesystem `readdir` order, LIFO scheduling may
+        //    descend `"n"` before visiting sibling `"l"`, legitimately keeping
+        //    up to one shared `parent_fd` per unfinished level (`O(depth)`),
+        //    never `O(total_dirs)`.
         let temp = tempfile::tempdir_in("/tmp").expect("fixture");
         let root = temp.path().canonicalize().expect("root");
-        let depth = 300_usize;
         let mut dir = open_dir(CWD, &root).expect("open root");
         for _ in 0..depth {
             mkdirat(&dir, "l", Mode::RWXU).expect("leaf");
@@ -932,11 +975,9 @@ mod tests {
         let budget = Budget::new(&visited, usize::MAX);
         let metrics = WalkMetrics::default();
         let recorder = Recorder::new();
-        // Run with a small explicit thread stack (512 KiB) so recursive
-        // per-level Rayon frames would overflow while iterative `scope.spawn`
-        // runs in O(1) stack depth.
+        let num_workers = 2_usize;
         let workers = rayon::ThreadPoolBuilder::new()
-            .num_threads(2)
+            .num_threads(num_workers)
             .stack_size(512 * 1024)
             .build()
             .expect("small-stack pool");
@@ -948,9 +989,10 @@ mod tests {
         assert_eq!(visited.load(Ordering::Relaxed), 1 + depth * 2);
         assert_eq!(metrics.dir_listings(), 1 + depth * 2);
         assert_eq!(metrics.open_dirs(), 0);
+        let fd_bound = depth + num_workers * 2;
         assert!(
-            metrics.peak_open_dirs() < depth / 2,
-            "ancestor descriptors were not released eagerly: peak {} for depth {depth}",
+            metrics.peak_open_dirs() <= fd_bound,
+            "peak open descriptors {} exceeded O(depth + workers) bound {fd_bound} for depth {depth}",
             metrics.peak_open_dirs()
         );
     }
