@@ -7,6 +7,13 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.30.0
+
+- Review and removal - Cache checks finish faster on large marked selections
+  on macOS and Linux, reducing the wait when opening Review or starting a
+  confirmed removal. A benchmark on a 1.49-million-entry selection cut
+  inspection time from 27 seconds to 2.7 seconds.
+
 ## v0.29.0
 
 - Scan cache - Reopen recent local scans at startup or when switching
