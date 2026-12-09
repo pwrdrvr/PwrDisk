@@ -4693,7 +4693,7 @@ impl Disktree {
     /// Start the person's removal of what is marked, held to the window's
     /// limit or to the shares Review confirmed past it.
     pub fn begin_removal(&mut self, cx: &mut Context<'_, Self>) {
-        self.start_removal(Remover::Person, None, None, cx);
+        self.start_removal(None, cx);
     }
 
     /// Start an agent's confirmed removal, held to the agent limit
@@ -4701,23 +4701,27 @@ impl Disktree {
     /// cleanup runs the agent's confirmed decisions, never the window's.
     pub(crate) fn begin_agent_removal(
         &mut self,
-        cleanup: Option<disktree_core::cleanup::Approved>,
-        scope: disktree_core::removal::ApprovalScope,
+        confirmed: crate::agent_removal::ValidatedRemoval,
         cx: &mut Context<'_, Self>,
     ) {
-        self.start_removal(Remover::Agent, cleanup, Some(scope), cx);
+        self.start_removal(Some(confirmed), cx);
     }
 
     fn start_removal(
         &mut self,
-        by: Remover,
-        agent_cleanup: Option<disktree_core::cleanup::Approved>,
-        scope: Option<disktree_core::removal::ApprovalScope>,
+        confirmed: Option<crate::agent_removal::ValidatedRemoval>,
         cx: &mut Context<'_, Self>,
     ) {
         if self.remote.is_some() {
             return;
         }
+        let (by, agent_cleanup, scope, correlation) = match confirmed {
+            Some(confirmed) => {
+                let (cleanup, scope, selection) = confirmed.into_parts();
+                (Remover::Agent, cleanup, Some(scope), Some(selection))
+            }
+            None => (Remover::Person, None, None, None),
+        };
         let mut cleanup = if self.removal_mode == RemovalMode::OwnerCleanup {
             let approved = match by {
                 Remover::Person => self.cleanup_approved().cloned(),
@@ -4828,7 +4832,7 @@ impl Disktree {
         let epoch = self.run_epoch;
         self.run_list =
             crate::run_list::RunList::new(self.run_items(&plan.targets));
-        self.track_agent_removal();
+        self.track_agent_removal(correlation);
         self.run_scroll = gpui_kit::UniformListScrollHandle::new();
         self.run_free_before = before.map(|space| space.available);
         self.run_checked = false;

@@ -1116,18 +1116,32 @@ impl<'h> PendingDir<'h> {
         }
     }
 
-    /// Turn a completed directory into a node. Only called when `pending` has
-    /// reached zero, so every child is already in `self.partial`.
-    ///
-    /// `bytes` is left at zero on purpose: the walk cannot know the
-    /// aggregate, and [`crate::tree::aggregate`] derives it from the children
-    /// once every child is present.
-    fn build(&self, builder: &'h Builder) -> Built<'h> {
-        let partial = std::mem::take(&mut *lock(&self.partial));
+    /// Release the listing's sentinel or one completed child's share.
+    /// Only the last reporter takes ownership of the collected children.
+    fn finish_task(&self) -> Option<CompletedDir<'h>> {
+        if self.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return None;
+        }
+        Some(CompletedDir {
+            partial: std::mem::take(&mut *lock(&self.partial)),
+            read_error: self.read_error.load(Ordering::Relaxed),
+            followed: self.followed,
+        })
+    }
+}
+
+struct CompletedDir<'h> {
+    partial: Partial<'h>,
+    read_error: bool,
+    followed: bool,
+}
+
+impl<'h> CompletedDir<'h> {
+    /// The walk leaves directory totals at zero for the aggregation pass.
+    fn build(self, builder: &'h Builder) -> Built<'h> {
+        let partial = self.partial;
         let facts = crate::tree::Facts {
-            unread: crate::tree::Unread::own(
-                self.read_error.load(Ordering::Relaxed),
-            ),
+            unread: crate::tree::Unread::own(self.read_error),
             ..crate::tree::Facts::directory()
         };
         let allocation = self.followed.then_some(crate::sharing::Allocation {
@@ -1894,10 +1908,10 @@ fn subdirectory_flags(own: bool, found: &[Leaf]) -> bool {
 /// once its own scan *and* every subdirectory task has finished, no matter
 /// which of them lands last.
 fn signal_done<'h>(dir: &Arc<PendingDir<'h>>, sink: &Sink<'h>) {
-    if dir.pending.fetch_sub(1, Ordering::AcqRel) != 1 {
+    let Some(completed) = dir.finish_task() else {
         return;
-    }
-    let node = dir.build(sink.builder);
+    };
+    let node = completed.build(sink.builder);
     let Some(parent) = &dir.parent else {
         *lock(&sink.root) = Some(node);
         return;
@@ -2729,8 +2743,14 @@ mod tests {
             assert_eq!(queued.len(), 128);
             assert!(lock(&sink.root).is_none());
             progress.cancel();
-            for dir in queued {
+            let total = queued.len();
+            for (index, dir) in queued.into_iter().enumerate() {
                 assert!(walk(&dir, &context, &sink).is_empty());
+                assert_eq!(
+                    lock(&sink.root).is_some(),
+                    index + 1 == total,
+                    "each cancelled child releases exactly its own share"
+                );
             }
             let root = lock(&sink.root).take();
             root.expect("root completed")
