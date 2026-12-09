@@ -1160,3 +1160,327 @@ fn approval_keeps_every_decision_and_skip_means_nothing_happens() {
         );
     }
 }
+
+/// Worktree-shaped trees have many directories, regular files, symlinks
+/// (such as `node_modules/.pnpm`), versioned `vN` directories and Cargo
+/// `CACHEDIR.TAG` build outputs. Raw cache inspection must read each
+/// directory once, make no per-file or per-symlink metadata calls, and make
+/// no shape-probe stats on directories that lack cleanable cache markers.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_reads_each_directory_once_without_entry_or_decoy_stats() {
+    let fixture = Fixture::new();
+    let root = fixture.env.home.join("worktrees");
+    let mut dirs = 0_usize;
+    std::fs::create_dir(&root).expect("root");
+    dirs += 1;
+    let outside = fixture.dir("outside-link-target");
+    for branch in 0..8 {
+        let wt = root.join(format!("wt-{branch}"));
+        let nm = wt.join("node_modules");
+        let pkg = nm.join("pkg");
+        let vdir = nm.join(format!("v{branch}"));
+        let vfiles = vdir.join("files");
+        let target_dir = wt.join("target");
+        let wheels_only = wt.join("wheels-only");
+        let wheels = wheels_only.join("wheels");
+        for d in [
+            &wt,
+            &nm,
+            &pkg,
+            &vdir,
+            &vfiles,
+            &target_dir,
+            &wheels_only,
+            &wheels,
+        ] {
+            std::fs::create_dir_all(d).expect("dir");
+            dirs += 1;
+        }
+        std::fs::write(target_dir.join("CACHEDIR.TAG"), CARGO_TAG)
+            .expect("cargo tag");
+        for file in 0..10 {
+            let p = pkg.join(format!("file-{file}.js"));
+            std::fs::write(&p, b"module.exports = 1;\n").expect("file");
+            std::os::unix::fs::symlink(
+                &p,
+                nm.join(format!("file-link-{file}")),
+            )
+            .expect("file symlink");
+        }
+        std::os::unix::fs::symlink(&outside, nm.join("dir-link"))
+            .expect("dir symlink");
+        std::os::unix::fs::symlink("missing-target", nm.join("dangling"))
+            .expect("dangling symlink");
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    let metrics = crate::removal::WalkMetrics::default();
+    let results = pool.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&root)],
+            &fixture.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &metrics,
+        )
+    });
+    assert_eq!(results, [Ok(())]);
+    assert_eq!(
+        metrics.dir_listings(),
+        dirs,
+        "expected 1 directory listing per directory ({dirs}), got {}",
+        metrics.dir_listings()
+    );
+    assert!(
+        metrics.entry_stats() <= 1,
+        "expected at most 1 root stat (0 per file/symlink), got {}",
+        metrics.entry_stats()
+    );
+    assert_eq!(
+        metrics.shape_stats(),
+        0,
+        "expected 0 shape-probe stats on ordinary/decoy dirs, got {}",
+        metrics.shape_stats()
+    );
+}
+
+#[cfg(unix)]
+fn real_directories_under(path: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut pending = vec![path.to_owned()];
+    while let Some(directory) = pending.pop() {
+        if !std::fs::symlink_metadata(&directory)
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            continue;
+        }
+        for entry in std::fs::read_dir(&directory).expect("listing") {
+            pending.push(entry.expect("entry").path());
+        }
+        found.push(directory);
+    }
+    found
+}
+
+/// Across random ordinary and decoy trees (nested directories, files,
+/// symlinks, `vN/files`, Cargo `target` tags, `wheels`-only folders), raw
+/// cache inspection obeys strict operation bounds independent of disk speed:
+/// exactly one listing per directory, at most one stat per marked root, and
+/// zero shape-probe stats.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_operation_bounds_hold_over_generated_trees() {
+    const DECOYS: [Sign; 8] = [
+        Sign::Pnpm,
+        Sign::BareTag,
+        Sign::CargoTarget,
+        Sign::Venv,
+        Sign::ToolCache,
+        Sign::UvBucketOnly,
+        Sign::TagDirectory,
+        Sign::WheelsOnly,
+    ];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    for seed in seeds(32) {
+        let rng = &mut Rng::new(seed);
+        let fixture = Fixture::new();
+        let outside = fixture.dir("outside/_cacache");
+        let root = fixture.env.home.join(format!("tree-{seed:x}"));
+        std::fs::create_dir(&root).expect("root");
+        for branch in 0..count(rng, 2, 6) {
+            let mut dir = root.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            for depth in 0..count(rng, 0, 3) {
+                dir = dir.join(format!("d-{depth}"));
+                std::fs::create_dir(&dir).expect("nested");
+                for file in 0..count(rng, 0, 4) {
+                    let path = dir.join(format!("f-{file}"));
+                    std::fs::write(&path, b"data").expect("file");
+                    if rng.percent(50) {
+                        std::os::unix::fs::symlink(
+                            &path,
+                            dir.join(format!("lf-{file}")),
+                        )
+                        .expect("file link");
+                    }
+                }
+                if rng.percent(50) {
+                    std::os::unix::fs::symlink(&outside, dir.join("ld"))
+                        .expect("dir link");
+                }
+                if rng.percent(40) {
+                    std::os::unix::fs::symlink("missing", dir.join("broken"))
+                        .expect("dangling");
+                }
+                // A regular file named like a semver must not trigger Cypress probes.
+                if rng.percent(35) {
+                    std::fs::write(dir.join("14.1.0"), b"not a dir")
+                        .expect("semver file");
+                }
+                if rng.percent(35) {
+                    put(*pick(rng, &DECOYS), &dir, rng);
+                }
+            }
+        }
+        let expected_dirs = real_directories_under(&root);
+        // Only genuine `x.y.z` directories (such as `.ruff_cache/0.8.4`)
+        // may trigger Cypress probes (at most 2 stats each); every other
+        // directory, file, symlink, `vN/files`, `wheels`-only or `CACHEDIR.TAG`
+        // decoy must make 0 shape stats.
+        let semver_dirs = expected_dirs
+            .iter()
+            .filter(|dir| {
+                dir.file_name().and_then(|name| name.to_str()).is_some_and(
+                    |name| {
+                        let parts: Vec<_> = name.split('.').collect();
+                        parts.len() == 3
+                            && parts.iter().all(|part| {
+                                !part.is_empty()
+                                    && part.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    },
+                )
+            })
+            .count();
+        let metrics = crate::removal::WalkMetrics::default();
+        let results = pool.install(|| {
+            inspect_raw_on_current_pool(
+                &[target(&root)],
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &metrics,
+            )
+        });
+        assert_eq!(results, [Ok(())], "seed {seed}");
+        assert_eq!(
+            metrics.dir_listings(),
+            expected_dirs.len(),
+            "seed {seed}: expected {} listings, got {}",
+            expected_dirs.len(),
+            metrics.dir_listings()
+        );
+        assert!(
+            metrics.entry_stats() <= 1,
+            "seed {seed}: unexpected per-entry stats: {}",
+            metrics.entry_stats()
+        );
+        assert!(
+            metrics.shape_stats() <= semver_dirs * 2,
+            "seed {seed}: unexpected decoy shape stats: {} (semver dirs: {semver_dirs})",
+            metrics.shape_stats()
+        );
+    }
+}
+
+/// Single-worker and multi-worker cache inspection must agree with the
+/// full-tree oracle on generated trees with cleanable caches, decoys,
+/// symlinked layout markers, wide directories (>32 entries) and shared
+/// selection bounds.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_agrees_between_one_and_many_workers() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool(1)");
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("pool(8)");
+    for seed in seeds(48) {
+        let rng = &mut Rng::new(seed);
+        let fixture = Fixture::new();
+        let outside = fixture.dir("outside/_cacache");
+        let mut targets = Vec::new();
+        let mut expected_clean = Vec::new();
+        for mark in 0..count(rng, 1, 4) {
+            let root = fixture.env.home.join(format!("m-{seed:x}-{mark}"));
+            std::fs::create_dir(&root).expect("mark root");
+            for branch in 0..count(rng, 1, 4) {
+                let name = if rng.percent(20) {
+                    (*pick(rng, &NAMES)).to_owned()
+                } else {
+                    format!("sub-{branch}")
+                };
+                let dir = root.join(name);
+                std::fs::create_dir_all(&dir).expect("branch");
+                if rng.percent(35) {
+                    put(*pick(rng, &SIGNS), &dir, rng);
+                }
+                if rng.percent(25) {
+                    std::os::unix::fs::symlink(&outside, dir.join("ext-link"))
+                        .expect("link");
+                }
+            }
+            let has_cache =
+                real_directories_under(&root).iter().any(|d| cleanable(d));
+            expected_clean.push(!has_cache);
+            targets.push(target(&root));
+        }
+
+        let r1 = one.install(|| {
+            inspect_raw_on_current_pool(
+                &targets,
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &crate::removal::WalkMetrics::default(),
+            )
+        });
+        let r8 = many.install(|| {
+            inspect_raw_on_current_pool(
+                &targets,
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &crate::removal::WalkMetrics::default(),
+            )
+        });
+        let ok1: Vec<bool> = r1.iter().map(Result::is_ok).collect();
+        let ok8: Vec<bool> = r8.iter().map(Result::is_ok).collect();
+        assert_eq!(ok1, expected_clean, "seed {seed} (1 worker): {r1:?}");
+        assert_eq!(ok8, expected_clean, "seed {seed} (8 workers): {r8:?}");
+    }
+
+    // Also verify symlinked layout markers and wide directories (>32 entries).
+    let fixture = Fixture::new();
+    let real_wheels = fixture.dir("elsewhere/real-wheels");
+    let real_tag = fixture.env.home.join("elsewhere/real-tag");
+    std::fs::write(&real_tag, BARE_TAG).expect("tag");
+
+    let linked_pip = fixture.env.home.join("linked-pip");
+    std::fs::create_dir_all(linked_pip.join("http-v2")).expect("http-v2");
+    std::os::unix::fs::symlink(&real_wheels, linked_pip.join("wheels"))
+        .expect("wheels symlink");
+
+    let wide_uv = fixture.env.home.join("wide-uv");
+    std::fs::create_dir(&wide_uv).expect("wide-uv");
+    for i in 0..50 {
+        std::fs::write(wide_uv.join(format!("aaa-{i:03}.txt")), b"pad")
+            .expect("pad");
+    }
+    std::fs::create_dir(wide_uv.join("wheels-v5")).expect("bucket");
+    std::os::unix::fs::symlink(&real_tag, wide_uv.join("CACHEDIR.TAG"))
+        .expect("tag symlink");
+
+    for path in [&linked_pip, &wide_uv] {
+        for pool in [&one, &many] {
+            let results = pool.install(|| {
+                inspect_raw_on_current_pool(
+                    &[target(path)],
+                    &fixture.env,
+                    MAX_PREFLIGHT_ENTRIES,
+                    &crate::removal::WalkMetrics::default(),
+                )
+            });
+            assert!(
+                results[0].is_err(),
+                "{path:?} must be recognized as a relocated cache"
+            );
+        }
+    }
+}

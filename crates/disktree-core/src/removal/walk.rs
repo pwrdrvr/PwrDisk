@@ -1,183 +1,497 @@
 //! Read-only removal preflight using the remover's directory boundaries.
 
+use std::ffi::{CStr, CString, OsStr};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
-#[cfg(not(target_os = "macos"))]
 use std::os::unix::ffi::OsStrExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-#[cfg(not(target_os = "macos"))]
-use rustix::fs::Dir;
-use rustix::fs::{AtFlags, CWD, FileType, Stat, statat};
+use rayon::prelude::*;
+use rustix::fs::{AtFlags, CWD, Dir, FileType, Stat, statat};
 
 use super::{Volume, open_dir};
 
+/// Non-directory entries batched before updating the shared selection budget,
+/// avoiding cache-line contention across workers while still stopping wide
+/// directories near `maximum`.
+const BUDGET_BATCH: usize = 256;
+
+const BOUND_ERROR: &str =
+    "Raw removal inspection exceeded its bound; inspect a smaller selection";
+
+/// Per-invocation operation counters for deterministic performance tests.
+/// Isolated per call so concurrent tests never pollute one another and every
+/// Rayon worker's calls are accounted for.
 #[cfg(test)]
-thread_local! {
-    static ENTRY_STATS: std::cell::Cell<usize> = const {
-        std::cell::Cell::new(0)
-    };
+#[derive(Debug, Default)]
+pub struct WalkMetrics {
+    dir_listings: AtomicUsize,
+    entry_stats: AtomicUsize,
+    shape_stats: AtomicUsize,
+}
+
+#[cfg(test)]
+impl WalkMetrics {
+    pub const fn new() -> Self {
+        Self {
+            dir_listings: AtomicUsize::new(0),
+            entry_stats: AtomicUsize::new(0),
+            shape_stats: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn record_dir_listing(&self) {
+        self.dir_listings.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_entry_stat(&self) {
+        self.entry_stats.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_shape_stat(&self) {
+        self.shape_stats.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn dir_listings(&self) -> usize {
+        self.dir_listings.load(Ordering::Relaxed)
+    }
+
+    pub fn entry_stats(&self) -> usize {
+        self.entry_stats.load(Ordering::Relaxed)
+    }
+
+    pub fn shape_stats(&self) -> usize {
+        self.shape_stats.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(not(test))]
+#[derive(Debug)]
+pub struct WalkMetrics;
+
+#[cfg(not(test))]
+#[allow(
+    clippy::unused_self,
+    reason = "No-op instrumentation hooks outside tests keep call sites identical"
+)]
+impl WalkMetrics {
+    pub const fn new() -> Self {
+        Self
+    }
+
+    pub const fn record_dir_listing(&self) {}
+
+    pub const fn record_entry_stat(&self) {}
+
+    pub const fn record_shape_stat(&self) {}
+}
+
+/// Shared selection entry budget and per-target early cancellation flag.
+///
+/// `visited` is shared across all planned marks in a selection; `stop` cancels
+/// only sibling workers of the current target so Review can still inspect
+/// subsequent marks after one mark is refused for holding a cache.
+#[derive(Debug)]
+pub struct Budget<'a> {
+    visited: &'a AtomicUsize,
+    maximum: usize,
+    stop: AtomicBool,
+}
+
+impl<'a> Budget<'a> {
+    pub const fn new(visited: &'a AtomicUsize, maximum: usize) -> Self {
+        Self {
+            visited,
+            maximum,
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+
+    fn claim(&self, count: usize) -> Result<(), String> {
+        if count == 0 || self.stopped() {
+            return Ok(());
+        }
+        let previous = self.visited.fetch_add(count, Ordering::Relaxed);
+        if previous.saturating_add(count) > self.maximum {
+            self.cancel();
+            return Err(BOUND_ERROR.into());
+        }
+        Ok(())
+    }
+}
+
+/// Single-pass directory observer driven by [`inspect`].
+pub trait Visitor: Sync {
+    type DirState;
+
+    fn visit_non_dir(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn enter_dir(&self, path: &Path) -> Result<Self::DirState, String>;
+
+    fn see_child(
+        &self,
+        state: &mut Self::DirState,
+        dir_path: &Path,
+        name: &OsStr,
+        kind: FileType,
+    );
+
+    fn finish_dir(
+        &self,
+        path: &Path,
+        dir: BorrowedFd<'_>,
+        state: Self::DirState,
+        metrics: &WalkMetrics,
+    ) -> Result<(), String>;
 }
 
 fn entry_stat(
     parent: impl std::os::fd::AsFd,
     name: impl rustix::path::Arg,
+    metrics: &WalkMetrics,
 ) -> rustix::io::Result<Stat> {
-    #[cfg(test)]
-    ENTRY_STATS.set(ENTRY_STATS.get() + 1);
+    metrics.record_entry_stat();
     statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+}
+
+fn open_listing(dir: OwnedFd, metrics: &WalkMetrics) -> std::io::Result<Dir> {
+    metrics.record_dir_listing();
+    Ok(Dir::new(dir)?)
+}
+
+fn open_child(
+    parent: BorrowedFd<'_>,
+    name: &CStr,
+    child_path: &Path,
+    top: &Volume,
+) -> Result<OwnedFd, String> {
+    let dir = open_dir(parent, name).map_err(|error| {
+        format!("Cannot open {}: {error}", child_path.display())
+    })?;
+    let volume = Volume::of(&dir).map_err(|error| {
+        format!("Cannot inspect {}: {error}", child_path.display())
+    })?;
+    if !top.contains(&volume) {
+        return Err(format!(
+            "Cannot inspect {}: another filesystem is mounted there",
+            child_path.display()
+        ));
+    }
+    Ok(dir)
 }
 
 /// Inspect every entry without giving descendant paths to the kernel.
 ///
 /// Full paths can exceed `PATH_MAX` even though each component is legal.
-/// Directory streams retain only open ancestors, so neither a wide directory
-/// nor a deep tree requires a path queue or recursive calls. The caller can
-/// refuse any entry, including to enforce a shared selection budget.
-pub fn inspect(
+/// Each directory is listed once via `d_type`, falling back to `statat` only
+/// when the filesystem reports `FileType::Unknown`. Single-child chains loop
+/// in place with one descriptor, and branching directories share one
+/// duplicated parent descriptor across `scan::walk_pool` workers so open
+/// descriptors stay bounded by depth rather than width.
+pub fn inspect<V: Visitor>(
     path: &Path,
-    mut visit: impl FnMut(&Path, Option<BorrowedFd<'_>>) -> Result<(), String>,
+    budget: &Budget<'_>,
+    visitor: &V,
+    metrics: &WalkMetrics,
 ) -> Result<(), String> {
+    crate::scan::walk_pool()
+        .install(|| inspect_in_current_pool(path, budget, visitor, metrics))
+}
+
+/// Same traversal as [`inspect`], using whichever Rayon pool the caller is
+/// installed on (for deterministic single-worker and differential tests).
+pub fn inspect_in_current_pool<V: Visitor>(
+    path: &Path,
+    budget: &Budget<'_>,
+    visitor: &V,
+    metrics: &WalkMetrics,
+) -> Result<(), String> {
+    if budget.stopped() {
+        return Ok(());
+    }
     let failure = |error| format!("Cannot inspect {}: {error}", path.display());
-    let stat = entry_stat(CWD, path).map_err(failure)?;
+    let stat = entry_stat(CWD, path, metrics).map_err(failure)?;
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        return visit(path, None);
+        budget.claim(1)?;
+        return visitor.visit_non_dir(path);
     }
     let dir = open_dir(CWD, path).map_err(failure)?;
     let top = Volume::of(&dir).map_err(|error| {
         format!("Cannot inspect {}: {error}", path.display())
     })?;
-    visit(path, Some(dir.as_fd()))?;
-    let mut frames =
-        vec![listing(dir).map_err(|error| {
-            format!("Cannot list {}: {error}", path.display())
-        })?];
-    let mut current = path.to_owned();
-    while let Some(entries) = frames.last_mut() {
-        let Some(entry) = next_entry(entries).map_err(|error| {
-            format!("Cannot list {}: {error}", current.display())
-        })?
-        else {
-            frames.pop();
-            current.pop();
-            continue;
-        };
-        current.push(entry.name());
-        if entry.directory {
-            let parent = listing_fd(entries).map_err(|error| {
-                format!("Cannot inspect {}: {error}", current.display())
-            })?;
-            let dir = open_dir(parent, entry.name()).map_err(|error| {
-                format!("Cannot open {}: {error}", current.display())
-            })?;
-            let volume = Volume::of(&dir).map_err(|error| {
-                format!("Cannot inspect {}: {error}", current.display())
-            })?;
-            if !top.contains(&volume) {
-                return Err(format!(
-                    "Cannot inspect {}: another filesystem is mounted there",
-                    current.display()
-                ));
-            }
-            visit(&current, Some(dir.as_fd()))?;
-            frames.push(listing(dir).map_err(|error| {
-                format!("Cannot list {}: {error}", current.display())
-            })?);
-        } else {
-            visit(&current, None)?;
-            current.pop();
-        }
-    }
-    Ok(())
+    walk_dir(dir, path.to_owned(), &top, budget, visitor, metrics)
 }
 
-#[cfg(target_os = "macos")]
-type Listing = crate::macos::ReadDir;
-#[cfg(not(target_os = "macos"))]
-type Listing = Dir;
-
-struct ListedEntry {
-    #[cfg(target_os = "macos")]
-    entry: crate::macos::Entry,
-    #[cfg(not(target_os = "macos"))]
-    entry: rustix::fs::DirEntry,
-    directory: bool,
+fn fail<T>(budget: &Budget<'_>, error: String) -> Result<T, String> {
+    budget.cancel();
+    Err(error)
 }
 
-impl ListedEntry {
-    fn name(&self) -> &std::ffi::OsStr {
-        #[cfg(target_os = "macos")]
-        return self.entry.file_name();
-        #[cfg(not(target_os = "macos"))]
-        std::ffi::OsStr::from_bytes(self.entry.file_name().to_bytes())
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "Match the fallible directory-stream constructor on other Unix platforms"
-)]
-fn listing(dir: OwnedFd) -> std::io::Result<Listing> {
-    let mut entries =
-        crate::macos::read_dir_from(dir, crate::macos::Clones::Off);
-    // Each directory is reopened without following links and checked against
-    // the root volume before descent. A second metadata read in the listing
-    // would duplicate that check and could not replace it.
-    entries.use_listed_directories();
-    Ok(entries)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn listing(dir: OwnedFd) -> std::io::Result<Listing> {
-    Ok(Dir::new(dir)?)
-}
-
-#[allow(
-    clippy::unnecessary_wraps,
-    reason = "The directory-stream handle accessor can fail on other Unix platforms"
-)]
-fn listing_fd(entries: &Listing) -> std::io::Result<BorrowedFd<'_>> {
-    #[cfg(target_os = "macos")]
-    return Ok(entries.fd());
-    #[cfg(not(target_os = "macos"))]
-    Ok(entries.fd()?)
-}
-
-#[cfg(target_os = "macos")]
-fn next_entry(entries: &mut Listing) -> std::io::Result<Option<ListedEntry>> {
-    entries.next().transpose().map(|entry| {
-        entry.map(|entry| ListedEntry {
-            directory: entry.kind() == crate::macos::Kind::Directory,
-            entry,
-        })
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn next_entry(entries: &mut Listing) -> std::io::Result<Option<ListedEntry>> {
+fn walk_dir<V: Visitor>(
+    mut dir: OwnedFd,
+    mut current: PathBuf,
+    top: &Volume,
+    budget: &Budget<'_>,
+    visitor: &V,
+    metrics: &WalkMetrics,
+) -> Result<(), String> {
     loop {
-        let Some(entry) = entries.next() else {
-            return Ok(None);
-        };
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == c"." || name == c".." {
-            continue;
+        if budget.stopped() {
+            return Ok(());
         }
-        let stat = entry_stat(listing_fd(entries)?, name)?;
-        return Ok(Some(ListedEntry {
-            entry,
-            directory: FileType::from_raw_mode(stat.st_mode)
-                == FileType::Directory,
-        }));
+        budget.claim(1)?;
+        let mut state = match visitor.enter_dir(&current) {
+            Ok(state) => state,
+            Err(error) => return fail(budget, error),
+        };
+        let mut listing = match open_listing(dir, metrics) {
+            Ok(listing) => listing,
+            Err(error) => {
+                return fail(
+                    budget,
+                    format!("Cannot list {}: {error}", current.display()),
+                );
+            }
+        };
+        let mut subdirs: Vec<CString> = Vec::new();
+        let mut non_dirs = 0_usize;
+        let mut bound_error: Option<String> = None;
+
+        while let Some(entry) = listing.next() {
+            if budget.stopped() {
+                return Ok(());
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    return fail(
+                        budget,
+                        format!("Cannot list {}: {error}", current.display()),
+                    );
+                }
+            };
+            let name = entry.file_name();
+            if name == c"." || name == c".." {
+                continue;
+            }
+            let mut kind = entry.file_type();
+            if kind == FileType::Unknown {
+                let parent = match listing.fd() {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        return fail(
+                            budget,
+                            format!(
+                                "Cannot inspect {}: {error}",
+                                current.display()
+                            ),
+                        );
+                    }
+                };
+                let stat = match entry_stat(parent, name, metrics) {
+                    Ok(stat) => stat,
+                    Err(error) => {
+                        let entry_path =
+                            current.join(OsStr::from_bytes(name.to_bytes()));
+                        return fail(
+                            budget,
+                            format!(
+                                "Cannot inspect {}: {error}",
+                                entry_path.display()
+                            ),
+                        );
+                    }
+                };
+                kind = FileType::from_raw_mode(stat.st_mode);
+            }
+            let os_name = OsStr::from_bytes(name.to_bytes());
+            visitor.see_child(&mut state, &current, os_name, kind);
+            if kind == FileType::Directory {
+                subdirs.push(name.to_owned());
+            } else {
+                non_dirs += 1;
+                if non_dirs >= BUDGET_BATCH {
+                    if let Err(error) = budget.claim(non_dirs) {
+                        bound_error = Some(error);
+                        break;
+                    }
+                    non_dirs = 0;
+                }
+            }
+        }
+
+        let dir_fd = match listing.fd() {
+            Ok(fd) => fd,
+            Err(error) => {
+                return fail(
+                    budget,
+                    format!("Cannot inspect {}: {error}", current.display()),
+                );
+            }
+        };
+        // Check this directory's own shape before failing on children's budget
+        // so a relocated cache root is still recognized even if it holds more
+        // files than the selection bound.
+        if let Err(error) = visitor.finish_dir(&current, dir_fd, state, metrics)
+        {
+            return fail(budget, error);
+        }
+        if let Some(error) = bound_error {
+            return Err(error);
+        }
+        if non_dirs > 0 {
+            budget.claim(non_dirs)?;
+        }
+        if budget.stopped() {
+            return Ok(());
+        }
+
+        match subdirs.len() {
+            0 => return Ok(()),
+            1 => {
+                let child_name = &subdirs[0];
+                let child_path =
+                    current.join(OsStr::from_bytes(child_name.as_bytes()));
+                let child_dir =
+                    match open_child(dir_fd, child_name, &child_path, top) {
+                        Ok(fd) => fd,
+                        Err(error) => return fail(budget, error),
+                    };
+                drop(listing);
+                dir = child_dir;
+                current = child_path;
+            }
+            _ => {
+                // Keep one duplicated parent fd while dropping `Dir` (`!Sync`)
+                // so workers open children one at a time via `openat` without
+                // holding one descriptor per sibling.
+                let parent_fd = match rustix::io::fcntl_dupfd_cloexec(dir_fd, 0)
+                {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        return fail(
+                            budget,
+                            format!(
+                                "Cannot inspect {}: {error}",
+                                current.display()
+                            ),
+                        );
+                    }
+                };
+                drop(listing);
+                return subdirs.par_iter().try_for_each(|child_name| {
+                    if budget.stopped() {
+                        return Ok(());
+                    }
+                    let child_path =
+                        current.join(OsStr::from_bytes(child_name.as_bytes()));
+                    let child_dir = match open_child(
+                        parent_fd.as_fd(),
+                        child_name,
+                        &child_path,
+                        top,
+                    ) {
+                        Ok(fd) => fd,
+                        Err(error) => return fail(budget, error),
+                    };
+                    walk_dir(
+                        child_dir, child_path, top, budget, visitor, metrics,
+                    )
+                });
+            }
+        }
     }
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
-    use super::*;
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
     use proptest::prelude::*;
 
+    use super::*;
+
+    fn pool(threads: usize) -> rayon::ThreadPool {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("pool")
+    }
+
+    struct Recorder {
+        found: Mutex<BTreeMap<PathBuf, bool>>,
+    }
+
+    impl Recorder {
+        fn new() -> Self {
+            Self {
+                found: Mutex::new(BTreeMap::new()),
+            }
+        }
+
+        fn into_map(self) -> BTreeMap<PathBuf, bool> {
+            self.found.into_inner().expect("recorder")
+        }
+    }
+
+    impl Visitor for Recorder {
+        type DirState = ();
+
+        fn visit_non_dir(&self, path: &Path) -> Result<(), String> {
+            self.found
+                .lock()
+                .expect("recorder")
+                .insert(path.to_owned(), false);
+            Ok(())
+        }
+
+        fn enter_dir(&self, path: &Path) -> Result<(), String> {
+            self.found
+                .lock()
+                .expect("recorder")
+                .insert(path.to_owned(), true);
+            Ok(())
+        }
+
+        fn see_child(
+            &self,
+            (): &mut (),
+            dir_path: &Path,
+            name: &OsStr,
+            kind: FileType,
+        ) {
+            if kind != FileType::Directory {
+                self.found
+                    .lock()
+                    .expect("recorder")
+                    .insert(dir_path.join(name), false);
+            }
+        }
+
+        fn finish_dir(
+            &self,
+            _: &Path,
+            _: BorrowedFd<'_>,
+            (): (),
+            _: &WalkMetrics,
+        ) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     fn bulk_inspection_refuses_a_real_nested_mount_before_visiting_it() {
         use std::os::unix::fs::MetadataExt as _;
@@ -192,14 +506,15 @@ mod tests {
             std::fs::metadata(&root).expect("root device").dev(),
             std::fs::metadata(&mounted).expect("mounted device").dev()
         );
-        let mut visited = Vec::new();
-        let reason = inspect(&root, |path, _| {
-            visited.push(path.to_owned());
-            Ok(())
-        })
-        .expect_err("foreign volume");
+        let recorder = Recorder::new();
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        let reason = inspect(&root, &budget, &recorder, &metrics)
+            .expect_err("foreign volume");
         assert!(reason.contains("another filesystem"), "{reason}");
-        assert!(!visited.iter().any(|path| path.starts_with(&mounted)));
+        let seen = recorder.into_map();
+        assert!(!seen.keys().any(|path| path.starts_with(&mounted)));
         assert_eq!(
             std::fs::read(&foreign).expect("untouched"),
             b"outside the root volume"
@@ -208,6 +523,42 @@ mod tests {
 
     #[test]
     fn bulk_inspection_refuses_a_directory_renamed_after_listing() {
+        struct RenameSibling {
+            root: PathBuf,
+            renamed: AtomicBool,
+        }
+
+        impl Visitor for RenameSibling {
+            type DirState = ();
+
+            fn enter_dir(&self, path: &Path) -> Result<(), String> {
+                if path != self.root
+                    && !self.renamed.swap(true, Ordering::SeqCst)
+                {
+                    let other = if path.ends_with("a") { "b" } else { "a" };
+                    std::fs::rename(
+                        self.root.join(other),
+                        self.root.join("new"),
+                    )
+                    .expect("rename listed sibling");
+                }
+                Ok(())
+            }
+
+            fn see_child(&self, (): &mut (), _: &Path, _: &OsStr, _: FileType) {
+            }
+
+            fn finish_dir(
+                &self,
+                _: &Path,
+                _: BorrowedFd<'_>,
+                (): (),
+                _: &WalkMetrics,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
         let temp = tempfile::tempdir_in("/tmp").expect("fixture");
         let root = temp.path().canonicalize().expect("root");
         for name in ["a", "b"] {
@@ -216,28 +567,133 @@ mod tests {
             std::fs::write(dir.join("payload"), b"still selected")
                 .expect("file");
         }
-        let mut renamed = false;
-        let error = inspect(&root, |path, dir| {
-            if !renamed && path != root && dir.is_some() {
-                // Both entries fit the bulk buffer. Move whichever listed
-                // name the inspector has yet to open.
-                let other = if path.ends_with("a") { "b" } else { "a" };
-                std::fs::rename(root.join(other), root.join("new"))
-                    .expect("rename listed sibling");
-                renamed = true;
-            }
-            Ok(())
-        })
-        .expect_err("inspection missed the renamed directory");
+        let visitor = RenameSibling {
+            root: root.clone(),
+            renamed: AtomicBool::new(false),
+        };
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        let error = pool(1)
+            .install(|| {
+                inspect_in_current_pool(&root, &budget, &visitor, &metrics)
+            })
+            .expect_err("inspection missed the renamed directory");
         assert!(error.contains("Cannot open"), "{error}");
         assert!(root.join("new/payload").is_file());
     }
 
-    fn oracle(
-        path: &Path,
-        relative: &Path,
-        out: &mut std::collections::BTreeMap<std::path::PathBuf, bool>,
-    ) {
+    /// Branching directories must actually fan out across workers instead of
+    /// serializing on one thread. Two sibling branches synchronize on a timed
+    /// condvar: parallel execution finishes immediately, while a sequential
+    /// walk never reaches two concurrent branches.
+    #[test]
+    fn inspection_fans_out_across_parallel_workers() {
+        struct Rendezvous {
+            root: PathBuf,
+            state: Mutex<usize>,
+            ready: Condvar,
+        }
+
+        impl Visitor for Rendezvous {
+            type DirState = ();
+
+            #[allow(
+                clippy::significant_drop_tightening,
+                reason = "Condvar::wait_timeout_while consumes the MutexGuard"
+            )]
+            fn enter_dir(&self, path: &Path) -> Result<(), String> {
+                if path == self.root {
+                    return Ok(());
+                }
+                let reached = {
+                    let mut active = self.state.lock().expect("state");
+                    *active += 1;
+                    if *active >= 2 {
+                        drop(active);
+                        self.ready.notify_all();
+                        true
+                    } else {
+                        let (guard, _) = self
+                            .ready
+                            .wait_timeout_while(
+                                active,
+                                Duration::from_secs(2),
+                                |count| *count < 2,
+                            )
+                            .expect("wait");
+                        *guard >= 2
+                    }
+                };
+                if !reached {
+                    return Err(
+                        "sibling branches did not run in parallel".into()
+                    );
+                }
+                Ok(())
+            }
+
+            fn see_child(&self, (): &mut (), _: &Path, _: &OsStr, _: FileType) {
+            }
+
+            fn finish_dir(
+                &self,
+                _: &Path,
+                _: BorrowedFd<'_>,
+                (): (),
+                _: &WalkMetrics,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        std::fs::create_dir(root.join("branch-a")).expect("branch-a");
+        std::fs::create_dir(root.join("branch-b")).expect("branch-b");
+        let visitor = Rendezvous {
+            root: root.clone(),
+            state: Mutex::new(0),
+            ready: Condvar::new(),
+        };
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        pool(2)
+            .install(|| {
+                inspect_in_current_pool(&root, &budget, &visitor, &metrics)
+            })
+            .expect("branches ran concurrently");
+        assert_eq!(metrics.dir_listings(), 3);
+    }
+
+    /// A wide directory with hundreds of subdirectories must not hold one
+    /// descriptor per sibling and hit `EMFILE`.
+    #[test]
+    fn inspection_handles_wide_directories_without_exhausting_descriptors() {
+        let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        let width = 400_usize;
+        for index in 0..width {
+            let child = root.join(format!("dir-{index:03}"));
+            std::fs::create_dir(&child).expect("child");
+            std::fs::write(child.join("leaf"), b"x").expect("leaf");
+        }
+        let recorder = Recorder::new();
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        pool(8)
+            .install(|| {
+                inspect_in_current_pool(&root, &budget, &recorder, &metrics)
+            })
+            .expect("wide directory");
+        assert_eq!(visited.load(Ordering::Relaxed), 1 + width * 2);
+        assert_eq!(metrics.dir_listings(), 1 + width);
+        assert!(metrics.entry_stats() <= 1);
+    }
+
+    fn oracle(path: &Path, relative: &Path, out: &mut BTreeMap<PathBuf, bool>) {
         let directory = std::fs::symlink_metadata(path)
             .expect("oracle metadata")
             .is_dir();
@@ -257,36 +713,54 @@ mod tests {
             ..ProptestConfig::default()
         })]
 
-        // A flat listing must agree with the filesystem without one metadata
-        // syscall per file. This operation bound is independent of disk speed.
+        // A flat listing with both files and symlinks must agree with the
+        // filesystem without per-file or per-symlink metadata syscalls.
+        // This operation bound is independent of disk speed.
         #[test]
         fn bulk_inspection_matches_the_filesystem_without_per_file_stats(
-            files in 2_usize..80,
+            files in 2_usize..40,
+            links in 2_usize..40,
         ) {
             let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+            let outside = tempfile::tempdir_in("/tmp").expect("outside");
             let root = temp.path().canonicalize().expect("root");
-            let mut expected = std::collections::BTreeSet::new();
+            let mut expected = BTreeSet::new();
             expected.insert(root.clone());
             for index in 0..files {
                 let path = root.join(format!("file-{index}"));
                 std::fs::write(&path, [b'x'; 17]).expect("file");
                 expected.insert(path);
             }
-            let mut found = std::collections::BTreeSet::new();
-            ENTRY_STATS.set(0);
-            crate::macos::LISTING_STATS.set(0);
-            inspect(&root, |path, _| {
-                found.insert(path.to_owned());
-                Ok(())
-            }).expect("inspect");
+            for index in 0..links {
+                let path = root.join(format!("link-{index}"));
+                let target = match index % 3 {
+                    0 => root.join("file-0"),
+                    1 => outside.path().to_path_buf(),
+                    _ => PathBuf::from("dangling-target"),
+                };
+                std::os::unix::fs::symlink(target, &path).expect("symlink");
+                expected.insert(path);
+            }
+            let recorder = Recorder::new();
+            let visited = AtomicUsize::new(0);
+            let budget = Budget::new(&visited, usize::MAX);
+            let metrics = WalkMetrics::default();
+            inspect(&root, &budget, &recorder, &metrics).expect("inspect");
+            let found: BTreeSet<_> = recorder.into_map().into_keys().collect();
             prop_assert_eq!(found, expected);
-            let calls = ENTRY_STATS.get() + crate::macos::LISTING_STATS.get();
-            prop_assert!(calls <= 1,
-                "listing {} files made {} individual stats", files, calls);
+            prop_assert_eq!(metrics.dir_listings(), 1);
+            prop_assert!(
+                metrics.entry_stats() <= 1,
+                "listing {} files and {} symlinks made {} individual stats",
+                files,
+                links,
+                metrics.entry_stats()
+            );
         }
 
-        // A second traversal, using lstat and no bulk attributes, is the
-        // oracle for descendants and link boundaries under both root aliases.
+        // A second traversal, using lstat and no d_type shortcut, is the
+        // oracle for descendants and link boundaries under both root aliases
+        // and both single-worker and multi-worker pools.
         #[test]
         fn bulk_inspection_matches_a_nofollow_oracle(
             kinds in prop::collection::vec(0_u8..4, 1..40),
@@ -309,16 +783,43 @@ mod tests {
                 }
             }
             let canonical = temp.path().canonicalize().expect("canonical");
-            let mut expected = std::collections::BTreeMap::new();
+            let mut expected = BTreeMap::new();
             oracle(&canonical, Path::new(""), &mut expected);
-            for root in [temp.path(), canonical.as_path()] {
-                let mut found = std::collections::BTreeMap::new();
-                inspect(root, |path, directory| {
-                    found.insert(path.strip_prefix(root).expect("under root")
-                        .to_owned(), directory.is_some());
-                    Ok(())
-                }).expect("inspect");
-                prop_assert_eq!(&found, &expected);
+            let expected_dirs = expected.values().filter(|&&dir| dir).count();
+            for threads in [1, 4] {
+                let workers = pool(threads);
+                for root in [temp.path(), canonical.as_path()] {
+                    let recorder = Recorder::new();
+                    let visited = AtomicUsize::new(0);
+                    let budget = Budget::new(&visited, usize::MAX);
+                    let metrics = WalkMetrics::default();
+                    workers
+                        .install(|| {
+                            inspect_in_current_pool(
+                                root, &budget, &recorder, &metrics,
+                            )
+                        })
+                        .expect("inspect");
+                    let found: BTreeMap<_, _> = recorder
+                        .into_map()
+                        .into_iter()
+                        .map(|(path, is_dir)| {
+                            (
+                                path.strip_prefix(root)
+                                    .expect("under root")
+                                    .to_owned(),
+                                is_dir,
+                            )
+                        })
+                        .collect();
+                    prop_assert_eq!(&found, &expected);
+                    prop_assert_eq!(
+                        visited.load(Ordering::Relaxed),
+                        expected.len()
+                    );
+                    prop_assert_eq!(metrics.dir_listings(), expected_dirs);
+                    prop_assert!(metrics.entry_stats() <= 1);
+                }
             }
             prop_assert!(outside.path().join("keep").exists());
         }

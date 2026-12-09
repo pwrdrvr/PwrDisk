@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
+#[cfg(unix)]
+use std::sync::atomic::AtomicUsize;
 
 use serde::{Deserialize, Serialize};
 
@@ -70,12 +72,85 @@ fn raw_inspections_with<'a>(
     maximum: usize,
 ) -> impl Iterator<Item = Result<(), String>> + 'a {
     let roots = recognize::roots(environment);
-    let mut visited = 0;
+    #[cfg(unix)]
+    let visited = AtomicUsize::new(0);
+    #[cfg(not(unix))]
+    let mut visited = 0_usize;
     targets.iter().map(move |target| {
-        inspect_raw_target(target, environment, &roots, &mut visited, maximum)
+        #[cfg(unix)]
+        {
+            inspect_raw_target(
+                target,
+                environment,
+                &roots,
+                &visited,
+                maximum,
+                &crate::removal::WalkMetrics::new(),
+                false,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            inspect_raw_target(
+                target,
+                environment,
+                &roots,
+                &mut visited,
+                maximum,
+            )
+        }
     })
 }
 
+#[cfg(all(test, unix))]
+fn inspect_raw_on_current_pool(
+    targets: &[Target],
+    environment: &Environment,
+    maximum: usize,
+    metrics: &crate::removal::WalkMetrics,
+) -> Vec<Result<(), String>> {
+    let roots = recognize::roots(environment);
+    let visited = AtomicUsize::new(0);
+    targets
+        .iter()
+        .map(|target| {
+            inspect_raw_target(
+                target,
+                environment,
+                &roots,
+                &visited,
+                maximum,
+                metrics,
+                true,
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Quote paths and expose controls in safety refusals"
+)]
+fn inspect_raw_target(
+    target: &Target,
+    environment: &Environment,
+    roots: &[(Owner, PathBuf)],
+    visited: &AtomicUsize,
+    maximum: usize,
+    metrics: &crate::removal::WalkMetrics,
+    current_pool: bool,
+) -> Result<(), String> {
+    #[cfg(test)]
+    tests::record_raw_target(&target.path);
+    if let Some(reason) = recognize::inspection_with(&target.path, environment)
+    {
+        return Err(format!("{:?}: {reason}", target.path));
+    }
+    inspect_raw_tree(target, roots, visited, maximum, metrics, current_pool)
+}
+
+#[cfg(not(unix))]
 #[allow(
     clippy::unnecessary_debug_formatting,
     reason = "Quote paths and expose controls in safety refusals"
@@ -97,29 +172,90 @@ fn inspect_raw_target(
 }
 
 #[cfg(unix)]
+struct RawCacheVisitor<'a> {
+    roots: &'a [(Owner, PathBuf)],
+}
+
+#[cfg(unix)]
+impl RawCacheVisitor<'_> {
+    fn refusal(path: &Path, owner: Owner) -> String {
+        format!(
+            "{}: the {} inside can be cleaned with `{}`; choose Cache cleanup for it",
+            path.display(),
+            owner.label(),
+            owner.command_label()
+        )
+    }
+}
+
+#[cfg(unix)]
+impl crate::removal::WalkVisitor for RawCacheVisitor<'_> {
+    type DirState = recognize::ShapeScan;
+
+    fn enter_dir(&self, path: &Path) -> Result<Self::DirState, String> {
+        if let Some(owner) = recognize::cleanable_direct(path, self.roots) {
+            return Err(Self::refusal(path, owner));
+        }
+        Ok(recognize::ShapeScan::default())
+    }
+
+    fn see_child(
+        &self,
+        state: &mut Self::DirState,
+        _: &Path,
+        name: &std::ffi::OsStr,
+        kind: rustix::fs::FileType,
+    ) {
+        state.observe(name, kind);
+    }
+
+    fn finish_dir(
+        &self,
+        path: &Path,
+        dir: std::os::fd::BorrowedFd<'_>,
+        state: Self::DirState,
+        metrics: &crate::removal::WalkMetrics,
+    ) -> Result<(), String> {
+        if let Some(owner) = state.finish(dir, metrics) {
+            return Err(Self::refusal(path, owner));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
 fn inspect_raw_tree(
     target: &Target,
     roots: &[(Owner, PathBuf)],
-    visited: &mut usize,
+    visited: &AtomicUsize,
     maximum: usize,
+    metrics: &crate::removal::WalkMetrics,
+    current_pool: bool,
 ) -> Result<(), String> {
-    crate::removal::inspect(&target.path, |path, dir| {
-        *visited += 1;
-        if *visited > maximum {
-            return Err("Raw removal inspection exceeded its bound; inspect a smaller selection".into());
-        }
-        if let Some(dir) = dir
-            && let Some(owner) = recognize::cleanable_root_at(path, roots, dir)?
-        {
-            return Err(format!(
-                "{}: the {} inside can be cleaned with `{}`; choose Cache cleanup for it",
-                path.display(),
-                owner.label(),
-                owner.command_label()
-            ));
-        }
-        Ok(())
-    })
+    // Only roots nested beneath `target.path` can ever match a descendant
+    // path constructed during this walk.
+    let target_roots: Vec<_> = roots
+        .iter()
+        .filter(|(owner, root)| {
+            owner.has_cleanup() && root.starts_with(&target.path)
+        })
+        .cloned()
+        .collect();
+    let visitor = RawCacheVisitor {
+        roots: &target_roots,
+    };
+    let budget = crate::removal::WalkBudget::new(visited, maximum);
+    #[cfg(test)]
+    if current_pool {
+        return crate::removal::inspect_in_current_pool(
+            &target.path,
+            &budget,
+            &visitor,
+            metrics,
+        );
+    }
+    let _ = current_pool;
+    crate::removal::inspect(&target.path, &budget, &visitor, metrics)
 }
 
 #[cfg(not(unix))]

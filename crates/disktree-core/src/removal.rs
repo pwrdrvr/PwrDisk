@@ -27,8 +27,12 @@ use std::thread;
 
 #[cfg(unix)]
 mod walk;
+#[cfg(all(test, unix))]
+pub(crate) use walk::inspect_in_current_pool;
 #[cfg(unix)]
-pub(crate) use walk::inspect;
+pub(crate) use walk::{
+    Budget as WalkBudget, Visitor as WalkVisitor, WalkMetrics, inspect,
+};
 
 #[cfg(test)]
 thread_local! {

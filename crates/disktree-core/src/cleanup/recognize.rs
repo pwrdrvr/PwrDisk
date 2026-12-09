@@ -206,10 +206,7 @@ fn shapes_with(
         {
             found.push(Owner::Pnpm);
         }
-        if name.split('.').count() == 3
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        if is_cypress_version(name)
             && (is_dir(&path.join("Cypress.app"))
                 || is_file(&path.join("Cypress/Cypress")))
         {
@@ -219,57 +216,174 @@ fn shapes_with(
     found
 }
 
-/// Shape reads must use the same handle as traversal: a full-path lookup
-/// here would silently miss relocated caches beyond `PATH_MAX`.
+fn is_cypress_version(name: &str) -> bool {
+    let digits = |part: &str| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = name.split('.');
+    parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts.next().is_none()
+}
+
+/// Bound fallback metadata probes per directory even on adversarial listings
+/// full of version-numbered folders or symlinks.
 #[cfg(unix)]
-pub(super) fn cleanable_root_at(
+const SHAPE_PROBE_LIMIT: usize = 32;
+
+/// Cleanable cache identified by configured root or unique directory name
+/// before listing `directory`.
+#[cfg(unix)]
+pub(super) fn cleanable_direct(
     directory: &Path,
     roots: &[(Owner, PathBuf)],
-    dir: std::os::fd::BorrowedFd<'_>,
-) -> Result<Option<Owner>, String> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    use rustix::fs::{AtFlags, Dir, FileType, statat};
-
-    if let Some(owner) = roots
+) -> Option<Owner> {
+    roots
         .iter()
         .find(|(owner, root)| owner.has_cleanup() && root == directory)
         .map(|(owner, _)| *owner)
         .or_else(|| named_owner(directory).filter(|owner| owner.has_cleanup()))
-    {
-        return Ok(Some(owner));
-    }
-    let failure = |error| {
-        format!(
-            "Cannot inspect cache layout at {}: {error}",
-            directory.display()
-        )
-    };
-    let mut names = Vec::new();
-    for entry in Dir::read_from(dir).map_err(failure)? {
-        let entry = entry.map_err(failure)?;
-        let name = entry.file_name();
-        if name != c"." && name != c".." {
-            names.push(std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned());
-            if names.len() == 32 {
-                break;
+}
+
+/// Single-pass layout detector for cleanable caches (`Pip`, `Uv`, `Cypress`).
+///
+/// Consumes entries from the walk's own directory listing so ordinary and
+/// decoy directories never reopen the directory or issue metadata probes.
+/// Probes run against the open directory descriptor so relocated caches
+/// beyond `PATH_MAX` are recognized without full-path lookups.
+#[cfg(unix)]
+#[derive(Debug, Default)]
+pub(super) struct ShapeScan {
+    wheels: Option<rustix::fs::FileType>,
+    http: Option<rustix::fs::FileType>,
+    http_v2: Option<rustix::fs::FileType>,
+    tag: Option<rustix::fs::FileType>,
+    uv_dir: bool,
+    uv_links: Vec<std::ffi::OsString>,
+    cypress: Vec<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl ShapeScan {
+    pub(super) fn observe(
+        &mut self,
+        name: &std::ffi::OsStr,
+        kind: rustix::fs::FileType,
+    ) {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        use rustix::fs::FileType;
+
+        // Regular files can only ever match `CACHEDIR.TAG`; skip UTF-8 and
+        // directory-only layout checks on the ~85% of entries that are files.
+        if kind == FileType::RegularFile {
+            if name.as_bytes() == TAG.as_bytes() {
+                self.tag = Some(kind);
+            }
+            return;
+        }
+        if !matches!(
+            kind,
+            FileType::Directory | FileType::Symlink | FileType::Unknown
+        ) {
+            return;
+        }
+        let Some(text) = name.to_str() else {
+            return;
+        };
+        match text {
+            "wheels" => self.wheels = Some(kind),
+            "http" => self.http = Some(kind),
+            "http-v2" => self.http_v2 = Some(kind),
+            TAG => self.tag = Some(kind),
+            _ => {}
+        }
+        if !self.uv_dir && uv_bucket(text) {
+            match kind {
+                FileType::Directory => {
+                    self.uv_dir = true;
+                    self.uv_links.clear();
+                }
+                FileType::Symlink | FileType::Unknown
+                    if self.uv_links.len() < SHAPE_PROBE_LIMIT =>
+                {
+                    self.uv_links.push(name.to_owned());
+                }
+                _ => {}
             }
         }
+        if self.cypress.len() < SHAPE_PROBE_LIMIT && is_cypress_version(text) {
+            self.cypress.push(name.to_owned());
+        }
     }
-    // Metadata probes describe the layout only; traversal itself never
-    // follows a link. Match the path-based recognition used by proposals.
-    let kind = |path: &Path| {
-        statat(dir, path, AtFlags::empty())
-            .ok()
-            .map(|stat| FileType::from_raw_mode(stat.st_mode))
-    };
-    Ok(shapes_with(
-        names.into_iter(),
-        |path| kind(path) == Some(FileType::Directory),
-        |path| kind(path) == Some(FileType::RegularFile),
-    )
-    .into_iter()
-    .find(|owner| owner.has_cleanup()))
+
+    pub(super) fn finish(
+        self,
+        dir: std::os::fd::BorrowedFd<'_>,
+        metrics: &crate::removal::WalkMetrics,
+    ) -> Option<Owner> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        // Metadata probes describe the layout only; traversal itself never
+        // follows a link. Match the path-based recognition used by proposals.
+        let probe = |path: &Path| {
+            metrics.record_shape_stat();
+            statat(dir, path, AtFlags::empty())
+                .ok()
+                .map(|stat| FileType::from_raw_mode(stat.st_mode))
+        };
+        let is_dir = |name: &Path, kind: FileType| match kind {
+            FileType::Directory => true,
+            FileType::Symlink | FileType::Unknown => {
+                probe(name) == Some(FileType::Directory)
+            }
+            _ => false,
+        };
+        let is_file = |name: &Path, kind: FileType| match kind {
+            FileType::RegularFile => true,
+            FileType::Symlink | FileType::Unknown => {
+                probe(name) == Some(FileType::RegularFile)
+            }
+            _ => false,
+        };
+
+        if let Some(wheels) = self.wheels
+            && (self.http_v2.is_some() || self.http.is_some())
+            && is_dir(Path::new("wheels"), wheels)
+            && (self
+                .http_v2
+                .is_some_and(|kind| is_dir(Path::new("http-v2"), kind))
+                || self
+                    .http
+                    .is_some_and(|kind| is_dir(Path::new("http"), kind)))
+        {
+            return Some(Owner::Pip);
+        }
+
+        if let Some(tag) = self.tag
+            && (self.uv_dir || !self.uv_links.is_empty())
+            && is_file(Path::new(TAG), tag)
+            && (self.uv_dir
+                || self.uv_links.iter().any(|name| {
+                    probe(Path::new(name)) == Some(FileType::Directory)
+                }))
+        {
+            return Some(Owner::Uv);
+        }
+
+        for version in &self.cypress {
+            let path = Path::new(version);
+            if probe(&path.join("Cypress.app")) == Some(FileType::Directory)
+                || probe(&path.join("Cypress/Cypress"))
+                    == Some(FileType::RegularFile)
+            {
+                return Some(Owner::Cypress);
+            }
+        }
+
+        None
+    }
 }
 
 /// The cleanable owner whose cache starts at `directory` by its name or
