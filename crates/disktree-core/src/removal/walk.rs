@@ -5,15 +5,15 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
-use rayon::prelude::*;
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Stat, statat};
 
 use super::{Volume, open_dir};
 
-/// Non-directory entries batched before updating the shared selection budget,
-/// avoiding cache-line contention across workers while still stopping wide
-/// directories near `maximum`.
+/// Entries batched before updating the shared selection budget, avoiding
+/// cache-line contention across workers while still stopping wide directories
+/// near `maximum`.
 const BUDGET_BATCH: usize = 256;
 
 const BOUND_ERROR: &str =
@@ -28,6 +28,9 @@ pub struct WalkMetrics {
     dir_listings: AtomicUsize,
     entry_stats: AtomicUsize,
     shape_stats: AtomicUsize,
+    entries_read: AtomicUsize,
+    open_dirs: AtomicUsize,
+    peak_open_dirs: AtomicUsize,
 }
 
 #[cfg(test)]
@@ -37,6 +40,9 @@ impl WalkMetrics {
             dir_listings: AtomicUsize::new(0),
             entry_stats: AtomicUsize::new(0),
             shape_stats: AtomicUsize::new(0),
+            entries_read: AtomicUsize::new(0),
+            open_dirs: AtomicUsize::new(0),
+            peak_open_dirs: AtomicUsize::new(0),
         }
     }
 
@@ -52,6 +58,19 @@ impl WalkMetrics {
         self.shape_stats.fetch_add(1, Ordering::Relaxed);
     }
 
+    pub fn record_entry_read(&self) {
+        self.entries_read.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_open_dir(&self) {
+        let open = self.open_dirs.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_open_dirs.fetch_max(open, Ordering::Relaxed);
+    }
+
+    pub fn record_close_dir(&self) {
+        self.open_dirs.fetch_sub(1, Ordering::Relaxed);
+    }
+
     pub fn dir_listings(&self) -> usize {
         self.dir_listings.load(Ordering::Relaxed)
     }
@@ -62,6 +81,18 @@ impl WalkMetrics {
 
     pub fn shape_stats(&self) -> usize {
         self.shape_stats.load(Ordering::Relaxed)
+    }
+
+    pub fn entries_read(&self) -> usize {
+        self.entries_read.load(Ordering::Relaxed)
+    }
+
+    pub fn open_dirs(&self) -> usize {
+        self.open_dirs.load(Ordering::Relaxed)
+    }
+
+    pub fn peak_open_dirs(&self) -> usize {
+        self.peak_open_dirs.load(Ordering::Relaxed)
     }
 }
 
@@ -84,6 +115,89 @@ impl WalkMetrics {
     pub const fn record_entry_stat(&self) {}
 
     pub const fn record_shape_stat(&self) {}
+
+    pub const fn record_entry_read(&self) {}
+
+    pub const fn record_open_dir(&self) {}
+
+    pub const fn record_close_dir(&self) {}
+}
+
+/// An open directory descriptor counted against [`WalkMetrics`] until closed
+/// or transferred into a [`TrackedDir`] stream.
+struct DirFd<'m> {
+    fd: Option<OwnedFd>,
+    metrics: &'m WalkMetrics,
+}
+
+impl<'m> DirFd<'m> {
+    fn open(
+        parent: impl std::os::fd::AsFd,
+        name: impl rustix::path::Arg,
+        metrics: &'m WalkMetrics,
+    ) -> rustix::io::Result<Self> {
+        let fd = open_dir(parent, name)?;
+        metrics.record_open_dir();
+        Ok(Self {
+            fd: Some(fd),
+            metrics,
+        })
+    }
+
+    fn dup(
+        fd: BorrowedFd<'_>,
+        metrics: &'m WalkMetrics,
+    ) -> rustix::io::Result<Self> {
+        let duplicated = rustix::io::fcntl_dupfd_cloexec(fd, 0)?;
+        metrics.record_open_dir();
+        Ok(Self {
+            fd: Some(duplicated),
+            metrics,
+        })
+    }
+
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_ref().expect("open directory").as_fd()
+    }
+
+    const fn owned(&self) -> &OwnedFd {
+        self.fd.as_ref().expect("open directory")
+    }
+
+    fn into_listing(mut self) -> std::io::Result<TrackedDir<'m>> {
+        let fd = self.fd.take().expect("open directory");
+        self.metrics.record_dir_listing();
+        match Dir::new(fd) {
+            Ok(dir) => Ok(TrackedDir {
+                dir,
+                metrics: self.metrics,
+            }),
+            Err(error) => {
+                // `Dir::new` consumes and closes `fd` on error.
+                self.metrics.record_close_dir();
+                Err(error.into())
+            }
+        }
+    }
+}
+
+impl Drop for DirFd<'_> {
+    fn drop(&mut self) {
+        if self.fd.is_some() {
+            self.metrics.record_close_dir();
+        }
+    }
+}
+
+struct TrackedDir<'m> {
+    dir: Dir,
+    metrics: &'m WalkMetrics,
+}
+
+impl Drop for TrackedDir<'_> {
+    fn drop(&mut self) {
+        self.metrics.record_close_dir();
+    }
 }
 
 /// Shared selection entry budget and per-target early cancellation flag.
@@ -113,6 +227,17 @@ impl<'a> Budget<'a> {
 
     fn cancel(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Batch size for the next listing chunk: `BUDGET_BATCH` when plenty of
+    /// budget remains, shrinking to `remaining + 1` near the cap so wide
+    /// directories stop reading right when the bound is crossed.
+    fn batch_limit(&self) -> usize {
+        let seen = self.visited.load(Ordering::Relaxed);
+        self.maximum
+            .saturating_sub(seen)
+            .saturating_add(1)
+            .min(BUDGET_BATCH)
     }
 
     fn claim(&self, count: usize) -> Result<(), String> {
@@ -164,21 +289,17 @@ fn entry_stat(
     statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
 }
 
-fn open_listing(dir: OwnedFd, metrics: &WalkMetrics) -> std::io::Result<Dir> {
-    metrics.record_dir_listing();
-    Ok(Dir::new(dir)?)
-}
-
-fn open_child(
+fn open_child<'m>(
     parent: BorrowedFd<'_>,
     name: &CStr,
     child_path: &Path,
     top: &Volume,
-) -> Result<OwnedFd, String> {
-    let dir = open_dir(parent, name).map_err(|error| {
+    metrics: &'m WalkMetrics,
+) -> Result<DirFd<'m>, String> {
+    let dir = DirFd::open(parent, name, metrics).map_err(|error| {
         format!("Cannot open {}: {error}", child_path.display())
     })?;
-    let volume = Volume::of(&dir).map_err(|error| {
+    let volume = Volume::of(dir.owned()).map_err(|error| {
         format!("Cannot inspect {}: {error}", child_path.display())
     })?;
     if !top.contains(&volume) {
@@ -190,14 +311,24 @@ fn open_child(
     Ok(dir)
 }
 
+fn record_error(
+    budget: &Budget<'_>,
+    first_error: &OnceLock<String>,
+    error: String,
+) {
+    let _ = first_error.set(error);
+    budget.cancel();
+}
+
 /// Inspect every entry without giving descendant paths to the kernel.
 ///
 /// Full paths can exceed `PATH_MAX` even though each component is legal.
 /// Each directory is listed once via `d_type`, falling back to `statat` only
 /// when the filesystem reports `FileType::Unknown`. Single-child chains loop
-/// in place with one descriptor, and branching directories share one
-/// duplicated parent descriptor across `scan::walk_pool` workers so open
-/// descriptors stay bounded by depth rather than width.
+/// in place with one descriptor, and branching directories spawn children onto
+/// `rayon::scope` with one shared `Arc<DirFd>` parent descriptor so neither
+/// worker call stacks nor open descriptors grow with directory width or
+/// branching depth.
 pub fn inspect<V: Visitor>(
     path: &Path,
     budget: &Budget<'_>,
@@ -225,77 +356,105 @@ pub fn inspect_in_current_pool<V: Visitor>(
         budget.claim(1)?;
         return visitor.visit_non_dir(path);
     }
-    let dir = open_dir(CWD, path).map_err(failure)?;
-    let top = Volume::of(&dir).map_err(|error| {
+    let dir = DirFd::open(CWD, path, metrics).map_err(failure)?;
+    let top = Volume::of(dir.owned()).map_err(|error| {
         format!("Cannot inspect {}: {error}", path.display())
     })?;
-    walk_dir(dir, path.to_owned(), &top, budget, visitor, metrics)
+    budget.claim(1)?;
+    let first_error = OnceLock::new();
+    rayon::scope(|scope| {
+        walk_dir(
+            scope,
+            dir,
+            path.to_owned(),
+            &top,
+            budget,
+            visitor,
+            metrics,
+            &first_error,
+        );
+    });
+    if let Some(error) = first_error.into_inner() {
+        return Err(error);
+    }
+    Ok(())
 }
 
-fn fail<T>(budget: &Budget<'_>, error: String) -> Result<T, String> {
-    budget.cancel();
-    Err(error)
-}
-
-fn walk_dir<V: Visitor>(
-    mut dir: OwnedFd,
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Scoped worker references stay flat instead of boxing a context"
+)]
+fn walk_dir<'scope, V: Visitor>(
+    scope: &rayon::Scope<'scope>,
+    mut dir: DirFd<'scope>,
     mut current: PathBuf,
-    top: &Volume,
-    budget: &Budget<'_>,
-    visitor: &V,
-    metrics: &WalkMetrics,
-) -> Result<(), String> {
+    top: &'scope Volume,
+    budget: &'scope Budget<'scope>,
+    visitor: &'scope V,
+    metrics: &'scope WalkMetrics,
+    first_error: &'scope OnceLock<String>,
+) {
     loop {
         if budget.stopped() {
-            return Ok(());
+            return;
         }
-        budget.claim(1)?;
         let mut state = match visitor.enter_dir(&current) {
             Ok(state) => state,
-            Err(error) => return fail(budget, error),
+            Err(error) => {
+                record_error(budget, first_error, error);
+                return;
+            }
         };
-        let mut listing = match open_listing(dir, metrics) {
+        let mut listing = match dir.into_listing() {
             Ok(listing) => listing,
             Err(error) => {
-                return fail(
+                record_error(
                     budget,
+                    first_error,
                     format!("Cannot list {}: {error}", current.display()),
                 );
+                return;
             }
         };
         let mut subdirs: Vec<CString> = Vec::new();
-        let mut non_dirs = 0_usize;
+        let mut pending_entries = 0_usize;
+        let mut flush_at = budget.batch_limit();
         let mut bound_error: Option<String> = None;
 
-        while let Some(entry) = listing.next() {
+        while let Some(entry) = listing.dir.next() {
             if budget.stopped() {
-                return Ok(());
+                return;
             }
             let entry = match entry {
                 Ok(entry) => entry,
                 Err(error) => {
-                    return fail(
+                    record_error(
                         budget,
+                        first_error,
                         format!("Cannot list {}: {error}", current.display()),
                     );
+                    return;
                 }
             };
             let name = entry.file_name();
             if name == c"." || name == c".." {
                 continue;
             }
+            metrics.record_entry_read();
             let mut kind = entry.file_type();
             if kind == FileType::Unknown {
-                let parent = match listing.fd() {
+                let parent = match listing.dir.fd() {
                     Ok(fd) => fd,
                     Err(error) => {
-                        return fail(
+                        record_error(
                             budget,
+                            first_error,
                             format!(
                                 "Cannot inspect {}: {error}",
                                 current.display()
                             ),
                         );
+                        return;
                     }
                 };
                 let stat = match entry_stat(parent, name, metrics) {
@@ -303,13 +462,15 @@ fn walk_dir<V: Visitor>(
                     Err(error) => {
                         let entry_path =
                             current.join(OsStr::from_bytes(name.to_bytes()));
-                        return fail(
+                        record_error(
                             budget,
+                            first_error,
                             format!(
                                 "Cannot inspect {}: {error}",
                                 entry_path.display()
                             ),
                         );
+                        return;
                     }
                 };
                 kind = FileType::from_raw_mode(stat.st_mode);
@@ -318,96 +479,137 @@ fn walk_dir<V: Visitor>(
             visitor.see_child(&mut state, &current, os_name, kind);
             if kind == FileType::Directory {
                 subdirs.push(name.to_owned());
-            } else {
-                non_dirs += 1;
-                if non_dirs >= BUDGET_BATCH {
-                    if let Err(error) = budget.claim(non_dirs) {
-                        bound_error = Some(error);
-                        break;
-                    }
-                    non_dirs = 0;
+            }
+            // Reserve both files and subdirectories against the selection
+            // budget during listing so a wide tree of subdirectories cannot
+            // drain an unbounded directory stream or grow `subdirs` past the
+            // cap. Each child directory is therefore already accounted for
+            // before its own `walk_dir` begins.
+            pending_entries += 1;
+            if pending_entries >= flush_at {
+                if let Err(error) = budget.claim(pending_entries) {
+                    bound_error = Some(error);
+                    break;
                 }
+                pending_entries = 0;
+                flush_at = budget.batch_limit();
             }
         }
 
-        let dir_fd = match listing.fd() {
+        let dir_fd = match listing.dir.fd() {
             Ok(fd) => fd,
             Err(error) => {
-                return fail(
+                record_error(
                     budget,
+                    first_error,
                     format!("Cannot inspect {}: {error}", current.display()),
                 );
+                return;
             }
         };
         // Check this directory's own shape before failing on children's budget
         // so a relocated cache root is still recognized even if it holds more
-        // files than the selection bound.
+        // entries than the selection bound.
         if let Err(error) = visitor.finish_dir(&current, dir_fd, state, metrics)
         {
-            return fail(budget, error);
+            record_error(budget, first_error, error);
+            return;
         }
         if let Some(error) = bound_error {
-            return Err(error);
+            record_error(budget, first_error, error);
+            return;
         }
-        if non_dirs > 0 {
-            budget.claim(non_dirs)?;
+        if pending_entries > 0
+            && let Err(error) = budget.claim(pending_entries)
+        {
+            record_error(budget, first_error, error);
+            return;
         }
         if budget.stopped() {
-            return Ok(());
+            return;
         }
 
         match subdirs.len() {
-            0 => return Ok(()),
+            0 => return,
             1 => {
                 let child_name = &subdirs[0];
                 let child_path =
                     current.join(OsStr::from_bytes(child_name.as_bytes()));
-                let child_dir =
-                    match open_child(dir_fd, child_name, &child_path, top) {
-                        Ok(fd) => fd,
-                        Err(error) => return fail(budget, error),
-                    };
+                let child_dir = match open_child(
+                    dir_fd,
+                    child_name,
+                    &child_path,
+                    top,
+                    metrics,
+                ) {
+                    Ok(fd) => fd,
+                    Err(error) => {
+                        record_error(budget, first_error, error);
+                        return;
+                    }
+                };
                 drop(listing);
                 dir = child_dir;
                 current = child_path;
             }
             _ => {
-                // Keep one duplicated parent fd while dropping `Dir` (`!Sync`)
-                // so workers open children one at a time via `openat` without
-                // holding one descriptor per sibling.
-                let parent_fd = match rustix::io::fcntl_dupfd_cloexec(dir_fd, 0)
-                {
-                    Ok(fd) => fd,
+                // Keep one shared parent fd while dropping `Dir` (`!Sync`),
+                // then spawn each child onto `scope` so branching trees never
+                // recurse on the worker stack and release `parent_fd` as soon
+                // as their direct children are opened.
+                let parent_fd = match DirFd::dup(dir_fd, metrics) {
+                    Ok(fd) => Arc::new(fd),
                     Err(error) => {
-                        return fail(
+                        record_error(
                             budget,
+                            first_error,
                             format!(
                                 "Cannot inspect {}: {error}",
                                 current.display()
                             ),
                         );
+                        return;
                     }
                 };
                 drop(listing);
-                return subdirs.par_iter().try_for_each(|child_name| {
-                    if budget.stopped() {
-                        return Ok(());
-                    }
-                    let child_path =
-                        current.join(OsStr::from_bytes(child_name.as_bytes()));
-                    let child_dir = match open_child(
-                        parent_fd.as_fd(),
-                        child_name,
-                        &child_path,
-                        top,
-                    ) {
-                        Ok(fd) => fd,
-                        Err(error) => return fail(budget, error),
-                    };
-                    walk_dir(
-                        child_dir, child_path, top, budget, visitor, metrics,
-                    )
-                });
+                let parent_path = Arc::new(current);
+                for child_name in subdirs {
+                    let parent_fd = Arc::clone(&parent_fd);
+                    let parent_path = Arc::clone(&parent_path);
+                    scope.spawn(move |scope| {
+                        if budget.stopped() {
+                            return;
+                        }
+                        let child_path = parent_path
+                            .join(OsStr::from_bytes(child_name.as_bytes()));
+                        let child_dir = match open_child(
+                            parent_fd.as_fd(),
+                            &child_name,
+                            &child_path,
+                            top,
+                            metrics,
+                        ) {
+                            Ok(fd) => fd,
+                            Err(error) => {
+                                record_error(budget, first_error, error);
+                                return;
+                            }
+                        };
+                        drop(parent_fd);
+                        drop(parent_path);
+                        walk_dir(
+                            scope,
+                            child_dir,
+                            child_path,
+                            top,
+                            budget,
+                            visitor,
+                            metrics,
+                            first_error,
+                        );
+                    });
+                }
+                return;
             }
         }
     }
@@ -513,6 +715,7 @@ mod tests {
         let reason = inspect(&root, &budget, &recorder, &metrics)
             .expect_err("foreign volume");
         assert!(reason.contains("another filesystem"), "{reason}");
+        assert_eq!(metrics.open_dirs(), 0);
         let seen = recorder.into_map();
         assert!(!seen.keys().any(|path| path.starts_with(&mounted)));
         assert_eq!(
@@ -580,6 +783,7 @@ mod tests {
             })
             .expect_err("inspection missed the renamed directory");
         assert!(error.contains("Cannot open"), "{error}");
+        assert_eq!(metrics.open_dirs(), 0);
         assert!(root.join("new/payload").is_file());
     }
 
@@ -665,15 +869,19 @@ mod tests {
             })
             .expect("branches ran concurrently");
         assert_eq!(metrics.dir_listings(), 3);
+        assert_eq!(metrics.open_dirs(), 0);
     }
 
-    /// A wide directory with hundreds of subdirectories must not hold one
-    /// descriptor per sibling and hit `EMFILE`.
+    /// A wide directory with hundreds of subdirectories must keep concurrent
+    /// open directory descriptors bounded by O(workers * depth), never
+    /// O(width). Tracking peak open descriptors falsifies eager sibling opens
+    /// even when the OS `RLIMIT_NOFILE` is high.
     #[test]
     fn inspection_handles_wide_directories_without_exhausting_descriptors() {
         let temp = tempfile::tempdir_in("/tmp").expect("fixture");
         let root = temp.path().canonicalize().expect("root");
         let width = 400_usize;
+        let workers = 8_usize;
         for index in 0..width {
             let child = root.join(format!("dir-{index:03}"));
             std::fs::create_dir(&child).expect("child");
@@ -683,7 +891,7 @@ mod tests {
         let visited = AtomicUsize::new(0);
         let budget = Budget::new(&visited, usize::MAX);
         let metrics = WalkMetrics::default();
-        pool(8)
+        pool(workers)
             .install(|| {
                 inspect_in_current_pool(&root, &budget, &recorder, &metrics)
             })
@@ -691,6 +899,112 @@ mod tests {
         assert_eq!(visited.load(Ordering::Relaxed), 1 + width * 2);
         assert_eq!(metrics.dir_listings(), 1 + width);
         assert!(metrics.entry_stats() <= 1);
+        assert_eq!(metrics.open_dirs(), 0);
+        // At most the shared parent fd (plus brief dup overlap) and one active
+        // child fd per worker; never proportional to `width` (400).
+        let bound = workers + 2;
+        assert!(
+            metrics.peak_open_dirs() <= bound,
+            "peak open descriptors {} exceeded O(workers) bound {bound} for width {width}",
+            metrics.peak_open_dirs()
+        );
+    }
+
+    /// Deep branching comb trees (2 subdirectories per level) must not recurse
+    /// on the worker call stack or accumulate ancestor descriptors across all
+    /// levels.
+    #[test]
+    fn inspection_walks_deep_branching_comb_without_stack_or_fd_growth() {
+        use rustix::fs::{Mode, mkdirat};
+
+        let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        let depth = 300_usize;
+        let mut dir = open_dir(CWD, &root).expect("open root");
+        for _ in 0..depth {
+            mkdirat(&dir, "l", Mode::RWXU).expect("leaf");
+            mkdirat(&dir, "n", Mode::RWXU).expect("next");
+            dir = open_dir(&dir, "n").expect("descend");
+        }
+        drop(dir);
+
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, usize::MAX);
+        let metrics = WalkMetrics::default();
+        let recorder = Recorder::new();
+        // Run with a small explicit thread stack (512 KiB) so recursive
+        // per-level Rayon frames would overflow while iterative `scope.spawn`
+        // runs in O(1) stack depth.
+        let workers = rayon::ThreadPoolBuilder::new()
+            .num_threads(2)
+            .stack_size(512 * 1024)
+            .build()
+            .expect("small-stack pool");
+        workers
+            .install(|| {
+                inspect_in_current_pool(&root, &budget, &recorder, &metrics)
+            })
+            .expect("deep comb");
+        assert_eq!(visited.load(Ordering::Relaxed), 1 + depth * 2);
+        assert_eq!(metrics.dir_listings(), 1 + depth * 2);
+        assert_eq!(metrics.open_dirs(), 0);
+        assert!(
+            metrics.peak_open_dirs() < depth / 2,
+            "ancestor descriptors were not released eagerly: peak {} for depth {depth}",
+            metrics.peak_open_dirs()
+        );
+    }
+
+    /// A wide directory of files OR subdirectories must stop reading entries
+    /// once the selection budget is crossed, rather than draining the entire
+    /// directory stream or queuing unbounded subdirectory names.
+    #[test]
+    fn listing_stops_at_selection_bound_for_both_files_and_subdirectories() {
+        for subdirs in [false, true] {
+            let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+            let root = temp.path().canonicalize().expect("root");
+            let total_children = BUDGET_BATCH * 3;
+            for index in 0..total_children {
+                let path = root.join(format!("e-{index:04}"));
+                if subdirs {
+                    std::fs::create_dir(&path).expect("subdir");
+                } else {
+                    std::fs::write(&path, b"x").expect("file");
+                }
+            }
+            for maximum in [1_usize, 10, BUDGET_BATCH + 40] {
+                let recorder = Recorder::new();
+                let visited = AtomicUsize::new(0);
+                let budget = Budget::new(&visited, maximum);
+                let metrics = WalkMetrics::default();
+                let error = pool(4)
+                    .install(|| {
+                        inspect_in_current_pool(
+                            &root, &budget, &recorder, &metrics,
+                        )
+                    })
+                    .expect_err("must refuse past bound");
+                assert!(
+                    error.contains("exceeded its bound"),
+                    "subdirs={subdirs}, maximum={maximum}: {error}"
+                );
+                assert_eq!(metrics.open_dirs(), 0);
+                assert_eq!(
+                    metrics.dir_listings(),
+                    1,
+                    "subdirs={subdirs}, maximum={maximum}: must not descend past bound"
+                );
+                // Root claims 1, so listing must break on entry `maximum`
+                // rather than draining all `total_children` entries.
+                assert_eq!(
+                    metrics.entries_read(),
+                    maximum,
+                    "subdirs={subdirs}, maximum={maximum}: read {} of {total_children}",
+                    metrics.entries_read()
+                );
+                assert!(visited.load(Ordering::Relaxed) > maximum);
+            }
+        }
     }
 
     fn oracle(path: &Path, relative: &Path, out: &mut BTreeMap<PathBuf, bool>) {
@@ -749,6 +1063,7 @@ mod tests {
             let found: BTreeSet<_> = recorder.into_map().into_keys().collect();
             prop_assert_eq!(found, expected);
             prop_assert_eq!(metrics.dir_listings(), 1);
+            prop_assert_eq!(metrics.open_dirs(), 0);
             prop_assert!(
                 metrics.entry_stats() <= 1,
                 "listing {} files and {} symlinks made {} individual stats",
@@ -818,6 +1133,7 @@ mod tests {
                         expected.len()
                     );
                     prop_assert_eq!(metrics.dir_listings(), expected_dirs);
+                    prop_assert_eq!(metrics.open_dirs(), 0);
                     prop_assert!(metrics.entry_stats() <= 1);
                 }
             }

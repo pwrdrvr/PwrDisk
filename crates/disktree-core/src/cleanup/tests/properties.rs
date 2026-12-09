@@ -1408,7 +1408,11 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
                 } else {
                     format!("sub-{branch}")
                 };
-                let dir = root.join(name);
+                // Isolate each branch under a unique `b-{branch}` parent so
+                // repeated picks from `NAMES` (or case-colliding names like
+                // `caches`/`Caches` on APFS) never collide on symlinks or
+                // `CACHEDIR.TAG` file vs directory creation.
+                let dir = root.join(format!("b-{branch}")).join(name);
                 std::fs::create_dir_all(&dir).expect("branch");
                 if rng.percent(35) {
                     put(*pick(rng, &SIGNS), &dir, rng);
@@ -1483,4 +1487,193 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
             );
         }
     }
+}
+
+/// Parallel cache inspection enforces tight shared selection bounds across
+/// branching multi-worker selections, stops early once the bound is crossed,
+/// and keeps per-target cache cancellation isolated so a cache refusal on an
+/// earlier mark never suppresses checking later marks.
+#[cfg(unix)]
+#[test]
+fn parallel_raw_inspection_enforces_shared_bounds_and_per_target_cancellation()
+{
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool(1)");
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("pool(8)");
+
+    // 1. Tight shared selection bounds across branching multi-mark trees:
+    //    exact agreement with the total-entry oracle on both 1 and 8 workers.
+    let fixture = Fixture::new();
+    let mut targets = Vec::new();
+    let mut sizes = Vec::new();
+    for mark in 0..3 {
+        let root = fixture.env.home.join(format!("branching-{mark}"));
+        std::fs::create_dir(&root).expect("root");
+        let mut entries = 1_usize;
+        for branch in 0..6 {
+            let dir = root.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            entries += 1;
+            for file in 0..20 {
+                std::fs::write(dir.join(format!("f-{file}")), b"x")
+                    .expect("file");
+                entries += 1;
+            }
+        }
+        sizes.push(entries);
+        targets.push(target(&root));
+    }
+    let total: usize = sizes.iter().sum();
+    for maximum in [
+        0,
+        sizes[0] - 1,
+        sizes[0],
+        sizes[0] + sizes[1] - 1,
+        sizes[0] + sizes[1],
+        total - 1,
+        total,
+    ] {
+        let mut required = 0_usize;
+        let expected: Vec<bool> = sizes
+            .iter()
+            .map(|&count| {
+                required += count;
+                required <= maximum
+            })
+            .collect();
+        for (label, pool) in [("1 worker", &one), ("8 workers", &many)] {
+            let metrics = crate::removal::WalkMetrics::default();
+            let results = pool.install(|| {
+                inspect_raw_on_current_pool(
+                    &targets,
+                    &fixture.env,
+                    maximum,
+                    &metrics,
+                )
+            });
+            let actual: Vec<bool> = results.iter().map(Result::is_ok).collect();
+            assert_eq!(
+                actual, expected,
+                "{label}, maximum={maximum}: {results:?}"
+            );
+            assert_eq!(metrics.open_dirs(), 0);
+            for (ok, result) in expected.iter().zip(&results) {
+                if !ok {
+                    assert!(
+                        result
+                            .as_ref()
+                            .expect_err("bound")
+                            .contains("exceeded its bound"),
+                        "{label}, maximum={maximum}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. A relocated cache root holding more files than `BUDGET_BATCH` still
+    //    reports the cache refusal (not just a bound error) when `maximum` is
+    //    tight, and stops reading early instead of draining the whole folder.
+    let cache_fixture = Fixture::new();
+    let big_uv = cache_fixture.env.home.join("big-uv");
+    std::fs::create_dir_all(big_uv.join("wheels-v5")).expect("bucket");
+    std::fs::write(big_uv.join("CACHEDIR.TAG"), BARE_TAG).expect("tag");
+    for i in 0..600 {
+        std::fs::write(big_uv.join(format!("entry-{i:04}")), b"x")
+            .expect("entry");
+    }
+    let metrics = crate::removal::WalkMetrics::default();
+    let res = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&big_uv)],
+            &cache_fixture.env,
+            300,
+            &metrics,
+        )
+    });
+    assert!(res[0].is_err());
+    assert_eq!(metrics.open_dirs(), 0);
+    // Notice `target(&big_uv)` is caught by `recognize::inspection_with` on
+    // the marked root itself, so test a *nested* relocated cache too:
+    let wrapper = cache_fixture.env.home.join("wrapper");
+    let nested_uv = wrapper.join("nested-uv");
+    std::fs::create_dir_all(nested_uv.join("wheels-v5")).expect("bucket");
+    std::fs::write(nested_uv.join("CACHEDIR.TAG"), BARE_TAG).expect("tag");
+    for i in 0..600 {
+        std::fs::write(nested_uv.join(format!("z-{i:04}")), b"x")
+            .expect("entry");
+    }
+    let metrics = crate::removal::WalkMetrics::default();
+    let res = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&wrapper)],
+            &cache_fixture.env,
+            300,
+            &metrics,
+        )
+    });
+    assert!(
+        res[0].is_err(),
+        "nested wide cache under tight bound must be refused"
+    );
+    assert!(
+        metrics.entries_read() < 600,
+        "must stop early near bound (read {})",
+        metrics.entries_read()
+    );
+    assert_eq!(metrics.open_dirs(), 0);
+
+    // 3. Per-target cancellation: a cache refusal inside branching mark 0 must
+    //    cancel mark 0's sibling workers without suppressing mark 1 or mark 2.
+    let multi = Fixture::new();
+    let mark0 = multi.env.home.join("mark-0-with-cache");
+    for branch in 0..8 {
+        let dir = mark0.join(format!("b-{branch}"));
+        std::fs::create_dir_all(&dir).expect("branch");
+        std::fs::write(dir.join("file"), b"x").expect("file");
+    }
+    std::fs::create_dir_all(mark0.join("b-3/_cacache")).expect("cache");
+
+    let mark1 = multi.env.home.join("mark-1-clean");
+    for branch in 0..4 {
+        let dir = mark1.join(format!("b-{branch}"));
+        std::fs::create_dir_all(&dir).expect("clean branch");
+        std::fs::write(dir.join("file"), b"x").expect("file");
+    }
+
+    let mark2 = multi.env.home.join("mark-2-with-cache");
+    std::fs::create_dir_all(mark2.join("sub/ms-playwright"))
+        .expect("playwright");
+
+    let results = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&mark0), target(&mark1), target(&mark2)],
+            &multi.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &crate::removal::WalkMetrics::default(),
+        )
+    });
+    assert!(
+        results[0]
+            .as_ref()
+            .expect_err("mark 0 cache")
+            .contains("npm package cache"),
+        "{results:?}"
+    );
+    assert!(
+        results[1].is_ok(),
+        "mark 0 cancellation must not suppress clean mark 1: {results:?}"
+    );
+    assert!(
+        results[2]
+            .as_ref()
+            .expect_err("mark 2 cache")
+            .contains("Playwright"),
+        "mark 0 cancellation must not skip cache in mark 2: {results:?}"
+    );
 }
