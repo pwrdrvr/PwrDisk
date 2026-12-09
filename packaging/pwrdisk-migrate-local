@@ -7,7 +7,8 @@ if [ "$(id -u)" -eq 0 ]; then
     exit 1
 fi
 
-package_binary="$(dirname "$(readlink -f -- "$0")")/pwrdisk"
+package_bin_dir=$(dirname "$(readlink -f -- "$0")")
+package_binary="$package_bin_dir/pwrdisk"
 if [ ! -x "$package_binary" ]; then
     echo "Install the PwrDisk .deb before migrating." >&2
     exit 1
@@ -21,10 +22,27 @@ if [ ! -e "$launcher" ] && [ ! -L "$launcher" ]; then
     launcher="$HOME/.local/share/applications/pwrdisk.desktop"
 fi
 
+# Compare the whole entry. Name, icon and action overrides can keep Exec.
+is_stock_launcher() {
+    PWRDISK_LOCAL_BINARY="$local_binary" awk '
+        /^X-AppVersion=[0-9][0-9A-Za-z.+~-]*$/ { $0 = "X-AppVersion=" }
+        FILENAME == ARGV[1] {
+            if ($0 == "Exec=/usr/bin/pwrdisk %f")
+                $0 = "Exec=" ENVIRON["PWRDISK_LOCAL_BINARY"] " %f"
+            if ($0 == "Exec=/usr/bin/pwrdisk --disk")
+                $0 = "Exec=" ENVIRON["PWRDISK_LOCAL_BINARY"] " --disk"
+            stock[++lines] = $0
+            next
+        }
+        { if (++compared > lines || $0 != stock[compared]) exit 1 }
+        END { if (lines == 0 || compared != lines) exit 1 }
+    ' "$package_bin_dir/../share/applications/pwrdisk.desktop" "$launcher"
+}
+
 has_launcher=false
 if [ -e "$launcher" ] || [ -L "$launcher" ]; then
     if [ -L "$launcher" ] || [ ! -f "$launcher" ] ||
-        ! grep -Fxq "Exec=$local_binary %f" "$launcher"; then
+        ! is_stock_launcher; then
         echo "Leaving custom launcher $launcher in place." >&2
         exit 1
     fi

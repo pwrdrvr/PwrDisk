@@ -1394,7 +1394,9 @@ mod tests {
                 .unwrap();
         assert_eq!(dev.title, "Updates unavailable");
         assert_eq!(dev.actions, [Action::DownloadPage]);
-        #[cfg(target_os = "linux")]
+        #[cfg(debug_assertions)]
+        assert_eq!(dev.body, "A development build: updates are off here.");
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
         assert!(
             dev.body.contains("apt install") && dev.body.contains("install.sh")
         );

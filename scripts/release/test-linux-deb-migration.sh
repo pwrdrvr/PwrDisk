@@ -40,12 +40,26 @@ test ! -e "$launcher"
 test "$(readlink "$bin")" = "$package_binary"
 "$bin" --help >/dev/null
 
-# A custom entry should remain untouched.
+# A custom entry can keep the default command while changing its name.
 mkdir -p "$XDG_DATA_HOME/applications"
 custom="$XDG_DATA_HOME/applications/pwrdisk.desktop"
-printf '[Desktop Entry]\nExec=/custom/pwrdisk\n' > "$custom"
+sed 's/^Name=PwrDisk$/Name=My disk usage/' "$1/pwrdisk.desktop" > "$custom"
+cp -- "$custom" "$fixture/custom-expected"
 if "$helper"; then
     echo "Expected the migration to refuse a custom launcher" >&2
     exit 1
 fi
-grep -Fxq 'Exec=/custom/pwrdisk' "$custom"
+cmp "$fixture/custom-expected" "$custom"
+
+# The local binary can also outlive the launcher and take precedence on PATH.
+export XDG_DATA_HOME="$fixture/binary-only"
+rm -- "$bin"
+cp /bin/false "$bin"
+"$helper"
+test ! -e "$launcher"
+test "$(readlink "$bin")" = "$package_binary"
+PATH="$(dirname "$bin"):$PATH" pwrdisk --help >/dev/null
+set -- "$XDG_DATA_HOME"/pwrdisk-local-backup.*
+test "$#" -eq 1
+cmp "$1/pwrdisk" /bin/false
+test ! -e "$1/pwrdisk.desktop"
