@@ -159,10 +159,7 @@ impl Disktree {
             }
             return Response::error(self.cleanup_description());
         }
-        if mode != RemovalChoice::OwnerCleanup {
-            self.prepare_raw_inspection(cx);
-        }
-        match self.prepare_removal_intent(mode, decisions, files) {
+        match self.prepare_removal_intent(mode, decisions, files, Some(cx)) {
             Ok(preparation) => {
                 let Some(agent) = &mut self.agent else {
                     return Response::error("No agent link is attached");
@@ -182,10 +179,11 @@ impl Disktree {
     }
 
     fn prepare_removal_intent(
-        &self,
+        &mut self,
         mode: RemovalChoice,
         decisions: Option<&[PathDecision]>,
         files: Option<RemovalChoice>,
+        prepare_cx: Option<&Context<'_, Self>>,
     ) -> Result<Preparation, String> {
         if self.remote.is_some()
             || self.scan.is_some()
@@ -199,9 +197,11 @@ impl Disktree {
         {
             return Err("Trash is unavailable; permanent deletion requires a new preview and separate user confirmation".into());
         }
-        let tree = self.tree.as_ref().ok_or("No complete scan is available")?;
+        let tree = Arc::clone(
+            self.tree.as_ref().ok_or("No complete scan is available")?,
+        );
         if mode == RemovalChoice::OwnerCleanup {
-            return self.prepare_cleanup_intent(decisions, files, tree);
+            return self.prepare_cleanup_intent(decisions, files, &tree);
         }
         if decisions.is_some() || files.is_some() {
             return Err("Decisions apply only to owner_cleanup".into());
@@ -231,6 +231,9 @@ impl Disktree {
         let limit = self.reload_policy()?.agent_limit();
         self.refuse_awaiting_approval(&plan)?;
         let volumes = limit.check(&plan.targets)?;
+        if let Some(cx) = prepare_cx {
+            self.prepare_raw_inspection_for(&plan.targets, cx);
+        }
         self.raw_inspection_ready(&plan.targets)?;
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -261,7 +264,7 @@ impl Disktree {
             confirmation: mode.confirmation().into(),
             consent: String::new(),
         };
-        self.bind_preview(preview, None, &plan, tree)
+        self.bind_preview(preview, None, &plan, &tree)
     }
 
     /// Past the agent limit there is no preview to confirm: the selection
@@ -483,6 +486,7 @@ impl Disktree {
             (request.mode == RemovalChoice::OwnerCleanup)
                 .then_some(decisions.as_slice()),
             preview.files,
+            None,
         )?
         else {
             return Err(

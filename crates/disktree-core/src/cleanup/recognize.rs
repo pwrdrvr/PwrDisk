@@ -206,10 +206,7 @@ fn shapes_with(
         {
             found.push(Owner::Pnpm);
         }
-        if name.split('.').count() == 3
-            && name
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        if is_cypress_version(name)
             && (is_dir(&path.join("Cypress.app"))
                 || is_file(&path.join("Cypress/Cypress")))
         {
@@ -219,66 +216,273 @@ fn shapes_with(
     found
 }
 
-/// Shape reads must use the same handle as traversal: a full-path lookup
-/// here would silently miss relocated caches beyond `PATH_MAX`.
-#[cfg(unix)]
-pub(super) fn cleanable_root_at(
+fn is_cypress_version(name: &str) -> bool {
+    let digits = |part: &str| {
+        !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit())
+    };
+    let mut parts = name.split('.');
+    parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts.next().is_some_and(digits)
+        && parts.next().is_none()
+}
+
+/// Bound fallback metadata probes per directory even on adversarial listings
+/// full of version-numbered folders or symlinks.
+const SHAPE_PROBE_LIMIT: usize = 32;
+
+/// Directory entry kind consumed by [`ShapeScan`] across Unix and Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EntryKind {
+    Directory,
+    RegularFile,
+    Symlink,
+    Unknown,
+    Other,
+}
+
+impl EntryKind {
+    #[cfg(unix)]
+    pub(super) const fn from_unix(kind: rustix::fs::FileType) -> Self {
+        use rustix::fs::FileType;
+
+        match kind {
+            FileType::Directory => Self::Directory,
+            FileType::RegularFile => Self::RegularFile,
+            FileType::Symlink => Self::Symlink,
+            FileType::Unknown => Self::Unknown,
+            _ => Self::Other,
+        }
+    }
+
+    pub(super) fn from_std(kind: std::fs::FileType) -> Self {
+        if kind.is_symlink() {
+            Self::Symlink
+        } else if kind.is_dir() {
+            Self::Directory
+        } else if kind.is_file() {
+            Self::RegularFile
+        } else {
+            Self::Other
+        }
+    }
+}
+
+/// Cleanable cache identified by configured root or unique directory name
+/// before listing `directory`.
+pub(super) fn cleanable_direct(
     directory: &Path,
     roots: &[(Owner, PathBuf)],
-    dir: std::os::fd::BorrowedFd<'_>,
-) -> Result<Option<Owner>, String> {
-    use std::os::unix::ffi::OsStrExt as _;
-
-    use rustix::fs::{AtFlags, Dir, FileType, statat};
-
-    if let Some(owner) = roots
+) -> Option<Owner> {
+    roots
         .iter()
         .find(|(owner, root)| owner.has_cleanup() && root == directory)
         .map(|(owner, _)| *owner)
         .or_else(|| named_owner(directory).filter(|owner| owner.has_cleanup()))
-    {
-        return Ok(Some(owner));
-    }
-    let failure = |error| {
-        format!(
-            "Cannot inspect cache layout at {}: {error}",
-            directory.display()
-        )
-    };
-    let mut names = Vec::new();
-    for entry in Dir::read_from(dir).map_err(failure)? {
-        let entry = entry.map_err(failure)?;
-        let name = entry.file_name();
-        if name != c"." && name != c".." {
-            names.push(std::ffi::OsStr::from_bytes(name.to_bytes()).to_owned());
-            if names.len() == 32 {
-                break;
+}
+
+/// Single-pass layout detector for cleanable caches (`Pip`, `Uv`, `Cypress`).
+///
+/// Consumes entries from the walk's own directory listing so ordinary and
+/// decoy directories never reopen the directory or issue metadata probes.
+/// On Unix, probes run against the open directory descriptor so relocated
+/// caches beyond `PATH_MAX` are recognized without full-path lookups.
+#[derive(Debug, Default)]
+pub(super) struct ShapeScan {
+    wheels: Option<EntryKind>,
+    http: Option<EntryKind>,
+    http_v2: Option<EntryKind>,
+    tag: Option<EntryKind>,
+    uv_dir: bool,
+    uv_links: Vec<std::ffi::OsString>,
+    cypress: Vec<std::ffi::OsString>,
+}
+
+impl ShapeScan {
+    pub(super) fn observe(&mut self, name: &std::ffi::OsStr, kind: EntryKind) {
+        // Regular files can only ever match `CACHEDIR.TAG`; skip UTF-8 and
+        // directory-only layout checks on the ~85% of entries that are files.
+        if kind == EntryKind::RegularFile {
+            if name == TAG {
+                self.tag = Some(kind);
+            }
+            return;
+        }
+        if !matches!(
+            kind,
+            EntryKind::Directory | EntryKind::Symlink | EntryKind::Unknown
+        ) {
+            return;
+        }
+        let Some(text) = name.to_str() else {
+            return;
+        };
+        match text {
+            "wheels" => self.wheels = Some(kind),
+            "http" => self.http = Some(kind),
+            "http-v2" => self.http_v2 = Some(kind),
+            TAG => self.tag = Some(kind),
+            _ => {}
+        }
+        if !self.uv_dir && uv_bucket(text) {
+            match kind {
+                EntryKind::Directory => {
+                    self.uv_dir = true;
+                    self.uv_links.clear();
+                }
+                EntryKind::Symlink | EntryKind::Unknown
+                    if self.uv_links.len() < SHAPE_PROBE_LIMIT =>
+                {
+                    self.uv_links.push(name.to_owned());
+                }
+                _ => {}
             }
         }
+        if self.cypress.len() < SHAPE_PROBE_LIMIT && is_cypress_version(text) {
+            self.cypress.push(name.to_owned());
+        }
     }
-    // Metadata probes describe the layout only; traversal itself never
-    // follows a link. Match the path-based recognition used by proposals.
-    let kind = |path: &Path| {
-        statat(dir, path, AtFlags::empty())
-            .ok()
-            .map(|stat| FileType::from_raw_mode(stat.st_mode))
-    };
-    Ok(shapes_with(
-        names.into_iter(),
-        |path| kind(path) == Some(FileType::Directory),
-        |path| kind(path) == Some(FileType::RegularFile),
-    )
-    .into_iter()
-    .find(|owner| owner.has_cleanup()))
+
+    #[cfg(unix)]
+    pub(super) fn finish_at(
+        self,
+        dir: std::os::fd::BorrowedFd<'_>,
+        metrics: &crate::removal::WalkMetrics,
+    ) -> Option<Owner> {
+        use rustix::fs::{AtFlags, FileType, statat};
+
+        // Metadata probes describe the layout only; traversal itself never
+        // follows a link. Match the path-based recognition used by proposals.
+        self.finish_with(|path| {
+            metrics.record_shape_stat();
+            statat(dir, path, AtFlags::empty()).ok().map(|stat| {
+                EntryKind::from_unix(FileType::from_raw_mode(stat.st_mode))
+            })
+        })
+    }
+
+    pub(super) fn finish_in_path(
+        self,
+        dir: &Path,
+        metrics: &crate::removal::WalkMetrics,
+    ) -> Option<Owner> {
+        self.finish_with(|path| {
+            metrics.record_shape_stat();
+            std::fs::metadata(dir.join(path))
+                .ok()
+                .map(|meta| EntryKind::from_std(meta.file_type()))
+        })
+    }
+
+    fn finish_with(
+        self,
+        probe: impl Fn(&Path) -> Option<EntryKind>,
+    ) -> Option<Owner> {
+        let is_dir = |name: &Path, kind: EntryKind| match kind {
+            EntryKind::Directory => true,
+            EntryKind::Symlink | EntryKind::Unknown => {
+                probe(name) == Some(EntryKind::Directory)
+            }
+            _ => false,
+        };
+        let is_file = |name: &Path, kind: EntryKind| match kind {
+            EntryKind::RegularFile => true,
+            EntryKind::Symlink | EntryKind::Unknown => {
+                probe(name) == Some(EntryKind::RegularFile)
+            }
+            _ => false,
+        };
+
+        if let Some(wheels) = self.wheels
+            && (self.http_v2.is_some() || self.http.is_some())
+            && is_dir(Path::new("wheels"), wheels)
+            && (self
+                .http_v2
+                .is_some_and(|kind| is_dir(Path::new("http-v2"), kind))
+                || self
+                    .http
+                    .is_some_and(|kind| is_dir(Path::new("http"), kind)))
+        {
+            return Some(Owner::Pip);
+        }
+
+        if let Some(tag) = self.tag
+            && (self.uv_dir || !self.uv_links.is_empty())
+            && is_file(Path::new(TAG), tag)
+            && (self.uv_dir
+                || self.uv_links.iter().any(|name| {
+                    probe(Path::new(name)) == Some(EntryKind::Directory)
+                }))
+        {
+            return Some(Owner::Uv);
+        }
+
+        for version in &self.cypress {
+            let path = Path::new(version);
+            if probe(&path.join("Cypress.app")) == Some(EntryKind::Directory)
+                || probe(&path.join("Cypress/Cypress"))
+                    == Some(EntryKind::RegularFile)
+            {
+                return Some(Owner::Cypress);
+            }
+        }
+
+        None
+    }
 }
 
 /// The cleanable owner whose cache starts at `directory` by its name or
 /// its layout, wherever it was moved.
 fn cleanable_here(directory: &Path) -> Option<Owner> {
-    named_owner(directory)
-        .into_iter()
-        .chain(shapes(directory))
-        .find(|owner| owner.has_cleanup())
+    cleanable_here_with(directory, &crate::removal::WalkMetrics::new())
+}
+
+fn cleanable_here_with(
+    directory: &Path,
+    metrics: &crate::removal::WalkMetrics,
+) -> Option<Owner> {
+    if let Some(owner) = named_owner(directory).filter(|o| o.has_cleanup()) {
+        return Some(owner);
+    }
+    metrics.record_ancestor_read();
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return None;
+    };
+    let mut scan = ShapeScan::default();
+    let mut truncated = false;
+    for (seen, entry) in entries.enumerate() {
+        if seen == SHAPE_PROBE_LIMIT {
+            truncated = true;
+            break;
+        }
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let kind = entry
+            .file_type()
+            .map_or(EntryKind::Unknown, EntryKind::from_std);
+        scan.observe(&entry.file_name(), kind);
+    }
+    if truncated {
+        if scan.wheels.is_none() && directory.join("wheels").is_dir() {
+            scan.wheels = Some(EntryKind::Directory);
+        }
+        if scan.wheels.is_some() {
+            if scan.http_v2.is_none() && directory.join("http-v2").is_dir() {
+                scan.http_v2 = Some(EntryKind::Directory);
+            }
+            if scan.http.is_none() && directory.join("http").is_dir() {
+                scan.http = Some(EntryKind::Directory);
+            }
+        }
+        if (scan.uv_dir || !scan.uv_links.is_empty())
+            && scan.tag.is_none()
+            && directory.join(TAG).is_file()
+        {
+            scan.tag = Some(EntryKind::RegularFile);
+        }
+    }
+    scan.finish_in_path(directory, metrics)
 }
 
 /// Why `path` should go through Cache cleanup rather than plain removal.
@@ -304,13 +508,52 @@ pub(super) fn inspection_with(
             owner.command_label()
         ));
     }
+    wrapper_reason(path, &roots)
+}
+
+/// Pre-walk check for raw removal inspection: configured/named ownership on
+/// `path`, strict ancestors cached across the selection so shared prefixes
+/// are read once, and configured roots nested beneath `path`. `path`'s own
+/// layout is checked in the single-pass tree walk that follows.
+pub(super) fn inspection_ancestors_with(
+    path: &Path,
+    roots: &[(Owner, PathBuf)],
+    ancestor_cache: &mut rustc_hash::FxHashMap<PathBuf, Option<Owner>>,
+    metrics: &crate::removal::WalkMetrics,
+) -> Option<String> {
+    let owner = roots
+        .iter()
+        .find(|(owner, root)| owner.has_cleanup() && path.starts_with(root))
+        .map(|(owner, _)| *owner)
+        .or_else(|| named_owner(path).filter(|owner| owner.has_cleanup()))
+        .or_else(|| {
+            path.ancestors().skip(1).find_map(|ancestor| {
+                if let Some(&cached) = ancestor_cache.get(ancestor) {
+                    return cached;
+                }
+                let found = cleanable_here_with(ancestor, metrics);
+                ancestor_cache.insert(ancestor.to_owned(), found);
+                found
+            })
+        });
+    if let Some(owner) = owner {
+        return Some(format!(
+            "In the {}: Cache cleanup can run `{}` for it instead of deleting its files",
+            owner.label(),
+            owner.command_label()
+        ));
+    }
+    wrapper_reason(path, roots)
+}
+
+fn wrapper_reason(path: &Path, roots: &[(Owner, PathBuf)]) -> Option<String> {
     // A wrapper such as ~/.cache or ~/Library/Caches, marked whole. Only
     // the roots where owners keep their caches are looked for here, so
     // Review stays cheap; the removal worker's walk finds the rest.
     // A link is not followed by removal, so a root that is one is not
     // bypassed by deleting the wrapper.
     roots
-        .into_iter()
+        .iter()
         .filter(|(owner, root)| {
             owner.has_cleanup()
                 && root.starts_with(path)

@@ -1623,6 +1623,11 @@ static WALK_POOL: LazyLock<rayon::ThreadPool> = LazyLock::new(|| {
         .expect("a thread pool")
 });
 
+/// Shared I/O walk pool, kept separate from Rayon's global compute pool.
+pub(crate) fn walk_pool() -> &'static rayon::ThreadPool {
+    &WALK_POOL
+}
+
 /// Entries counted before the shared progress counters are touched. Every
 /// worker adding to the same counters per entry keeps one cache line
 /// bouncing between cores; per directory, or per this many entries in a

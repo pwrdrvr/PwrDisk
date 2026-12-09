@@ -25,10 +25,12 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-#[cfg(unix)]
 mod walk;
+#[cfg(all(test, unix))]
+pub(crate) use walk::inspect_in_current_pool;
+pub(crate) use walk::{Budget as WalkBudget, WalkError, WalkMetrics};
 #[cfg(unix)]
-pub(crate) use walk::inspect;
+pub(crate) use walk::{Visitor as WalkVisitor, inspect};
 
 #[cfg(test)]
 thread_local! {

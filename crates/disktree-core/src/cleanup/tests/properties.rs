@@ -1160,3 +1160,748 @@ fn approval_keeps_every_decision_and_skip_means_nothing_happens() {
         );
     }
 }
+
+/// Worktree-shaped trees have many directories, regular files, symlinks
+/// (such as `node_modules/.pnpm`), versioned `vN` directories and Cargo
+/// `CACHEDIR.TAG` build outputs. Raw cache inspection must read each
+/// directory once, make no per-file or per-symlink metadata calls, and make
+/// no shape-probe stats on directories that lack cleanable cache markers.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_reads_each_directory_once_without_entry_or_decoy_stats() {
+    let fixture = Fixture::new();
+    let root = fixture.env.home.join("worktrees");
+    let mut dirs = 0_usize;
+    std::fs::create_dir(&root).expect("root");
+    dirs += 1;
+    let outside = fixture.dir("outside-link-target");
+    for branch in 0..8 {
+        let wt = root.join(format!("wt-{branch}"));
+        let nm = wt.join("node_modules");
+        let pkg = nm.join("pkg");
+        let vdir = nm.join(format!("v{branch}"));
+        let vfiles = vdir.join("files");
+        let target_dir = wt.join("target");
+        let wheels_only = wt.join("wheels-only");
+        let wheels = wheels_only.join("wheels");
+        for d in [
+            &wt,
+            &nm,
+            &pkg,
+            &vdir,
+            &vfiles,
+            &target_dir,
+            &wheels_only,
+            &wheels,
+        ] {
+            std::fs::create_dir_all(d).expect("dir");
+            dirs += 1;
+        }
+        std::fs::write(target_dir.join("CACHEDIR.TAG"), CARGO_TAG)
+            .expect("cargo tag");
+        for file in 0..10 {
+            let p = pkg.join(format!("file-{file}.js"));
+            std::fs::write(&p, b"module.exports = 1;\n").expect("file");
+            std::os::unix::fs::symlink(
+                &p,
+                nm.join(format!("file-link-{file}")),
+            )
+            .expect("file symlink");
+        }
+        std::os::unix::fs::symlink(&outside, nm.join("dir-link"))
+            .expect("dir symlink");
+        std::os::unix::fs::symlink("missing-target", nm.join("dangling"))
+            .expect("dangling symlink");
+    }
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    let metrics = crate::removal::WalkMetrics::default();
+    let results = pool.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&root)],
+            &fixture.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &metrics,
+        )
+    });
+    assert_eq!(results, [Ok(())]);
+    assert_eq!(
+        metrics.dir_listings(),
+        dirs,
+        "expected 1 directory listing per directory ({dirs}), got {}",
+        metrics.dir_listings()
+    );
+    assert!(
+        metrics.entry_stats() <= 1,
+        "expected at most 1 root stat (0 per file/symlink), got {}",
+        metrics.entry_stats()
+    );
+    assert_eq!(
+        metrics.shape_stats(),
+        0,
+        "expected 0 shape-probe stats on ordinary/decoy dirs, got {}",
+        metrics.shape_stats()
+    );
+}
+
+#[cfg(unix)]
+fn real_directories_under(path: &Path) -> Vec<PathBuf> {
+    let mut found = vec![];
+    let mut pending = vec![path.to_owned()];
+    while let Some(directory) = pending.pop() {
+        if !std::fs::symlink_metadata(&directory)
+            .is_ok_and(|meta| meta.is_dir())
+        {
+            continue;
+        }
+        for entry in std::fs::read_dir(&directory).expect("listing") {
+            pending.push(entry.expect("entry").path());
+        }
+        found.push(directory);
+    }
+    found
+}
+
+/// Across random ordinary and decoy trees (nested directories, files,
+/// symlinks, `vN/files`, Cargo `target` tags, `wheels`-only folders), raw
+/// cache inspection obeys strict operation bounds independent of disk speed:
+/// exactly one listing per directory, at most one stat per marked root, and
+/// zero shape-probe stats.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_operation_bounds_hold_over_generated_trees() {
+    const DECOYS: [Sign; 8] = [
+        Sign::Pnpm,
+        Sign::BareTag,
+        Sign::CargoTarget,
+        Sign::Venv,
+        Sign::ToolCache,
+        Sign::UvBucketOnly,
+        Sign::TagDirectory,
+        Sign::WheelsOnly,
+    ];
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    for seed in seeds(32) {
+        let rng = &mut Rng::new(seed);
+        let fixture = Fixture::new();
+        let outside = fixture.dir("outside/_cacache");
+        let root = fixture.env.home.join(format!("tree-{seed:x}"));
+        std::fs::create_dir(&root).expect("root");
+        for branch in 0..count(rng, 2, 6) {
+            let mut dir = root.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            for depth in 0..count(rng, 0, 3) {
+                dir = dir.join(format!("d-{depth}"));
+                std::fs::create_dir(&dir).expect("nested");
+                for file in 0..count(rng, 0, 4) {
+                    let path = dir.join(format!("f-{file}"));
+                    std::fs::write(&path, b"data").expect("file");
+                    if rng.percent(50) {
+                        std::os::unix::fs::symlink(
+                            &path,
+                            dir.join(format!("lf-{file}")),
+                        )
+                        .expect("file link");
+                    }
+                }
+                if rng.percent(50) {
+                    std::os::unix::fs::symlink(&outside, dir.join("ld"))
+                        .expect("dir link");
+                }
+                if rng.percent(40) {
+                    std::os::unix::fs::symlink("missing", dir.join("broken"))
+                        .expect("dangling");
+                }
+                // A regular file named like a semver must not trigger Cypress probes.
+                if rng.percent(35) {
+                    std::fs::write(dir.join("14.1.0"), b"not a dir")
+                        .expect("semver file");
+                }
+                if rng.percent(35) {
+                    put(*pick(rng, &DECOYS), &dir, rng);
+                }
+            }
+        }
+        let expected_dirs = real_directories_under(&root);
+        // Only genuine `x.y.z` directories (such as `.ruff_cache/0.8.4`)
+        // may trigger Cypress probes (at most 2 stats each); every other
+        // directory, file, symlink, `vN/files`, `wheels`-only or `CACHEDIR.TAG`
+        // decoy must make 0 shape stats.
+        let semver_dirs = expected_dirs
+            .iter()
+            .filter(|dir| {
+                dir.file_name().and_then(|name| name.to_str()).is_some_and(
+                    |name| {
+                        let parts: Vec<_> = name.split('.').collect();
+                        parts.len() == 3
+                            && parts.iter().all(|part| {
+                                !part.is_empty()
+                                    && part.bytes().all(|b| b.is_ascii_digit())
+                            })
+                    },
+                )
+            })
+            .count();
+        let metrics = crate::removal::WalkMetrics::default();
+        let results = pool.install(|| {
+            inspect_raw_on_current_pool(
+                &[target(&root)],
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &metrics,
+            )
+        });
+        assert_eq!(results, [Ok(())], "seed {seed}");
+        assert_eq!(
+            metrics.dir_listings(),
+            expected_dirs.len(),
+            "seed {seed}: expected {} listings, got {}",
+            expected_dirs.len(),
+            metrics.dir_listings()
+        );
+        assert!(
+            metrics.entry_stats() <= 1,
+            "seed {seed}: unexpected per-entry stats: {}",
+            metrics.entry_stats()
+        );
+        assert!(
+            metrics.shape_stats() <= semver_dirs * 2,
+            "seed {seed}: unexpected decoy shape stats: {} (semver dirs: {semver_dirs})",
+            metrics.shape_stats()
+        );
+    }
+}
+
+/// Single-worker and multi-worker cache inspection must agree with the
+/// full-tree oracle on generated trees with cleanable caches, decoys,
+/// symlinked layout markers, wide directories (>32 entries) and shared
+/// selection bounds.
+#[cfg(unix)]
+#[test]
+fn raw_inspection_agrees_between_one_and_many_workers() {
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool(1)");
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("pool(8)");
+    for seed in seeds(48) {
+        let rng = &mut Rng::new(seed);
+        let fixture = Fixture::new();
+        let outside = fixture.dir("outside/_cacache");
+        let mut targets = Vec::new();
+        let mut expected_clean = Vec::new();
+        for mark in 0..count(rng, 1, 4) {
+            let root = fixture.env.home.join(format!("m-{seed:x}-{mark}"));
+            std::fs::create_dir(&root).expect("mark root");
+            for branch in 0..count(rng, 1, 4) {
+                let name = if rng.percent(20) {
+                    (*pick(rng, &NAMES)).to_owned()
+                } else {
+                    format!("sub-{branch}")
+                };
+                // Isolate each branch under a unique `b-{branch}` parent so
+                // repeated picks from `NAMES` (or case-colliding names like
+                // `caches`/`Caches` on APFS) never collide on symlinks or
+                // `CACHEDIR.TAG` file vs directory creation.
+                let dir = root.join(format!("b-{branch}")).join(name);
+                std::fs::create_dir_all(&dir).expect("branch");
+                if rng.percent(35) {
+                    put(*pick(rng, &SIGNS), &dir, rng);
+                }
+                if rng.percent(25) {
+                    std::os::unix::fs::symlink(&outside, dir.join("ext-link"))
+                        .expect("link");
+                }
+            }
+            let has_cache =
+                real_directories_under(&root).iter().any(|d| cleanable(d));
+            expected_clean.push(!has_cache);
+            targets.push(target(&root));
+        }
+
+        let r1 = one.install(|| {
+            inspect_raw_on_current_pool(
+                &targets,
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &crate::removal::WalkMetrics::default(),
+            )
+        });
+        let r8 = many.install(|| {
+            inspect_raw_on_current_pool(
+                &targets,
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &crate::removal::WalkMetrics::default(),
+            )
+        });
+        let ok1: Vec<bool> = r1.iter().map(Result::is_ok).collect();
+        let ok8: Vec<bool> = r8.iter().map(Result::is_ok).collect();
+        assert_eq!(ok1, expected_clean, "seed {seed} (1 worker): {r1:?}");
+        assert_eq!(ok8, expected_clean, "seed {seed} (8 workers): {r8:?}");
+    }
+
+    // Also verify symlinked layout markers and wide directories (>32 entries).
+    let fixture = Fixture::new();
+    let real_wheels = fixture.dir("elsewhere/real-wheels");
+    let real_tag = fixture.env.home.join("elsewhere/real-tag");
+    std::fs::write(&real_tag, BARE_TAG).expect("tag");
+
+    let linked_pip = fixture.env.home.join("linked-pip");
+    std::fs::create_dir_all(linked_pip.join("http-v2")).expect("http-v2");
+    std::os::unix::fs::symlink(&real_wheels, linked_pip.join("wheels"))
+        .expect("wheels symlink");
+
+    let wide_uv = fixture.env.home.join("wide-uv");
+    std::fs::create_dir(&wide_uv).expect("wide-uv");
+    for i in 0..50 {
+        std::fs::write(wide_uv.join(format!("aaa-{i:03}.txt")), b"pad")
+            .expect("pad");
+    }
+    std::fs::create_dir(wide_uv.join("wheels-v5")).expect("bucket");
+    std::os::unix::fs::symlink(&real_tag, wide_uv.join("CACHEDIR.TAG"))
+        .expect("tag symlink");
+
+    for path in [&linked_pip, &wide_uv] {
+        for pool in [&one, &many] {
+            let results = pool.install(|| {
+                inspect_raw_on_current_pool(
+                    &[target(path)],
+                    &fixture.env,
+                    MAX_PREFLIGHT_ENTRIES,
+                    &crate::removal::WalkMetrics::default(),
+                )
+            });
+            assert!(
+                results[0].is_err(),
+                "{path:?} must be recognized as a relocated cache"
+            );
+        }
+    }
+}
+
+/// Parallel cache inspection enforces tight shared selection bounds across
+/// branching multi-worker selections, stops early once the bound is crossed,
+/// and keeps per-target cache cancellation isolated so a cache refusal on an
+/// earlier mark never suppresses checking later marks.
+#[cfg(unix)]
+#[test]
+fn parallel_raw_inspection_enforces_shared_bounds_and_per_target_cancellation()
+{
+    let one = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("pool(1)");
+    let many = rayon::ThreadPoolBuilder::new()
+        .num_threads(8)
+        .build()
+        .expect("pool(8)");
+
+    // 1. Tight shared selection bounds across branching multi-mark trees:
+    //    exact agreement with the total-entry oracle on both 1 and 8 workers.
+    let fixture = Fixture::new();
+    let mut targets = Vec::new();
+    let mut sizes = Vec::new();
+    for mark in 0..3 {
+        let root = fixture.env.home.join(format!("branching-{mark}"));
+        std::fs::create_dir(&root).expect("root");
+        let mut entries = 1_usize;
+        for branch in 0..6 {
+            let dir = root.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            entries += 1;
+            for file in 0..20 {
+                std::fs::write(dir.join(format!("f-{file}")), b"x")
+                    .expect("file");
+                entries += 1;
+            }
+        }
+        sizes.push(entries);
+        targets.push(target(&root));
+    }
+    let total: usize = sizes.iter().sum();
+    for maximum in [
+        0,
+        sizes[0] - 1,
+        sizes[0],
+        sizes[0] + sizes[1] - 1,
+        sizes[0] + sizes[1],
+        total - 1,
+        total,
+    ] {
+        let mut required = 0_usize;
+        let expected: Vec<bool> = sizes
+            .iter()
+            .map(|&count| {
+                required += count;
+                required <= maximum
+            })
+            .collect();
+        for (label, pool) in [("1 worker", &one), ("8 workers", &many)] {
+            let metrics = crate::removal::WalkMetrics::default();
+            let results = pool.install(|| {
+                inspect_raw_on_current_pool(
+                    &targets,
+                    &fixture.env,
+                    maximum,
+                    &metrics,
+                )
+            });
+            let actual: Vec<bool> = results.iter().map(Result::is_ok).collect();
+            assert_eq!(
+                actual, expected,
+                "{label}, maximum={maximum}: {results:?}"
+            );
+            assert_eq!(metrics.open_dirs(), 0);
+            for (ok, result) in expected.iter().zip(&results) {
+                if !ok {
+                    assert!(
+                        result
+                            .as_ref()
+                            .expect_err("bound")
+                            .contains("exceeded its bound"),
+                        "{label}, maximum={maximum}: {result:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. A relocated cache root holding more files than `BUDGET_BATCH` still
+    //    reports the cache refusal (not just a bound error) when `maximum` is
+    //    tight, and stops reading early instead of draining the whole folder.
+    let cache_fixture = Fixture::new();
+    let big_uv = cache_fixture.env.home.join("big-uv");
+    std::fs::create_dir_all(big_uv.join("wheels-v5")).expect("bucket");
+    std::fs::write(big_uv.join("CACHEDIR.TAG"), BARE_TAG).expect("tag");
+    for i in 0..600 {
+        std::fs::write(big_uv.join(format!("entry-{i:04}")), b"x")
+            .expect("entry");
+    }
+    let metrics = crate::removal::WalkMetrics::default();
+    let res = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&big_uv)],
+            &cache_fixture.env,
+            300,
+            &metrics,
+        )
+    });
+    assert!(res[0].is_err());
+    assert_eq!(metrics.open_dirs(), 0);
+    // Notice `target(&big_uv)` is caught by `recognize::inspection_with` on
+    // the marked root itself, so test a *nested* relocated cache too:
+    let wrapper = cache_fixture.env.home.join("wrapper");
+    let nested_uv = wrapper.join("nested-uv");
+    std::fs::create_dir_all(nested_uv.join("wheels-v5")).expect("bucket");
+    std::fs::write(nested_uv.join("CACHEDIR.TAG"), BARE_TAG).expect("tag");
+    for i in 0..600 {
+        std::fs::write(nested_uv.join(format!("z-{i:04}")), b"x")
+            .expect("entry");
+    }
+    let metrics = crate::removal::WalkMetrics::default();
+    let res = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&wrapper)],
+            &cache_fixture.env,
+            300,
+            &metrics,
+        )
+    });
+    assert!(
+        res[0].is_err(),
+        "nested wide cache under tight bound must be refused"
+    );
+    assert!(
+        metrics.entries_read() < 600,
+        "must stop early near bound (read {})",
+        metrics.entries_read()
+    );
+    assert_eq!(metrics.open_dirs(), 0);
+
+    // 3. Per-target cancellation: a cache refusal inside branching mark 0 must
+    //    cancel mark 0's sibling workers without suppressing mark 1 or mark 2.
+    let multi = Fixture::new();
+    let mark0 = multi.env.home.join("mark-0-with-cache");
+    for branch in 0..8 {
+        let dir = mark0.join(format!("b-{branch}"));
+        std::fs::create_dir_all(&dir).expect("branch");
+        std::fs::write(dir.join("file"), b"x").expect("file");
+    }
+    std::fs::create_dir_all(mark0.join("b-3/_cacache")).expect("cache");
+
+    let mark1 = multi.env.home.join("mark-1-clean");
+    for branch in 0..4 {
+        let dir = mark1.join(format!("b-{branch}"));
+        std::fs::create_dir_all(&dir).expect("clean branch");
+        std::fs::write(dir.join("file"), b"x").expect("file");
+    }
+
+    let mark2 = multi.env.home.join("mark-2-with-cache");
+    std::fs::create_dir_all(mark2.join("sub/ms-playwright"))
+        .expect("playwright");
+
+    let results = many.install(|| {
+        inspect_raw_on_current_pool(
+            &[target(&mark0), target(&mark1), target(&mark2)],
+            &multi.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &crate::removal::WalkMetrics::default(),
+        )
+    });
+    assert!(
+        results[0]
+            .as_ref()
+            .expect_err("mark 0 cache")
+            .contains("npm package cache"),
+        "{results:?}"
+    );
+    assert!(
+        results[1].is_ok(),
+        "mark 0 cancellation must not suppress clean mark 1: {results:?}"
+    );
+    assert!(
+        results[2]
+            .as_ref()
+            .expect_err("mark 2 cache")
+            .contains("Playwright"),
+        "mark 0 cancellation must not skip cache in mark 2: {results:?}"
+    );
+}
+
+/// Scaling probe (`n`, `2n`, `4n`): ancestor cache checks across many marks
+/// sharing a directory prefix must stay O(depth), not O(marks * depth).
+#[test]
+fn raw_inspection_ancestor_work_is_independent_of_mark_count() {
+    let fixture = Fixture::new();
+    let deep = fixture.env.home.join("a/b/c/d/e/f/g/h");
+    std::fs::create_dir_all(&deep).expect("deep prefix");
+    let mut files = Vec::new();
+    for i in 0..40 {
+        let file = deep.join(format!("item-{i:02}.bin"));
+        std::fs::write(&file, b"data").expect("file");
+        files.push(target(&file));
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(2)
+        .build()
+        .expect("pool");
+    let mut counts = Vec::new();
+    for n in [10_usize, 20, 40] {
+        let metrics = crate::removal::WalkMetrics::default();
+        let res = pool.install(|| {
+            inspect_raw_on_current_pool(
+                &files[..n],
+                &fixture.env,
+                MAX_PREFLIGHT_ENTRIES,
+                &metrics,
+            )
+        });
+        assert!(res.iter().all(Result::is_ok));
+        counts.push(metrics.ancestor_reads());
+    }
+    assert_eq!(
+        counts[0], counts[1],
+        "ancestor reads grew from n=10 to 20: {counts:?}"
+    );
+    assert_eq!(
+        counts[0], counts[2],
+        "ancestor reads grew with mark count (n=10,20,40): {counts:?}"
+    );
+    assert!(
+        counts[0] > 0 && counts[0] <= 24,
+        "expected O(depth) ancestor reads, got {counts:?}"
+    );
+}
+
+/// External cancellation must fail closed (`RawRefusal::Blocked`, never `Ok`
+/// or `RawRefusal::Cache`) and stop without listing the remaining tree.
+#[test]
+fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
+    let fixture = Fixture::new();
+    let root = fixture.env.home.join("wide");
+    for i in 0..32 {
+        let dir = root.join(format!("d-{i:02}"));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("leaf"), b"x").expect("leaf");
+    }
+    let second = fixture.env.home.join("second");
+    std::fs::create_dir_all(&second).expect("second");
+    let targets = [target(&root), target(&second)];
+
+    let cancel = AtomicBool::new(true);
+    let metrics = crate::removal::WalkMetrics::default();
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    let results = pool.install(|| {
+        inspect_raw_on_current_pool_cancellable(
+            &targets,
+            &fixture.env,
+            MAX_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+        )
+    });
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert!(
+            matches!(result, Err(RawRefusal::Blocked(_))),
+            "cancelled inspection must fail closed as Blocked: {result:?}"
+        );
+    }
+    assert_eq!(
+        metrics.dir_listings(),
+        0,
+        "pre-cancelled inspection must not list any directory"
+    );
+    assert_eq!(
+        metrics.ancestor_reads(),
+        0,
+        "pre-cancelled inspection must not read ancestors"
+    );
+}
+
+/// The portable parallel tree walker (used in production on Windows) must
+/// match the cleanable-cache oracle across generated trees, respect selection
+/// bounds, stop on cancellation, and avoid decoy shape stats.
+#[test]
+fn portable_raw_tree_walk_matches_oracle_and_bounds() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .expect("pool");
+    for seed in seeds(16) {
+        let mut rng = Rng::new(seed);
+        let fixture = Fixture::new();
+        let selected = fixture.env.home.join("portable");
+        std::fs::create_dir(&selected).expect("selected");
+        let roots = recognize::roots(&fixture.env);
+        let mut expected_cache = false;
+
+        for branch in 0..count(&mut rng, 2, 6) {
+            let dir = selected.join(format!("b-{branch}"));
+            std::fs::create_dir(&dir).expect("branch");
+            for file in 0..count(&mut rng, 1, 6) {
+                std::fs::write(dir.join(format!("f-{file}")), b"x")
+                    .expect("file");
+            }
+            match count(&mut rng, 0, 5) {
+                0 => {
+                    // Decoy: Cargo target CACHEDIR.TAG without uv bucket.
+                    std::fs::write(dir.join("CACHEDIR.TAG"), b"tag")
+                        .expect("tag");
+                }
+                1 => {
+                    // Decoy: pnpm v3/files (not cleanable).
+                    std::fs::create_dir_all(dir.join("v3/files"))
+                        .expect("pnpm");
+                }
+                2 if !expected_cache => {
+                    // Real relocated pip cache.
+                    std::fs::create_dir(dir.join("wheels")).expect("wheels");
+                    std::fs::create_dir(dir.join("http-v2")).expect("http-v2");
+                    expected_cache = true;
+                }
+                3 if !expected_cache => {
+                    // Real relocated uv cache.
+                    std::fs::write(dir.join("CACHEDIR.TAG"), b"tag")
+                        .expect("tag");
+                    std::fs::create_dir(dir.join("wheels-v5"))
+                        .expect("uv bucket");
+                    expected_cache = true;
+                }
+                _ => {}
+            }
+        }
+
+        let visited = AtomicUsize::new(0);
+        let cancel = AtomicBool::new(false);
+        let metrics = crate::removal::WalkMetrics::default();
+        let result = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                MAX_PREFLIGHT_ENTRIES,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert_eq!(
+            matches!(result, Err(WalkError::Visitor(_))),
+            expected_cache,
+            "seed {seed}: {result:?}"
+        );
+        if !expected_cache {
+            assert!(result.is_ok(), "seed {seed}: {result:?}");
+            assert_eq!(
+                metrics.entry_stats(),
+                1,
+                "seed {seed}: portable walk should only stat the root target"
+            );
+            assert!(
+                metrics.entries_read() > 0,
+                "seed {seed}: portable walk must read directory entries"
+            );
+            assert_eq!(
+                metrics.shape_stats(),
+                0,
+                "seed {seed}: decoys must not trigger shape stats"
+            );
+        }
+
+        // Bound enforcement: bound of 2 refuses any multi-entry tree.
+        let visited = AtomicUsize::new(0);
+        let metrics = crate::removal::WalkMetrics::default();
+        let bounded = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                2,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert!(
+            matches!(bounded, Err(WalkError::Bound(_) | WalkError::Visitor(_))),
+            "seed {seed}: expected Bound or Visitor, got {bounded:?}"
+        );
+        assert!(
+            metrics.entries_read() <= 2,
+            "seed {seed}: bounded walk read {} entries past bound 2",
+            metrics.entries_read()
+        );
+
+        // External cancel stops immediately with WalkError::Cancelled.
+        let cancel = AtomicBool::new(true);
+        let visited = AtomicUsize::new(0);
+        let metrics = crate::removal::WalkMetrics::default();
+        let cancelled = pool.install(|| {
+            inspect_raw_tree_portable(
+                &target(&selected),
+                &roots,
+                &visited,
+                MAX_PREFLIGHT_ENTRIES,
+                &cancel,
+                &metrics,
+                true,
+            )
+        });
+        assert_eq!(cancelled, Err(WalkError::Cancelled));
+        assert_eq!(metrics.dir_listings(), 0);
+    }
+}

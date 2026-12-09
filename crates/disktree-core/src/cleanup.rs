@@ -8,11 +8,12 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
-use crate::removal::{Plan, Target};
+use crate::removal::{Plan, Target, WalkBudget, WalkError, WalkMetrics};
 
 mod playwright;
 mod process;
@@ -24,6 +25,36 @@ pub use recognize::inspection_reason;
 
 // Shared across the selection; one huge tree must not monopolize preflight.
 const MAX_PREFLIGHT_ENTRIES: usize = 2_000_000;
+
+/// Why raw removal (Trash or Permanent) cannot proceed for a marked path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RawRefusal {
+    /// A cleanable cache was recognized here or inside this subtree; Review
+    /// should route the selection to Cache cleanup.
+    Cache(String),
+    /// Inspection could not prove the subtree safe (permission error, mount
+    /// boundary, selection entry bound, or cancellation); raw removal stays
+    /// blocked without routing Review into Cache cleanup.
+    Blocked(String),
+}
+
+impl RawRefusal {
+    pub fn reason(&self) -> &str {
+        match self {
+            Self::Cache(reason) | Self::Blocked(reason) => reason,
+        }
+    }
+
+    pub fn into_reason(self) -> String {
+        match self {
+            Self::Cache(reason) | Self::Blocked(reason) => reason,
+        }
+    }
+
+    pub const fn is_cache(&self) -> bool {
+        matches!(self, Self::Cache(_))
+    }
+}
 
 /// Keep caches PwrDisk can clean from the recursive remover.
 ///
@@ -39,11 +70,33 @@ pub fn check_raw(targets: &[Target]) -> Result<(), String> {
 /// Review keeps these results until its scan or selection changes. The entry
 /// budget is shared by the whole selection, as on the removal worker.
 pub fn inspect_raw(targets: &[Target]) -> Vec<Result<(), String>> {
+    let cancel = AtomicBool::new(false);
+    inspect_raw_cancellable(targets, &cancel)
+        .into_iter()
+        .map(|result| result.map_err(RawRefusal::into_reason))
+        .collect()
+}
+
+/// Bounded per-mark inspection that stops early when `cancel` is raised and
+/// distinguishes cache refusals from non-cache preflight errors.
+pub fn inspect_raw_cancellable(
+    targets: &[Target],
+    cancel: &AtomicBool,
+) -> Vec<Result<(), RawRefusal>> {
     match Environment::current() {
         Ok(environment) => {
-            inspect_raw_with(targets, &environment, MAX_PREFLIGHT_ENTRIES)
+            let metrics = WalkMetrics::new();
+            raw_inspections_with(
+                targets,
+                &environment,
+                MAX_PREFLIGHT_ENTRIES,
+                cancel,
+                &metrics,
+                false,
+            )
+            .collect()
         }
-        Err(reason) => vec![Err(reason); targets.len()],
+        Err(reason) => vec![Err(RawRefusal::Blocked(reason)); targets.len()],
     }
 }
 
@@ -51,122 +104,445 @@ fn check_raw_with(
     targets: &[Target],
     environment: &Environment,
 ) -> Result<(), String> {
+    let cancel = AtomicBool::new(false);
+    let metrics = WalkMetrics::new();
     // A worker refuses the entire run on the first error, so later marks
     // must not be walked while preparing a refusal it already knows.
-    raw_inspections_with(targets, environment, MAX_PREFLIGHT_ENTRIES).collect()
+    raw_inspections_with(
+        targets,
+        environment,
+        MAX_PREFLIGHT_ENTRIES,
+        &cancel,
+        &metrics,
+        false,
+    )
+    .collect::<Result<(), RawRefusal>>()
+    .map_err(RawRefusal::into_reason)
 }
 
+#[cfg(test)]
 fn inspect_raw_with(
     targets: &[Target],
     environment: &Environment,
     maximum: usize,
 ) -> Vec<Result<(), String>> {
-    raw_inspections_with(targets, environment, maximum).collect()
+    let cancel = AtomicBool::new(false);
+    let metrics = WalkMetrics::new();
+    raw_inspections_with(
+        targets,
+        environment,
+        maximum,
+        &cancel,
+        &metrics,
+        false,
+    )
+    .map(|result| result.map_err(RawRefusal::into_reason))
+    .collect()
 }
 
 fn raw_inspections_with<'a>(
     targets: &'a [Target],
     environment: &'a Environment,
     maximum: usize,
-) -> impl Iterator<Item = Result<(), String>> + 'a {
+    cancel: &'a AtomicBool,
+    metrics: &'a WalkMetrics,
+    current_pool: bool,
+) -> impl Iterator<Item = Result<(), RawRefusal>> + 'a {
     let roots = recognize::roots(environment);
-    let mut visited = 0;
+    let visited = AtomicUsize::new(0);
+    let mut ancestor_cache = FxHashMap::default();
     targets.iter().map(move |target| {
-        inspect_raw_target(target, environment, &roots, &mut visited, maximum)
+        inspect_raw_target(
+            target,
+            &roots,
+            &mut ancestor_cache,
+            &visited,
+            maximum,
+            cancel,
+            metrics,
+            current_pool,
+        )
     })
 }
 
+#[cfg(test)]
+fn inspect_raw_on_current_pool(
+    targets: &[Target],
+    environment: &Environment,
+    maximum: usize,
+    metrics: &WalkMetrics,
+) -> Vec<Result<(), String>> {
+    let cancel = AtomicBool::new(false);
+    inspect_raw_on_current_pool_cancellable(
+        targets,
+        environment,
+        maximum,
+        &cancel,
+        metrics,
+    )
+    .into_iter()
+    .map(|result| result.map_err(RawRefusal::into_reason))
+    .collect()
+}
+
+#[cfg(test)]
+fn inspect_raw_on_current_pool_cancellable(
+    targets: &[Target],
+    environment: &Environment,
+    maximum: usize,
+    cancel: &AtomicBool,
+    metrics: &WalkMetrics,
+) -> Vec<Result<(), RawRefusal>> {
+    raw_inspections_with(targets, environment, maximum, cancel, metrics, true)
+        .collect()
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "Selection-scoped caches and atomics stay flat without boxing"
+)]
 #[allow(
     clippy::unnecessary_debug_formatting,
     reason = "Quote paths and expose controls in safety refusals"
 )]
 fn inspect_raw_target(
     target: &Target,
-    environment: &Environment,
     roots: &[(Owner, PathBuf)],
-    visited: &mut usize,
+    ancestor_cache: &mut FxHashMap<PathBuf, Option<Owner>>,
+    visited: &AtomicUsize,
     maximum: usize,
-) -> Result<(), String> {
+    cancel: &AtomicBool,
+    metrics: &WalkMetrics,
+    current_pool: bool,
+) -> Result<(), RawRefusal> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(RawRefusal::Blocked(WalkError::Cancelled.into_message()));
+    }
     #[cfg(test)]
     tests::record_raw_target(&target.path);
-    if let Some(reason) = recognize::inspection_with(&target.path, environment)
-    {
-        return Err(format!("{:?}: {reason}", target.path));
+    if let Some(reason) = recognize::inspection_ancestors_with(
+        &target.path,
+        roots,
+        ancestor_cache,
+        metrics,
+    ) {
+        return Err(RawRefusal::Cache(format!("{:?}: {reason}", target.path)));
     }
-    inspect_raw_tree(target, roots, visited, maximum)
+    inspect_raw_tree(
+        target,
+        roots,
+        visited,
+        maximum,
+        cancel,
+        metrics,
+        current_pool,
+    )
+    .map_err(|error| match error {
+        WalkError::Visitor(message) => RawRefusal::Cache(message),
+        WalkError::Io(_) | WalkError::Bound(_) | WalkError::Cancelled => {
+            RawRefusal::Blocked(error.into_message())
+        }
+    })
+}
+
+fn raw_cache_refusal(path: &Path, owner: Owner) -> String {
+    format!(
+        "{}: the {} inside can be cleaned with `{}`; choose Cache cleanup for it",
+        path.display(),
+        owner.label(),
+        owner.command_label()
+    )
+}
+
+#[cfg(unix)]
+struct RawCacheVisitor<'a> {
+    roots: &'a [(Owner, PathBuf)],
+}
+
+#[cfg(unix)]
+impl crate::removal::WalkVisitor for RawCacheVisitor<'_> {
+    type DirState = recognize::ShapeScan;
+
+    fn enter_dir(&self, path: &Path) -> Result<Self::DirState, String> {
+        if let Some(owner) = recognize::cleanable_direct(path, self.roots) {
+            return Err(raw_cache_refusal(path, owner));
+        }
+        Ok(recognize::ShapeScan::default())
+    }
+
+    fn see_child(
+        &self,
+        state: &mut Self::DirState,
+        _: &Path,
+        name: &std::ffi::OsStr,
+        kind: rustix::fs::FileType,
+    ) {
+        state.observe(name, recognize::EntryKind::from_unix(kind));
+    }
+
+    fn finish_dir(
+        &self,
+        path: &Path,
+        dir: std::os::fd::BorrowedFd<'_>,
+        state: Self::DirState,
+        metrics: &WalkMetrics,
+    ) -> Result<(), String> {
+        if let Some(owner) = state.finish_at(dir, metrics) {
+            return Err(raw_cache_refusal(path, owner));
+        }
+        Ok(())
+    }
+}
+
+fn target_cleanable_roots(
+    target: &Target,
+    roots: &[(Owner, PathBuf)],
+) -> Vec<(Owner, PathBuf)> {
+    // Only roots nested beneath `target.path` can ever match a descendant
+    // path constructed during this walk.
+    roots
+        .iter()
+        .filter(|(owner, root)| {
+            owner.has_cleanup() && root.starts_with(&target.path)
+        })
+        .cloned()
+        .collect()
 }
 
 #[cfg(unix)]
 fn inspect_raw_tree(
     target: &Target,
     roots: &[(Owner, PathBuf)],
-    visited: &mut usize,
+    visited: &AtomicUsize,
     maximum: usize,
-) -> Result<(), String> {
-    crate::removal::inspect(&target.path, |path, dir| {
-        *visited += 1;
-        if *visited > maximum {
-            return Err("Raw removal inspection exceeded its bound; inspect a smaller selection".into());
-        }
-        if let Some(dir) = dir
-            && let Some(owner) = recognize::cleanable_root_at(path, roots, dir)?
-        {
-            return Err(format!(
-                "{}: the {} inside can be cleaned with `{}`; choose Cache cleanup for it",
-                path.display(),
-                owner.label(),
-                owner.command_label()
-            ));
-        }
-        Ok(())
-    })
+    cancel: &AtomicBool,
+    metrics: &WalkMetrics,
+    current_pool: bool,
+) -> Result<(), WalkError> {
+    let target_roots = target_cleanable_roots(target, roots);
+    let visitor = RawCacheVisitor {
+        roots: &target_roots,
+    };
+    let budget = WalkBudget::with_cancel(visited, maximum, cancel);
+    #[cfg(test)]
+    if current_pool {
+        return crate::removal::inspect_in_current_pool(
+            &target.path,
+            &budget,
+            &visitor,
+            metrics,
+        );
+    }
+    let _ = current_pool;
+    crate::removal::inspect(&target.path, &budget, &visitor, metrics)
 }
 
 #[cfg(not(unix))]
-#[allow(
-    clippy::unnecessary_debug_formatting,
-    reason = "Quote paths and expose controls in safety refusals"
-)]
 fn inspect_raw_tree(
     target: &Target,
     roots: &[(Owner, PathBuf)],
-    visited: &mut usize,
+    visited: &AtomicUsize,
     maximum: usize,
-) -> Result<(), String> {
-    let bound = || {
-        "Raw removal inspection exceeded its bound; inspect a smaller selection"
-            .to_owned()
+    cancel: &AtomicBool,
+    metrics: &WalkMetrics,
+    current_pool: bool,
+) -> Result<(), WalkError> {
+    inspect_raw_tree_portable(
+        target,
+        roots,
+        visited,
+        maximum,
+        cancel,
+        metrics,
+        current_pool,
+    )
+}
+
+/// Parallel, single-pass, cancellable raw-tree inspection using standard
+/// filesystem APIs (production path on Windows; also exercised in tests on
+/// Unix to verify parity against the oracle).
+#[cfg(any(not(unix), test))]
+fn inspect_raw_tree_portable(
+    target: &Target,
+    roots: &[(Owner, PathBuf)],
+    visited: &AtomicUsize,
+    maximum: usize,
+    cancel: &AtomicBool,
+    metrics: &WalkMetrics,
+    current_pool: bool,
+) -> Result<(), WalkError> {
+    let target_roots = target_cleanable_roots(target, roots);
+    let budget = WalkBudget::with_cancel(visited, maximum, cancel);
+    let run = || {
+        inspect_raw_tree_portable_in_pool(
+            &target.path,
+            &target_roots,
+            &budget,
+            metrics,
+        )
     };
-    let mut pending = vec![target.path.clone()];
-    while let Some(path) = pending.pop() {
-        *visited += 1;
-        if *visited > maximum {
-            return Err(bound());
+    #[cfg(test)]
+    if current_pool {
+        return run();
+    }
+    let _ = current_pool;
+    crate::scan::walk_pool().install(run)
+}
+
+#[cfg(any(not(unix), test))]
+fn inspect_raw_tree_portable_in_pool(
+    path: &Path,
+    target_roots: &[(Owner, PathBuf)],
+    budget: &WalkBudget<'_>,
+    metrics: &WalkMetrics,
+) -> Result<(), WalkError> {
+    if budget.externally_cancelled() {
+        return Err(WalkError::Cancelled);
+    }
+    if budget.stopped() {
+        return Ok(());
+    }
+    metrics.record_entry_stat();
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|error| WalkError::Io(error.to_string()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        budget.claim(1)?;
+        return Ok(());
+    }
+    budget.claim(1)?;
+    let first_error = std::sync::OnceLock::new();
+    rayon::scope(|scope| {
+        walk_dir_portable(
+            scope,
+            path.to_owned(),
+            target_roots,
+            budget,
+            metrics,
+            &first_error,
+        );
+    });
+    if let Some(error) = first_error.into_inner() {
+        return Err(error);
+    }
+    if budget.externally_cancelled() {
+        return Err(WalkError::Cancelled);
+    }
+    Ok(())
+}
+
+#[cfg(any(not(unix), test))]
+fn walk_dir_portable<'scope>(
+    scope: &rayon::Scope<'scope>,
+    mut current: PathBuf,
+    target_roots: &'scope [(Owner, PathBuf)],
+    budget: &'scope WalkBudget<'scope>,
+    metrics: &'scope WalkMetrics,
+    first_error: &'scope std::sync::OnceLock<WalkError>,
+) {
+    let record = |error: WalkError| {
+        let _ = first_error.set(error);
+        budget.cancel();
+    };
+    loop {
+        if budget.stopped() {
+            return;
         }
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|error| error.to_string())?;
-        if meta.is_dir() {
-            if let Some(owner) = recognize::cleanable_root(&path, roots) {
-                return Err(format!(
-                    "{path:?}: the {} inside can be cleaned with `{}`; choose Cache cleanup for it",
-                    owner.label(),
-                    owner.command_label()
-                ));
+        if let Some(owner) = recognize::cleanable_direct(&current, target_roots)
+        {
+            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
+            return;
+        }
+        metrics.record_dir_listing();
+        let listing = match std::fs::read_dir(&current) {
+            Ok(listing) => listing,
+            Err(error) => {
+                record(WalkError::Io(error.to_string()));
+                return;
             }
-            for entry in
-                std::fs::read_dir(&path).map_err(|error| error.to_string())?
-            {
-                if *visited + pending.len() >= maximum {
-                    // Discarding this mark's queued paths must not give a
-                    // later mark a fresh budget after the selection hit it.
-                    *visited = maximum + 1;
-                    return Err(bound());
+        };
+        let mut scan = recognize::ShapeScan::default();
+        let mut subdirs: Vec<PathBuf> = Vec::new();
+        let mut pending_entries = 0_usize;
+        let mut flush_at = budget.batch_limit();
+        let mut bound_error: Option<WalkError> = None;
+
+        for entry in listing {
+            if budget.stopped() {
+                return;
+            }
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) => {
+                    record(WalkError::Io(error.to_string()));
+                    return;
                 }
-                pending.push(entry.map_err(|error| error.to_string())?.path());
+            };
+            metrics.record_entry_read();
+            let kind = match entry.file_type() {
+                Ok(file_type) => recognize::EntryKind::from_std(file_type),
+                Err(error) => {
+                    record(WalkError::Io(error.to_string()));
+                    return;
+                }
+            };
+            scan.observe(&entry.file_name(), kind);
+            if kind == recognize::EntryKind::Directory {
+                subdirs.push(entry.path());
+            }
+            pending_entries += 1;
+            if pending_entries >= flush_at {
+                if let Err(error) = budget.claim(pending_entries) {
+                    bound_error = Some(error);
+                    break;
+                }
+                pending_entries = 0;
+                flush_at = budget.batch_limit();
+            }
+        }
+
+        if let Some(owner) = scan.finish_in_path(&current, metrics) {
+            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
+            return;
+        }
+        if let Some(error) = bound_error {
+            record(error);
+            return;
+        }
+        if pending_entries > 0
+            && let Err(error) = budget.claim(pending_entries)
+        {
+            record(error);
+            return;
+        }
+        if budget.stopped() {
+            return;
+        }
+
+        match subdirs.len() {
+            0 => return,
+            1 => {
+                current = subdirs.pop().expect("single child directory");
+            }
+            _ => {
+                for child in subdirs {
+                    if budget.stopped() {
+                        break;
+                    }
+                    scope.spawn(move |scope| {
+                        walk_dir_portable(
+                            scope,
+                            child,
+                            target_roots,
+                            budget,
+                            metrics,
+                            first_error,
+                        );
+                    });
+                }
+                return;
             }
         }
     }
-    Ok(())
 }
 
 /// Deliberately separate npm's two independently managed caches.

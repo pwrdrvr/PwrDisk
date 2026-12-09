@@ -359,6 +359,7 @@ impl Disktree {
                     changed
                 };
                 if changed {
+                    self.raw_inspection = None;
                     self.forget_over_confirmation();
                 }
                 self.leave_review_if_empty();
@@ -690,6 +691,7 @@ impl Disktree {
         self.space_baseline = self.space_baseline.or(self.space);
         let path = target.path.clone();
         self.agent_marked.insert(path.clone());
+        self.raw_inspection = None;
         self.marks.toggle(target, PathStyle::Native);
         // A directory's mark absorbs the marks inside it, as Space does.
         let inside: Vec<PathBuf> = self
