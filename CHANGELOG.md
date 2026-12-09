@@ -7,6 +7,21 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.29.0
+
+- Scan cache - Reopen recent local scans at startup or when switching
+  roots. PwrDisk shows the snapshot's age, offers a fresh scan, and warns
+  when you mark files or open Review from cached results. Removal still
+  checks the live filesystem before proceeding. Manage the cache in
+  Settings or launch with `--fresh` to bypass it.
+- Scan snapshots - Save and reopen local scan trees with File › Save
+  Scan Snapshot or Open Scan Snapshot. Browse the treemap and file list
+  without rescanning. MCP status identifies cached and live results.
+- Disk spill - Enable bounded scratch storage in Settings › General ›
+  Memory, or use `--disk-spill` and `--spill-dir` for one launch. Spill is
+  off by default and falls back to memory when scratch space runs low.
+  For SSH scans, spill runs on the client and keeps its scratch path local.
+
 ## v0.28.1
 
 - macOS capacity - Keep the Finder-style Available estimate visible as
