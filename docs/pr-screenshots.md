@@ -127,10 +127,12 @@ The simulated clock still advances tooltip delays and other timed tasks.
 | --- | --- |
 | `hover`, `at: [x,y]` | Move GPUI's simulated pointer in logical pixels. |
 | `click`, `at: [x,y]` | Move, dispatch left down and up, with real hit testing. |
+| `drag`, `from: [x,y]`, `to: [x,y]` | Press the left button at `from`, move with it held in `moves` even steps (8 unless given, up to 200) to `to`, and let go there. `clicks` (1 to 3, default 1) makes the press a double- or triple-click. |
 | `wait`, `ms` | Advance the deterministic clock, up to 60000 ms per step; useful for tooltips. |
 | `capture`, `name`, `pointer` | Write a PNG. `pointer` defaults false; true draws an arrow at the last hover/click. |
 | `setup`, `state` | A named app state hook, described below. |
 | `settings`, `pane` | Switch to the Settings window on `pane`: `general` (the default), `updates`, `safety`, `agents`, `diagnostics` or `about`. |
+| `logs` | Switch to the Logs window over an invented `main.log`, written to `/Volumes/Fixtures/logs`; no saved Logs view is read or written. `scripts/screenshots/logs-selection.json` captures a line-number drag, a text drag and a double-clicked word. |
 | `usage_history`, `compare` | Switch to the Usage History window over two invented reports of the fixture root, written to `/Volumes/Fixtures/usage-reports`, with Before and After picked; `compare: true` also runs Compare. `scripts/screenshots/usage-history.json` captures both. |
 
 Setup hooks are `legend` with a `kind` (the core category name, such as

@@ -3552,7 +3552,7 @@ fn logs_follow_the_file_and_filter(cx: &mut TestAppContext) {
     let gutter = cx.debug_bounds("log-number-4").expect("line 4's number");
     cx.simulate_click(gutter.center(), gpui_kit::Modifiers::shift());
     draw(cx);
-    assert_eq!(cx.update(|_, cx| view.read(cx).selection), Some((1, 4)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.lines), Some((1, 4)));
     cx.simulate_keystrokes("ctrl-c");
     assert_eq!(clipboard(cx), format!("{started}\n{long}\n{failed}\n"));
     click_on(cx, "log-number-4");
@@ -3561,7 +3561,7 @@ fn logs_follow_the_file_and_filter(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("ctrl-a ctrl-c");
     assert_eq!(clipboard(cx), format!("{started}\n{long}\n{failed}\n"));
     cx.simulate_keystrokes("escape");
-    assert_eq!(cx.update(|_, cx| view.read(cx).selection), None);
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.lines), None);
 
     // A line written later is read on the next poll.
     let refused = "2026-10-30T00:00:05.000-04:00 ERROR pwrdisk::removal: \
@@ -3585,10 +3585,10 @@ fn logs_follow_the_file_and_filter(cx: &mut TestAppContext) {
     append_log(&path, &format!("{started}\n"));
     poll_logs(cx);
     click_on(cx, SINCE_MARK_ID);
-    assert_eq!(cx.update(|_, cx| view.read(cx).selection), Some((8, 8)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.lines), Some((8, 8)));
     append_log(&path, &format!("{refused}\n"));
     poll_logs(cx);
-    assert_eq!(cx.update(|_, cx| view.read(cx).selection), Some((8, 9)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.lines), Some((8, 9)));
     cx.simulate_keystrokes("ctrl-c");
     assert_eq!(clipboard(cx), format!("{started}\n{refused}\n"));
 }
@@ -3632,6 +3632,304 @@ fn logs_survive_a_rotation_to_an_empty_file(cx: &mut TestAppContext) {
     poll_logs(cx);
     assert_eq!(cx.update(|_, cx| view.read(cx).view.visible().len()), 0);
     assert!(cx.debug_bounds("logs-count").is_some());
+}
+
+/// The left button pressed at `at` (`clicks` in a row), held while the
+/// pointer moves, or let go.
+fn log_press(
+    cx: &mut Window,
+    at: gpui_kit::Point<gpui_kit::Pixels>,
+    clicks: usize,
+    modifiers: gpui_kit::Modifiers,
+) {
+    cx.simulate_event(gpui_kit::MouseDownEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers,
+        click_count: clicks,
+        first_mouse: false,
+    });
+    draw(cx);
+}
+
+fn log_drag(cx: &mut Window, at: gpui_kit::Point<gpui_kit::Pixels>) {
+    cx.simulate_event(gpui_kit::MouseMoveEvent {
+        position: at,
+        pressed_button: Some(gpui_kit::MouseButton::Left),
+        modifiers: gpui_kit::Modifiers::none(),
+    });
+    draw(cx);
+}
+
+fn log_release(cx: &mut Window, at: gpui_kit::Point<gpui_kit::Pixels>) {
+    cx.simulate_event(gpui_kit::MouseUpEvent {
+        button: gpui_kit::MouseButton::Left,
+        position: at,
+        modifiers: gpui_kit::Modifiers::none(),
+        click_count: 1,
+    });
+    draw(cx);
+}
+
+fn bounds_of(
+    cx: &mut Window,
+    selector: &str,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    draw(cx);
+    let selector: &'static str =
+        Box::leak(selector.to_owned().into_boxed_str());
+    cx.debug_bounds(selector)
+        .unwrap_or_else(|| panic!("{selector} is drawn"))
+}
+
+/// A drag down or up the line numbers extends the line selection over
+/// every number it passes, either way from the press, through the rows of
+/// a wrapped line, leaving out the lines the levels hide; it ends wherever
+/// the button comes up, and never stops the tail.
+#[gpui_kit::test]
+fn logs_gutter_drag_selects_lines_either_way(cx: &mut TestAppContext) {
+    let line = |n: usize, level: &str, say: &str| {
+        format!("2026-10-30T00:00:0{n}.000-04:00 {level} pwrdisk: {say}")
+    };
+    let long = line(3, "WARN ", &"wrapped and wrapped again ".repeat(20));
+    let lines = [
+        line(1, "INFO ", "one"),
+        line(2, "INFO ", "two"),
+        long,
+        line(4, "INFO ", "four"),
+        // Debug starts hidden.
+        line(5, "DEBUG", "five"),
+        line(6, "ERROR", "six"),
+    ];
+    let (_dir, _path, view, cx) = logs_over(cx, &(lines.join("\n") + "\n"));
+    let selected =
+        |cx: &mut Window| cx.update(|_, cx| view.read(cx).select.lines);
+    let live = |cx: &mut Window| cx.update(|_, cx| view.read(cx).live);
+    let center = |cx: &mut Window, n: usize| {
+        bounds_of(cx, &format!("log-number-{n}")).center()
+    };
+    assert!(live(cx));
+
+    // Down from line 1 to line 4, then back up to 2.
+    let at = center(cx, 1);
+    log_press(cx, at, 1, gpui_kit::Modifiers::none());
+    assert_eq!(selected(cx), Some((1, 1)));
+    let at = center(cx, 4);
+    log_drag(cx, at);
+    assert_eq!(selected(cx), Some((1, 4)));
+    let at = center(cx, 2);
+    log_drag(cx, at);
+    assert_eq!(selected(cx), Some((1, 2)));
+    log_release(cx, at);
+    // Up, the pointer moves on without changing it.
+    let at = center(cx, 6);
+    cx.simulate_mouse_move(at, None, gpui_kit::Modifiers::none());
+    draw(cx);
+    assert_eq!(selected(cx), Some((1, 2)));
+
+    // Up the gutter from the last line: the hidden Debug line is not
+    // copied.
+    log_press(cx, at, 1, gpui_kit::Modifiers::none());
+    let at = center(cx, 1);
+    log_drag(cx, at);
+    log_release(cx, at);
+    assert_eq!(selected(cx), Some((6, 1)));
+    cx.simulate_keystrokes("ctrl-c");
+    let shown: Vec<&str> = lines
+        .iter()
+        .filter(|line| !line.contains("DEBUG"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(clipboard(cx), shown.join("\n") + "\n");
+
+    // The wrapped line's gutter is as tall as its rows: the pointer over
+    // its last row reaches it.
+    let wrapped = bounds_of(cx, "log-number-3");
+    let row = bounds_of(cx, "log-number-1").size.height;
+    assert!(wrapped.size.height >= row * 3.0, "{wrapped:?}");
+    let at = center(cx, 1);
+    log_press(cx, at, 1, gpui_kit::Modifiers::none());
+    let low = gpui_kit::point(
+        wrapped.center().x,
+        wrapped.bottom() - gpui_kit::px(2.0),
+    );
+    log_drag(cx, low);
+    assert_eq!(selected(cx), Some((1, 3)));
+
+    // Let go over the toolbar, off the lines: the drag is over, and a
+    // later move with the button down (a drag that started elsewhere)
+    // leaves the selection alone.
+    let toolbar = bounds_of(cx, "logs-toolbar").center();
+    log_release(cx, toolbar);
+    let at = center(cx, 6);
+    log_drag(cx, at);
+    assert_eq!(selected(cx), Some((1, 3)));
+    assert!(live(cx), "picking lines does not stop the tail");
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.text), None);
+}
+
+/// Text in a line is picked by dragging, a double-click picks a word and
+/// a triple-click the line; picking pauses the tail; Copy and Command or
+/// Control C take the picked text before the selected lines, cut only at
+/// whole characters, also across a wrapped line's rows and either way.
+#[gpui_kit::test]
+fn logs_text_drag_picks_copies_and_pauses(cx: &mut TestAppContext) {
+    use crate::log_view::{TextSelection, word_range};
+    use crate::logs_window::{COPY_ID, LIVE_ID, WRAP_ID};
+    let first = "2026-10-30T00:00:01.000-04:00 INFO  pwrdisk: Settings \
+                 \u{203a} Updates \u{65e5}\u{672c}\u{8a9e} \u{1f389} \
+                 caf\u{e9} done";
+    let second = "2026-10-30T00:00:02.000-04:00 INFO  pwrdisk: second line";
+    let long = format!(
+        "2026-10-30T00:00:03.000-04:00 WARN  pwrdisk: {}",
+        "\u{65e5}\u{672c} wrapped caf\u{e9} text ".repeat(16)
+    );
+    let (_dir, path, view, cx) =
+        logs_over(cx, &format!("{first}\n{second}\n{long}\n"));
+    let picked = |cx: &mut Window| cx.update(|_, cx| view.read(cx).select.text);
+    let text_of = |cx: &mut Window, text: &TextSelection| {
+        cx.update(|_, cx| view.read(cx).view.text_of(text))
+    };
+    let picked_text = |cx: &mut Window| {
+        cx.update(|_, cx| {
+            let logs = view.read(cx);
+            logs.view.text_of(&logs.select.text.expect("picked"))
+        })
+    };
+    let live = |cx: &mut Window| cx.update(|_, cx| view.read(cx).live);
+    // Lines picked in the gutter first: picked text still copies first.
+    click_on(cx, "log-number-2");
+    assert!(live(cx));
+
+    // A press at the start of line 1's text and a sweep right: every
+    // step picks a run from its start, whole characters only.
+    let row = bounds_of(cx, "log-text-1-0");
+    let y = row.center().y;
+    let left = row.left() + gpui_kit::px(1.0);
+    log_press(cx, gpui_kit::point(left, y), 1, gpui_kit::Modifiers::none());
+    assert!(live(cx), "a click alone does not pause");
+    let mut longest = String::new();
+    let mut x = left;
+    while x < row.right() {
+        x += gpui_kit::px(3.0);
+        log_drag(cx, gpui_kit::point(x, y));
+        let text = picked(cx).expect("picking");
+        let copied = text_of(cx, &text);
+        assert!(first.starts_with(&copied), "{copied:?}");
+        assert!(copied.len() >= longest.len(), "the pick only grows");
+        longest = copied;
+    }
+    log_release(cx, gpui_kit::point(x, y));
+    assert_eq!(longest, first, "the sweep reached the line's end");
+    assert!(!live(cx), "picked text stops the tail");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), first);
+    // The selection bar's Copy takes it too, and the lines stay picked.
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+    click_on(cx, COPY_ID);
+    assert_eq!(clipboard(cx), first);
+    assert_eq!(cx.update(|_, cx| view.read(cx).select.lines), Some((2, 2)));
+
+    // New lines while picked are counted, and the pick stays on its line.
+    let before = picked(cx);
+    append_log(&path, &format!("{second}\n"));
+    poll_logs(cx);
+    assert_eq!(cx.update(|_, cx| view.read(cx).new_lines), 1);
+    assert_eq!(picked(cx), before);
+
+    // A sweep the other way, from the end back to the start: a run that
+    // ends at the line's end.
+    let right = row.right() - gpui_kit::px(1.0);
+    log_press(
+        cx,
+        gpui_kit::point(right, y),
+        1,
+        gpui_kit::Modifiers::none(),
+    );
+    let mut x = right;
+    while x > row.left() {
+        x -= gpui_kit::px(5.0);
+        log_drag(cx, gpui_kit::point(x, y));
+        let copied = picked_text(cx);
+        assert!(first.ends_with(&copied), "{copied:?}");
+    }
+    log_release(cx, gpui_kit::point(x, y));
+    assert_eq!(picked_text(cx), first);
+
+    // A double-click picks the word under the pointer; a triple-click the
+    // line.
+    let char_width = cx.update(|_, cx| view.read(cx).char_width);
+    let word_at = first.find("pwrdisk").expect("target") + 2;
+    #[allow(clippy::cast_precision_loss, reason = "a short ASCII prefix")]
+    let into = gpui_kit::px(char_width * (word_at as f32 + 0.5));
+    let at = gpui_kit::point(row.left() + into, y);
+    log_press(cx, at, 1, gpui_kit::Modifiers::none());
+    log_release(cx, at);
+    log_press(cx, at, 2, gpui_kit::Modifiers::none());
+    // A hand's jitter with the button still down keeps the word whole.
+    log_drag(cx, gpui_kit::point(at.x + gpui_kit::px(1.0), at.y));
+    log_release(cx, at);
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), &first[word_range(first, word_at)]);
+    assert_eq!(clipboard(cx), "pwrdisk");
+    log_press(cx, at, 3, gpui_kit::Modifiers::none());
+    log_release(cx, at);
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), first);
+
+    // Esc drops both selections; then the gutter's lines copy again.
+    cx.simulate_keystrokes("escape");
+    assert_eq!(picked(cx), None);
+    assert!(cx.debug_bounds("logs-selection-bar").is_none());
+    click_on(cx, "log-number-2");
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), format!("{second}\n"));
+
+    // Across the wrapped line's rows: from its second row's start up into
+    // its first, and from its first row down into its second.
+    let (segments, raw) = cx.update(|window, cx| {
+        let logs = view.read(cx);
+        let raw = logs.view.lines[2].raw().clone();
+        (logs.segments(&raw, window, cx), raw.to_string())
+    });
+    assert!(segments.len() >= 2, "{segments:?}");
+    let upper = bounds_of(cx, "log-text-3-0");
+    let lower = bounds_of(cx, "log-text-3-1");
+    let start_of_lower =
+        gpui_kit::point(lower.left() + gpui_kit::px(1.0), lower.center().y);
+    log_press(cx, start_of_lower, 1, gpui_kit::Modifiers::none());
+    assert_eq!(
+        picked(cx).map(|text| text.anchor.offset),
+        Some(segments[1].start)
+    );
+    log_drag(cx, upper.center());
+    let copied = picked_text(cx);
+    assert!(!copied.is_empty());
+    assert!(raw[..segments[1].start].ends_with(&copied), "{copied:?}");
+    log_drag(cx, gpui_kit::point(lower.right(), lower.center().y));
+    let copied = picked_text(cx);
+    assert!(raw[segments[1].start..].starts_with(&copied), "{copied:?}");
+    log_release(cx, start_of_lower);
+    let start_of_upper =
+        gpui_kit::point(upper.left() + gpui_kit::px(1.0), upper.center().y);
+    log_press(cx, start_of_upper, 1, gpui_kit::Modifiers::none());
+    log_drag(cx, lower.center());
+    let copied = picked_text(cx);
+    assert!(copied.len() > segments[0].len(), "{copied:?}");
+    assert!(raw.starts_with(&copied), "{copied:?}");
+    log_release(cx, start_of_upper);
+
+    // Unwrapped, the line is one row and picks the same way.
+    click_on(cx, WRAP_ID);
+    let row = bounds_of(cx, "log-text-2");
+    let start = gpui_kit::point(row.left() + gpui_kit::px(1.0), row.center().y);
+    log_press(cx, start, 1, gpui_kit::Modifiers::none());
+    log_drag(cx, gpui_kit::point(row.right(), row.center().y));
+    log_release(cx, start);
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), second);
+    click_on(cx, LIVE_ID);
+    assert!(live(cx));
 }
 
 /// Restart to update never exits while a removal runs, wherever it is
@@ -10169,7 +10467,7 @@ fn logs_overlays_hide_the_lines_under_them(cx: &mut TestAppContext) {
     let picked: &'static str =
         Box::leak(format!("log-number-{first}").into_boxed_str());
     click_on(cx, picked);
-    let selection = cx.update(|_, cx| view.read(cx).selection);
+    let selection = cx.update(|_, cx| view.read(cx).select.lines);
     assert!(selection.is_some(), "a line is picked");
     let bar = cx.debug_bounds("logs-selection-bar").expect("the bar");
     // The line number that lies most under the bar, within the lines'
@@ -10196,7 +10494,7 @@ fn logs_overlays_hide_the_lines_under_them(cx: &mut TestAppContext) {
     cx.simulate_click(on_bar, Modifiers::none());
     draw(cx);
     assert_eq!(
-        cx.update(|_, cx| view.read(cx).selection),
+        cx.update(|_, cx| view.read(cx).select.lines),
         selection,
         "a press on the bar picks no line"
     );
@@ -10561,7 +10859,7 @@ fn logs_read_and_copy_offscreen_lines_by_keyboard(cx: &mut TestAppContext) {
     press(cx, "escape");
     press(cx, "end");
     assert_eq!(
-        view.read_with(cx, |view, _| view.selection),
+        view.read_with(cx, |view, _| view.select.lines),
         Some((300, 300))
     );
     assert!(cx.debug_bounds("log-row-300").is_some());
@@ -10573,7 +10871,10 @@ fn logs_read_and_copy_offscreen_lines_by_keyboard(cx: &mut TestAppContext) {
     assert!(copied.contains("invented line 299 日本語"));
     assert!(!copied.contains("invented line 298"));
     press(cx, "home");
-    assert_eq!(view.read_with(cx, |view, _| view.selection), Some((1, 1)));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.select.lines),
+        Some((1, 1))
+    );
     assert!(cx.debug_bounds("log-row-1").is_some());
 }
 
@@ -10621,11 +10922,17 @@ fn aux_review_first_log_step_selects_an_end(cx: &mut TestAppContext) {
     draw(cx);
     press(cx, "escape");
     press(cx, "down");
-    assert_eq!(view.read_with(cx, |view, _| view.selection), Some((1, 1)));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.select.lines),
+        Some((1, 1))
+    );
     press(cx, "escape");
-    assert_eq!(view.read_with(cx, |view, _| view.selection), None);
+    assert_eq!(view.read_with(cx, |view, _| view.select.lines), None);
     press(cx, "up");
-    assert_eq!(view.read_with(cx, |view, _| view.selection), Some((30, 30)));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.select.lines),
+        Some((30, 30))
+    );
 }
 
 /// The release channels are one radio group with one Tab stop, on the
@@ -10971,7 +11278,10 @@ fn page_scrolls_inside_an_oversized_log_line(cx: &mut TestAppContext) {
         after < before,
         "paging progresses inside one log line: {before:?} -> {after:?}"
     );
-    assert_eq!(view.read_with(cx, |view, _| view.selection), Some((1, 1)));
+    assert_eq!(
+        view.read_with(cx, |view, _| view.select.lines),
+        Some((1, 1))
+    );
 }
 
 /// Low-vision readers need a complete file entry between the fixed heading

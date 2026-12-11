@@ -1,0 +1,14 @@
+{
+  "size": [1120, 420],
+  "theme": "tokyo_night",
+  "steps": [
+    {"op": "logs"},
+    {"op": "drag", "from": [57, 146], "to": [57, 246], "moves": 10},
+    {"op": "capture", "name": "logs-gutter-drag.png", "pointer": true},
+    {"op": "drag", "from": [605.5, 246], "to": [727, 246], "moves": 12},
+    {"op": "capture", "name": "logs-text-drag.png", "pointer": true},
+    {"op": "drag", "from": [854, 246], "to": [854, 246], "clicks": 2,
+     "moves": 1},
+    {"op": "capture", "name": "logs-word.png", "pointer": true}
+  ]
+}

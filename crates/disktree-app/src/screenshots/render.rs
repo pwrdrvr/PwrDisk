@@ -6,8 +6,8 @@ use anyhow::{Context as _, Result, ensure};
 use disktree_core::{classify::Category, scan::ScanOptions, space::SpaceInfo};
 use gpui_kit::{
     AnyWindowHandle, AppContext as _, Entity, HeadlessAppContext, MouseButton,
-    MouseDownEvent, MouseUpEvent, PlatformInput, ScrollDelta, ScrollWheelEvent,
-    TouchPhase, point, px, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PlatformInput, ScrollDelta,
+    ScrollWheelEvent, TouchPhase, point, px, size,
 };
 
 use super::scenario::{Scenario, SettingsPane, State, Step, Theme};
@@ -149,9 +149,44 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
                     })?;
                 window = history.into();
             }
+            Step::Logs => {
+                let log = invented_log(root, out)?;
+                let logs = cx.open_window(
+                    size(px(width), px(height)),
+                    |window, cx| {
+                        // No settings file: the fixture's view is never
+                        // saved over the operator's.
+                        cx.new(|cx| {
+                            crate::logs_window::LogsWindow::new(
+                                Some(log),
+                                None,
+                                window,
+                                cx,
+                            )
+                        })
+                    },
+                )?;
+                window = logs.into();
+            }
             Step::Hover { at } => {
                 move_pointer(&mut cx, window, *at)?;
                 pointer = Some(*at);
+            }
+            Step::Drag {
+                from,
+                to,
+                clicks,
+                moves,
+            } => {
+                move_pointer(&mut cx, window, *from)?;
+                draw(&mut cx, window)?;
+                for input in drag_events(*from, *to, *clicks, *moves) {
+                    cx.update_window(window, |_, window, cx| {
+                        window.dispatch_event(input, cx);
+                    })?;
+                    draw(&mut cx, window)?;
+                }
+                pointer = Some(*to);
             }
             Step::Click { at } => {
                 move_pointer(&mut cx, window, *at)?;
@@ -335,6 +370,77 @@ fn invented_reports(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
         library::save(&dir, &report)?;
     }
     Ok(dir)
+}
+
+/// An invented `main.log` beside the fixture root (in `out` without a
+/// parent), in `diag_log`'s shape: a launch, a scan, an update check and a
+/// refused removal. Every line is made up, and the status bar shows only
+/// the fixture image's path.
+fn invented_log(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
+    const LINES: &[&str] = &[
+        "INFO  pwrdisk: PwrDisk 0.30.0 started (macOS 15.4, arm64)",
+        "INFO  pwrdisk::settings: Settings \u{203a} General loaded",
+        "DEBUG pwrdisk::scan: 8 workers",
+        "INFO  pwrdisk::scan: local scan finished: 1,204 files in 0.4 s",
+        "INFO  pwrdisk::space: 212 MB free of 268 MB",
+        "WARN  pwrdisk::updater: GitHub said 403; trying again in 60 s \
+         after the rate limit resets",
+        "INFO  pwrdisk::git: 3 checkouts probed in 120 ms",
+        "INFO  pwrdisk::marks: 2 paths marked, 18.4 MB",
+        "ERROR pwrdisk::removal: removal finished: 1 removed, 4.1 MB, \
+         1 refused (protected path)",
+        "INFO  pwrdisk::legend: kind Cache shown alone",
+        "INFO  pwrdisk::updater: update check finished: up to date",
+        "INFO  pwrdisk::agent: link idle",
+    ];
+    use std::fmt::Write as _;
+    let dir = root
+        .parent()
+        .map_or_else(|| out.join("logs"), |up| up.join("logs"));
+    std::fs::create_dir_all(&dir)?;
+    let mut text = String::new();
+    for (second, line) in LINES.iter().enumerate() {
+        writeln!(text, "2026-12-10T09:41:{second:02}.120-05:00 {line}")?;
+    }
+    let path = dir.join("main.log");
+    std::fs::write(&path, text)?;
+    Ok(path)
+}
+
+/// A press at `from` (`clicks` in a row), `moves` moves with the button
+/// held, evenly to `to`, and the release there.
+fn drag_events(
+    from: [f32; 2],
+    to: [f32; 2],
+    clicks: usize,
+    moves: u16,
+) -> impl Iterator<Item = PlatformInput> {
+    let at = |[x, y]: [f32; 2]| point(px(x), px(y));
+    let down = PlatformInput::MouseDown(MouseDownEvent {
+        button: MouseButton::Left,
+        position: at(from),
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: clicks,
+        first_mouse: false,
+    });
+    let path = (1..=moves).map(move |step| {
+        let t = f32::from(step) / f32::from(moves);
+        PlatformInput::MouseMove(MouseMoveEvent {
+            position: at([
+                (to[0] - from[0]).mul_add(t, from[0]),
+                (to[1] - from[1]).mul_add(t, from[1]),
+            ]),
+            pressed_button: Some(MouseButton::Left),
+            modifiers: gpui_kit::Modifiers::default(),
+        })
+    });
+    let up = PlatformInput::MouseUp(MouseUpEvent {
+        button: MouseButton::Left,
+        position: at(to),
+        modifiers: gpui_kit::Modifiers::default(),
+        click_count: clicks,
+    });
+    std::iter::once(down).chain(path).chain(std::iter::once(up))
 }
 
 fn draw(cx: &mut HeadlessAppContext, window: AnyWindowHandle) -> Result<()> {
