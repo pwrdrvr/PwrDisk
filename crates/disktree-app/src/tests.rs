@@ -118,43 +118,88 @@ fn fixture() -> tempfile::TempDir {
 // Exhaust the delayed-query model: any source transition invalidates the
 // result, even if the old worker completes after a newer scan has started.
 /// A harness's meter never shows a purgeable estimate, even after another
-/// test in the binary leaves one in the per-process cache, as a snapshot
-/// write's spill budget check does. That cache fills on the wall clock, so
-/// the disk panel grew a row partway through
+/// caller in the binary leaves one in the per-process cache. That cache
+/// fills on the wall clock, so the disk panel grew a row partway through
 /// `control_tooltips_never_leave_the_content` when the binary ran in
 /// parallel on a busy machine. Raw counters and the volume's used figure
 /// still come from the disk.
 #[test]
 fn harness_meters_ignore_cached_purgeable_estimates() {
-    use disktree_core::space::{
-        display_space_info, refresh_display_space_info,
-    };
+    use disktree_core::space::display_space_info;
+    use disktree_core::space::test_support::seed_purgeable_estimate;
     let temp = fixture();
-    // At most one CacheDelete query per volume a minute, shared with every
-    // other caller in this process.
-    let probed = refresh_display_space_info(temp.path()).expect("space");
-    let cached = display_space_info(temp.path()).expect("space");
-    if cfg!(target_os = "macos") && probed.reclaimable_available().is_none() {
-        // A restricted process or a volume without an estimate: nothing
-        // can leak, and nothing here checks that it would not.
-        eprintln!("macOS gave no purgeable estimate for the fixture");
-    }
-    for space in [
-        crate::meter::read(temp.path()).expect("space"),
-        crate::meter::refresh(temp.path()).expect("space"),
-    ] {
-        assert_eq!(
-            space.native.and_then(|native| native.available),
-            None,
-            "{space:?} after {cached:?}"
-        );
-        assert_eq!(
-            space.native.and_then(|native| native.used).is_some(),
-            cached.native.and_then(|native| native.used).is_some(),
-            "{space:?} keeps the volume's used figure"
-        );
-        assert!(space.total > 0 && space.available <= space.total);
-    }
+    // Only macOS caches an estimate. A removal elsewhere in the binary can
+    // drop the seed between the two reads, so seed until one is seen.
+    let leaked = (0..10).any(|_| {
+        if !seed_purgeable_estimate(temp.path(), 1_000_000_000) {
+            return false;
+        }
+        let cached = display_space_info(temp.path()).expect("space");
+        let meter = crate::meter::read(temp.path()).expect("space");
+        let shown = cached.reclaimable_available().is_some();
+        for space in [meter, crate::meter::refresh(temp.path()).expect("space")]
+        {
+            assert_eq!(
+                space.native.and_then(|native| native.available),
+                None,
+                "{space:?} after {cached:?}"
+            );
+            assert_eq!(
+                space.native.and_then(|native| native.used).is_some(),
+                cached.native.and_then(|native| native.used).is_some(),
+                "{space:?} keeps the volume's used figure"
+            );
+            assert!(space.total > 0 && space.available <= space.total);
+        }
+        shown
+    });
+    assert_eq!(leaked, cfg!(target_os = "macos"), "the seed was cached");
+}
+
+/// Saving a snapshot checks its spill budget against macOS's purgeable
+/// estimate. A test never sends that query to `CacheDelete`: each one writes
+/// about 120 log lines, and its answer lands in a cache that every test in
+/// the binary reads.
+#[gpui_kit::test]
+fn snapshot_saves_never_ask_cachedelete_in_tests(cx: &mut TestAppContext) {
+    use disktree_core::path_style::PathStyle;
+    use disktree_core::snapshot::{
+        SnapshotMeta, SnapshotOptions, save_snapshot,
+    };
+    use disktree_core::space::test_support::purgeable_system_queries;
+    use disktree_core::tree::SpillBudget;
+    cx.update(init);
+    let temp = fixture();
+    let saved = tempfile::tempdir().expect("tempdir");
+    let path = saved.path().join("fixture.pwrdisk");
+    let (view, cx) = view_over(temp.path(), cx);
+    // With nothing cached for the volume, the check asks for an estimate.
+    disktree_core::space::invalidate_display_space_cache(saved.path());
+    // No floor, so the save does not depend on how full this disk is; the
+    // check still measures the volume first.
+    let budget = SpillBudget {
+        min_free_bytes: 0,
+        min_free_percent: 0,
+        max_free_divisor: 0,
+        ..SpillBudget::default()
+    };
+    read(&view, cx, |app| {
+        let meta = SnapshotMeta {
+            root: temp.path().to_path_buf(),
+            path_style: PathStyle::Native,
+            options: SnapshotOptions::from(&app.options),
+            scanned_at: crate::state::now_seconds(),
+            scan_elapsed_ms: None,
+            unreadable: 0,
+        };
+        let tree = app.tree.as_ref().expect("scanned tree");
+        save_snapshot(tree, &meta, &path, Some(&budget)).expect("save");
+    });
+    assert_eq!(
+        purgeable_system_queries(),
+        0,
+        "a test in this binary asked CacheDelete"
+    );
 }
 
 #[gpui_kit::test]

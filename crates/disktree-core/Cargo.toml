@@ -9,6 +9,12 @@ description = "Filesystem scanning and treemap layout for disktree"
 [lints]
 workspace = true
 
+[features]
+# Test builds answer macOS's purgeable-space query themselves instead of
+# asking CacheDelete, and can leave an estimate in its cache. Turn it on
+# only from dev-dependencies, which release builds never build.
+test-support = []
+
 [dependencies]
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 crc32fast = "1.5"

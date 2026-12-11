@@ -80,7 +80,7 @@ impl CapacityProbe for SystemProbe {
         &mut self,
         volume: &MountedVolume,
     ) -> Option<ProbeSample> {
-        let available = read_important_available(&volume.root)?;
+        let available = query_important_available(&volume.root)?;
         // Discard only if the mount was replaced while CoreFoundation was
         // measuring. Ordinary background writes on a live disk move `statvfs`
         // by a few blocks during the XPC call; anchor the sample to the
@@ -345,11 +345,88 @@ impl CapacitySampler {
             state.entries.remove(volume);
         }
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn seed(&self, volume: MountedVolume, probe: ProbeSample) -> bool {
+        self.samples.lock().is_ok_and(|mut state| {
+            state.entries.insert(
+                volume,
+                Entry::Ready(Sample {
+                    at: Instant::now(),
+                    probe: Some(probe),
+                }),
+            );
+            true
+        })
+    }
+}
+
+/// What a test build has in place of `CacheDelete`.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::{
+        CAPACITY, MountedVolume, capacity_probe_root, mount_root,
+        validate_probe, volume_uuid,
+    };
+
+    /// Queries that reached CoreFoundation, and so `CacheDelete`.
+    pub(super) static SYSTEM_QUERIES: AtomicUsize = AtomicUsize::new(0);
+
+    /// Always: a test build answers as macOS without an estimate does. A
+    /// function rather than a constant, so the real query beside it still
+    /// compiles and counts, and a test sees any path that reaches it.
+    pub(super) const fn answer_locally() -> bool {
+        true
+    }
+
+    /// Purgeable-space queries this process sent to `CacheDelete`.
+    pub fn system_queries() -> usize {
+        SYSTEM_QUERIES.load(Ordering::Relaxed)
+    }
+
+    /// Cache `purgeable` bytes above raw free space for `path`'s volume.
+    ///
+    /// The entry is what a fresh `CacheDelete` answer leaves. False when the
+    /// volume has no identity to cache under, or the figure cannot fit.
+    pub fn seed_estimate(path: &Path, purgeable: u64) -> bool {
+        let Some(root) = mount_root(path) else {
+            return false;
+        };
+        let root = capacity_probe_root(&root);
+        let Some(uuid) = volume_uuid(&root) else {
+            return false;
+        };
+        let Ok(raw) = crate::space::space_info(&root) else {
+            return false;
+        };
+        let reported = raw.available.saturating_add(purgeable);
+        validate_probe(raw.available, raw.available, raw.total, reported)
+            .is_some_and(|probe| {
+                CAPACITY.seed(MountedVolume { root, uuid }, probe)
+            })
+    }
 }
 
 static CAPACITY: CapacitySampler = CapacitySampler::new();
 
+/// The volume's important-usage capacity, which CoreFoundation gets from
+/// `CacheDelete`. A test build never asks: each query writes about 120 log
+/// lines, and its answer lands in a cache every test in the process reads.
+fn query_important_available(path: &Path) -> Option<u64> {
+    #[cfg(any(test, feature = "test-support"))]
+    if test_support::answer_locally() {
+        return None;
+    }
+    read_important_available(path)
+}
+
 fn read_important_available(path: &Path) -> Option<u64> {
+    #[cfg(any(test, feature = "test-support"))]
+    test_support::SYSTEM_QUERIES
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let bytes = path.as_os_str().as_bytes();
     let length = isize::try_from(bytes.len()).ok()?;
     // SAFETY: CF copies the borrowed filesystem bytes. The default

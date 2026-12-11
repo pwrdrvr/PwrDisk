@@ -5,12 +5,12 @@
 //! within the budget in `docs/macos-capacity-budget.md`.
 //!
 //! Window harnesses and screenshots read the real raw counters for their
-//! fixtures but never a purgeable estimate. That estimate comes from
-//! `CacheDelete` through a per-process cache that any test in the binary can
-//! fill: a snapshot write checks its spill budget with it. The cache is
-//! keyed by volume, not by test, and expires on the wall clock, so a
-//! harness meter that read it grew a row partway through a test, depending
-//! on what ran alongside it and how slowly.
+//! fixtures but never a purgeable estimate. That estimate lives in a
+//! per-process cache keyed by volume, not by test, that expires on the wall
+//! clock. Before tests stopped asking `CacheDelete`, a snapshot write filled
+//! it, and a harness meter that read it grew a row partway through a test,
+//! depending on what ran alongside it and how slowly. Tests can still seed
+//! the cache, and a screenshot run's own scan still asks.
 
 #[cfg(not(any(test, feature = "screenshots")))]
 pub use disktree_core::space::{
