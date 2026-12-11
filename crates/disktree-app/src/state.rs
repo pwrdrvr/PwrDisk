@@ -21,9 +21,8 @@ use disktree_core::removal::{
 };
 use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
-    SpaceInfo, device_for, display_space_info as space_info,
-    invalidate_display_space_cache, space_info as raw_space_info,
-    volume_root_for,
+    SpaceInfo, device_for, invalidate_display_space_cache,
+    space_info as raw_space_info, volume_root_for,
 };
 use disktree_core::tree::{Metric, Node, Tree, path_of};
 use disktree_core::treemap::{
@@ -43,11 +42,8 @@ use crate::git_store::{self, Ask, GitProbe, GitStore, Wanted};
 use crate::marks::{Marks, is_hidden};
 use crate::treemap_view::{Mosaic, TileDeco};
 
-// Harnesses read real raw counters on fixtures without querying CacheDelete.
-#[cfg(any(test, feature = "screenshots"))]
-use disktree_core::space::display_space_info as refresh_meter;
-#[cfg(not(any(test, feature = "screenshots")))]
-use disktree_core::space::refresh_display_space_info as refresh_meter;
+// Harnesses read real raw counters on fixtures, never a purgeable estimate.
+use crate::meter::{read as space_info, refresh as refresh_meter};
 
 /// What a tile's colour says.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -117,6 +117,46 @@ fn fixture() -> tempfile::TempDir {
 
 // Exhaust the delayed-query model: any source transition invalidates the
 // result, even if the old worker completes after a newer scan has started.
+/// A harness's meter never shows a purgeable estimate, even after another
+/// test in the binary leaves one in the per-process cache, as a snapshot
+/// write's spill budget check does. That cache fills on the wall clock, so
+/// the disk panel grew a row partway through
+/// `control_tooltips_never_leave_the_content` when the binary ran in
+/// parallel on a busy machine. Raw counters and the volume's used figure
+/// still come from the disk.
+#[test]
+fn harness_meters_ignore_cached_purgeable_estimates() {
+    use disktree_core::space::{
+        display_space_info, refresh_display_space_info,
+    };
+    let temp = fixture();
+    // At most one CacheDelete query per volume a minute, shared with every
+    // other caller in this process.
+    let probed = refresh_display_space_info(temp.path()).expect("space");
+    let cached = display_space_info(temp.path()).expect("space");
+    if cfg!(target_os = "macos") && probed.reclaimable_available().is_none() {
+        // A restricted process or a volume without an estimate: nothing
+        // can leak, and nothing here checks that it would not.
+        eprintln!("macOS gave no purgeable estimate for the fixture");
+    }
+    for space in [
+        crate::meter::read(temp.path()).expect("space"),
+        crate::meter::refresh(temp.path()).expect("space"),
+    ] {
+        assert_eq!(
+            space.native.and_then(|native| native.available),
+            None,
+            "{space:?} after {cached:?}"
+        );
+        assert_eq!(
+            space.native.and_then(|native| native.used).is_some(),
+            cached.native.and_then(|native| native.used).is_some(),
+            "{space:?} keeps the volume's used figure"
+        );
+        assert!(space.total > 0 && space.available <= space.total);
+    }
+}
+
 #[gpui_kit::test]
 fn delayed_space_queries_obey_the_source_epoch_model(cx: &mut TestAppContext) {
     cx.update(init);
@@ -16109,6 +16149,14 @@ fn control_tooltips_never_leave_the_content(cx: &mut TestAppContext) {
                         .map(|y| Point::new(x, y))
                 });
                 for at in points {
+                    // The pointer has to land on the control. The disk
+                    // panel grew a row partway through when the live
+                    // meter picked up another test's purgeable estimate.
+                    assert_eq!(
+                        cx.debug_bounds(control),
+                        Some(bounds),
+                        "{control} moved under the pointer"
+                    );
                     rest_at(cx, at);
                     let tip = cx
                         .debug_bounds("app-tooltip-surface")

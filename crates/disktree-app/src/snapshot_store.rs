@@ -23,13 +23,12 @@ use disktree_core::snapshot::{
     self, CachePolicy, DEFAULT_CACHE_MAX_AGE_SECS, LoadedSnapshot,
     SNAPSHOT_EXTENSION, SnapshotCache, SnapshotMeta, SnapshotOptions,
 };
-use disktree_core::space::{
-    device_for, display_space_info as space_info, volume_root_for,
-};
+use disktree_core::space::{device_for, volume_root_for};
 use disktree_core::tree::SpillBudget;
 use gpui_kit::{Context, Global};
 use gpui_omarchy::Status;
 
+use crate::meter::read as space_info;
 use crate::state::{Disktree, Screen, View, now_seconds};
 
 const ON: &str = "on";

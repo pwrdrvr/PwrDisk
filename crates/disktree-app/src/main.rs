@@ -41,6 +41,7 @@ mod logs_fixture;
 mod logs_window;
 mod mark_guard;
 mod marks;
+mod meter;
 mod palette;
 mod placement;
 mod pointer_card;

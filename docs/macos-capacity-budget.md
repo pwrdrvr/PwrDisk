@@ -14,7 +14,7 @@ resource API through a single probe in `macos/capacity.rs`.
 | Finished removal (`Screen::Done`) | 1 fresh probe for the affected volume | ~120 once per completed removal |
 | CLI usage reports and standalone MCP | At most 1 per 60 seconds | ~120 at the call limit |
 | Cache-only reads, removal guards and raw measurements | 0 | 0 |
-| Regular test suite | 0 | 0 |
+| Regular test suite | A few per `disktree-app` test process: snapshot writes' spill checks and the harness meter test | ~120 each |
 | Opt-in native integration test | 1 | ~120 |
 
 The scan and meter share a per-process cache keyed by normalized mount point
@@ -30,6 +30,12 @@ of dropping the estimate on 4 KiB drift, while raw free-space gains never add
 cached purgeable bytes a second time. While a scan or removal is running, the
 ticker uses only the cached estimate; finishing a removal invalidates its
 volume entry so Done reads the new split once.
+
+Window harnesses and screenshots never show a purgeable estimate. Their
+meter (`crates/disktree-app/src/meter.rs`) reads raw counters and volume
+usage, and drops any estimate another test in the same process left in the
+shared cache. That cache expires on the wall clock, so a harness that read
+it could change its layout partway through a test.
 
 The capacity unit tests count calls at the probe boundary using a fake
 that exercises the production sampler. The native integration test is
