@@ -664,6 +664,25 @@ impl LogView {
         }
         parts.join("\n")
     }
+
+    /// Characters in [`Self::text_of`], counted without building it: the
+    /// selection bar asks on every frame, and a pick can span every line.
+    pub fn text_chars(&self, selection: &TextSelection) -> usize {
+        let (start, end) = selection.ordered();
+        let mut parts = 0_usize;
+        let mut chars = 0;
+        for index in self.shown_between(start.number, end.number) {
+            let raw = self.lines[index].raw();
+            if let Some(range) =
+                selection.range_in(self.first_number + index, raw)
+            {
+                parts += 1;
+                chars += raw[range].chars().count();
+            }
+        }
+        // One newline between each two parts.
+        chars + parts.saturating_sub(1)
+    }
 }
 
 // ---- Selection -------------------------------------------------------------
@@ -1667,7 +1686,10 @@ mod tests {
         /// levels and the search hide, and stops at the release.
         #[test]
         fn a_gutter_drag_selects_the_shown_lines_it_spans(
-            lines in proptest::collection::vec((0..4usize, any::<bool>()), 1..40),
+            lines in proptest::collection::vec(
+                (0..4usize, any::<bool>()),
+                1..40,
+            ),
             levels in any::<[bool; 4]>(),
             search in any::<bool>(),
             context in 0..4usize,
@@ -1675,7 +1697,8 @@ mod tests {
             extend in any::<bool>(),
             moves in proptest::collection::vec(
                 prop_oneof![
-                    4 => any::<proptest::sample::Index>().prop_map(|i| i.index(usize::MAX)).prop_map(Pointer::Over),
+                    4 => any::<proptest::sample::Index>()
+                        .prop_map(|i| Pointer::Over(i.index(usize::MAX))),
                     1 => Just(Pointer::Release),
                 ],
                 0..12,
@@ -1719,7 +1742,10 @@ mod tests {
                 }
                 prop_assert_eq!(select.text, None);
             }
-            prop_assert_eq!(select.lines, Some((numbers[pressed], numbers[over])));
+            prop_assert_eq!(
+                select.lines,
+                Some((numbers[pressed], numbers[over]))
+            );
             prop_assert_eq!(select.follows_tail, follows);
             // The oracle: the line rows between the two places, in order.
             let (low, high) = (pressed.min(over), pressed.max(over));
@@ -1736,7 +1762,10 @@ mod tests {
         /// either way, and copies each shown line's part between its ends.
         #[test]
         fn picked_text_cuts_whole_characters_either_way(
-            lines in proptest::collection::vec((text_strategy(), any::<bool>()), 1..6),
+            lines in proptest::collection::vec(
+                (text_strategy(), any::<bool>()),
+                1..6,
+            ),
             anchor in (any::<proptest::sample::Index>(), 0..40usize),
             focus in (any::<proptest::sample::Index>(), 0..40usize),
         ) {
@@ -1744,7 +1773,10 @@ mod tests {
             let mut log = String::new();
             for (n, (text, hidden)) in lines.iter().enumerate() {
                 let level = if *hidden { "DEBUG" } else { "INFO " };
-                let _ = writeln!(log, "2026-10-24T07:31:02 {level} p: {n} {text}");
+                let _ = writeln!(
+                    log,
+                    "2026-10-24T07:31:02 {level} p: {n} {text}"
+                );
             }
             let mut view = LogView::default();
             view.replace(&log);
@@ -1787,6 +1819,10 @@ mod tests {
                 }
             }
             prop_assert_eq!(view.text_of(&forward), parts.join("\n"));
+            prop_assert_eq!(
+                view.text_chars(&forward),
+                view.text_of(&forward).chars().count()
+            );
         }
 
         /// A double-click's word holds the character clicked, is cut at
@@ -1823,8 +1859,10 @@ mod tests {
             if first == 2 {
                 prop_assert_eq!(word.chars().count(), 1);
             } else {
-                prop_assert!(raw[..range.start].chars().next_back().is_none_or(|ch| kind(ch) != first));
-                prop_assert!(raw[range.end..].chars().next().is_none_or(|ch| kind(ch) != first));
+                let before = raw[..range.start].chars().next_back();
+                let after = raw[range.end..].chars().next();
+                prop_assert!(before.is_none_or(|ch| kind(ch) != first));
+                prop_assert!(after.is_none_or(|ch| kind(ch) != first));
             }
         }
 
@@ -1862,7 +1900,10 @@ mod tests {
                         let pause = select.press_text(
                             point(number, offset), clicks, shift, raw,
                         );
-                        prop_assert_eq!(pause, select.active_text().is_some());
+                        prop_assert_eq!(
+                            pause,
+                            select.active_text().is_some()
+                        );
                         prop_assert_eq!(select.lines, before.lines);
                         prop_assert_eq!(select.drag, Drag::Text);
                         let text = select.text.unwrap();
@@ -1873,7 +1914,10 @@ mod tests {
                     3 => {
                         let pause = select.drag_text(point(number, offset));
                         if before.drag == Drag::Text {
-                            prop_assert_eq!(pause, select.active_text().is_some());
+                            prop_assert_eq!(
+                                pause,
+                                select.active_text().is_some()
+                            );
                             let text = select.text.unwrap();
                             if let Some((start, end)) = before.unit {
                                 // A picked word or line stays whole.
@@ -1899,7 +1943,10 @@ mod tests {
                         prop_assert_eq!(select, Selection::default());
                     }
                 }
-                let expected = match (select.active_text(), select.lines_ordered()) {
+                let expected = match (
+                    select.active_text(),
+                    select.lines_ordered(),
+                ) {
                     (Some(text), _) => CopySource::Text(text),
                     (None, Some((low, high))) => CopySource::Lines(low, high),
                     (None, None) => CopySource::Nothing,

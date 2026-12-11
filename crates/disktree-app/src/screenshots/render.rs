@@ -372,8 +372,9 @@ fn invented_reports(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
     Ok(dir)
 }
 
-/// An invented `main.log` beside the fixture root (in `out` without a
-/// parent), in `diag_log`'s shape: a launch, a scan, an update check and a
+/// An invented `main.log` beside the fixture root on the owned Fixtures
+/// image (in `out` for any other root, so nothing beside a real folder is
+/// written), in `diag_log`'s shape: a launch, a scan, an update check and a
 /// refused removal. Every line is made up, and the status bar shows only
 /// the fixture image's path.
 fn invented_log(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
@@ -396,6 +397,7 @@ fn invented_log(root: &Path, out: &Path) -> Result<std::path::PathBuf> {
     use std::fmt::Write as _;
     let dir = root
         .parent()
+        .filter(|_| contrived_image(root))
         .map_or_else(|| out.join("logs"), |up| up.join("logs"));
     std::fs::create_dir_all(&dir)?;
     let mut text = String::new();

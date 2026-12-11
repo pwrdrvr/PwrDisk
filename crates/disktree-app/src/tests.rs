@@ -3932,6 +3932,34 @@ fn logs_text_drag_picks_copies_and_pauses(cx: &mut TestAppContext) {
     assert!(live(cx));
 }
 
+/// Picked text the levels hide leaves Copy to the selected lines, and the
+/// bar says what Copy takes, not "0 characters".
+#[gpui_kit::test]
+fn logs_hidden_picked_text_leaves_copy_to_the_lines(cx: &mut TestAppContext) {
+    let warn = "2026-10-30T00:00:01.000-04:00 WARN  pwrdisk: slow disk";
+    let info = "2026-10-30T00:00:02.000-04:00 INFO  pwrdisk: scan finished";
+    let (_dir, _path, view, cx) = logs_over(cx, &format!("{warn}\n{info}\n"));
+    click_on(cx, "log-number-1");
+    let row = bounds_of(cx, "log-text-2-0");
+    let y = row.center().y;
+    log_press(
+        cx,
+        gpui_kit::point(row.left() + gpui_kit::px(1.0), y),
+        3,
+        gpui_kit::Modifiers::none(),
+    );
+    log_release(cx, row.center());
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), info);
+    // Info hidden: the pick shows nothing, so the lines are copied.
+    click_on(cx, "logs-level-info");
+    assert!(cx.update(|_, cx| view.read(cx).select.active_text().is_some()));
+    cx.simulate_keystrokes("ctrl-c");
+    assert_eq!(clipboard(cx), format!("{warn}\n"));
+    click_on(cx, crate::logs_window::COPY_ID);
+    assert_eq!(clipboard(cx), format!("{warn}\n"));
+}
+
 /// Restart to update never exits while a removal runs, wherever it is
 /// asked from (Settings goes through the main window): it says why.
 #[gpui_kit::test]

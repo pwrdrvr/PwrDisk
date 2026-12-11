@@ -800,12 +800,29 @@ impl LogsWindow {
 
     /// Copy and Command or Control C: the picked text when there is some,
     /// exactly as highlighted; else the selected lines.
+    /// Picked text that hides behind no level or search makes way for the
+    /// lines, as a browser's copy of nothing drawn would.
     pub fn copy_selection(&mut self, cx: &mut Context<'_, Self>) {
         match self.select.copy_source() {
-            CopySource::Nothing => {}
-            CopySource::Text(text) => self.copy_text(&text, cx),
-            CopySource::Lines(..) => self.copy_lines(cx),
+            CopySource::Text(text) if self.view.text_chars(&text) > 0 => {
+                self.copy_text(&text, cx);
+            }
+            CopySource::Text(_) | CopySource::Lines(..)
+                if self.select.lines.is_some() =>
+            {
+                self.copy_lines(cx);
+            }
+            CopySource::Text(_)
+            | CopySource::Lines(..)
+            | CopySource::Nothing => {}
         }
+    }
+
+    /// The picked text Copy takes: some is picked, and some of it shows.
+    fn picked(&self) -> Option<TextSelection> {
+        self.select
+            .active_text()
+            .filter(|text| self.view.text_chars(text) > 0)
     }
 
     /// The picked text on the clipboard, as it is highlighted.
@@ -1881,7 +1898,11 @@ impl LogsWindow {
                                 };
                                 // Copy and Esc are the reader's keys.
                                 window.focus(&this.focus, cx);
-                                let offset = if event.click_count >= 2 {
+                                // The word under the pointer for a new
+                                // double-click; Shift extends to the caret.
+                                let offset = if event.click_count >= 2
+                                    && !event.modifiers.shift
+                                {
                                     hit.under
                                 } else {
                                     hit.caret
@@ -2026,7 +2047,7 @@ impl LogsWindow {
 
     /// The selection bar shows while lines or text are selected.
     fn bar_shown(&self) -> bool {
-        self.select.lines.is_some() || self.select.active_text().is_some()
+        self.select.lines.is_some() || self.picked().is_some()
     }
 
     fn selection_bar(
@@ -2040,9 +2061,9 @@ impl LogsWindow {
             && self.selected() == self.view.since_mark();
         let lines = |count: usize| if count == 1 { "line" } else { "lines" };
         // Picked text is what Copy takes while there is some.
-        let text = self.select.active_text();
+        let text = self.picked();
         let (label, range) = if let Some(text) = text {
-            let count = self.view.text_of(&text).chars().count();
+            let count = self.view.text_chars(&text);
             let characters = if count == 1 {
                 "character"
             } else {
@@ -2409,9 +2430,9 @@ struct Hit {
 }
 
 /// Where `position` falls in `raw` drawn as `parts`, each a drawn row's
-/// first byte and its layout; `None` for a line drawn in no rows. Above or below
-/// every row is the nearest one; left or right of the text, its nearest
-/// end.
+/// first byte and its layout; `None` for a line drawn in no rows. Above
+/// or below every row is the nearest one; left or right of the text, its
+/// nearest end.
 fn hit(
     parts: &[(usize, TextLayout)],
     raw: &str,
@@ -2679,7 +2700,10 @@ mod tests {
         #[test]
         fn picked_text_overlays_the_styles_without_overlap(
             cuts in proptest::collection::btree_set(0..60usize, 0..12),
-            styled in proptest::collection::vec(proptest::prelude::any::<bool>(), 6),
+            styled in proptest::collection::vec(
+                proptest::prelude::any::<bool>(),
+                6,
+            ),
             picked in (0..60usize, 0..60usize),
         ) {
             // Every other run between the cuts is styled, each in its own
@@ -2705,7 +2729,10 @@ mod tests {
             let fill = gpui_kit::red();
             let out = overlay_selection(styles.clone(), &picked, fill);
             for pair in out.windows(2) {
-                proptest::prop_assert!(pair[0].0.end <= pair[1].0.start, "{out:?}");
+                proptest::prop_assert!(
+                    pair[0].0.end <= pair[1].0.start,
+                    "{out:?}"
+                );
             }
             for (range, _) in &out {
                 proptest::prop_assert!(range.start < range.end);
@@ -2721,7 +2748,10 @@ mod tests {
                 let after = at(&out, byte);
                 if picked.contains(&byte) {
                     let after = after.expect("picked bytes are filled");
-                    proptest::prop_assert_eq!(after.background_color, Some(fill));
+                    proptest::prop_assert_eq!(
+                        after.background_color,
+                        Some(fill)
+                    );
                     proptest::prop_assert_eq!(
                         after.font_weight,
                         before.and_then(|style| style.font_weight)
