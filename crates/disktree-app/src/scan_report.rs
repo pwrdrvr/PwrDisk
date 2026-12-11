@@ -17,10 +17,6 @@ use std::time::Instant;
 use disktree_core::identity::HostIdentity;
 use disktree_core::path_style::PathStyle;
 use disktree_core::scan::{ScanOptions, ScanSnapshot};
-#[cfg(any(test, feature = "screenshots"))]
-use disktree_core::space::display_space_info as refresh_space;
-#[cfg(not(any(test, feature = "screenshots")))]
-use disktree_core::space::refresh_display_space_info as refresh_space;
 use disktree_core::space::{self, SpaceInfo};
 use disktree_core::usage_report::{
     self, Capture, DEFAULT_THRESHOLD, Volume, library,
@@ -28,6 +24,7 @@ use disktree_core::usage_report::{
 use gpui_kit::Context;
 use gpui_omarchy::Status;
 
+use crate::meter::{read as read_space, refresh as refresh_space};
 use crate::state::Disktree;
 
 /// The chooser's checkbox.
@@ -74,7 +71,7 @@ pub struct Started {
 impl Started {
     /// Samples the volume's space; call it before the walk.
     pub fn now(root: &Path) -> Self {
-        Self::with_space(space::display_space_info(root).ok())
+        Self::with_space(read_space(root).ok())
     }
 
     /// Samples the volume's space, refreshing the macOS purgeable estimate
@@ -232,9 +229,8 @@ impl Disktree {
     /// Until the next tree lands this is the scan a report is of, even
     /// if a widening is tried and fails in between.
     pub(crate) fn report_landed(&mut self) {
-        let space_after = self
-            .space
-            .or_else(|| space::display_space_info(&self.root_path).ok());
+        let space_after =
+            self.space.or_else(|| read_space(&self.root_path).ok());
         self.report_landed = self.report_started.take().map(|started| Landed {
             ended: Ended::with_space(space_after, &started),
             started,

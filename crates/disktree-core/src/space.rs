@@ -242,6 +242,47 @@ pub fn invalidate_display_space_cache(path: &Path) {
 #[cfg(not(target_os = "macos"))]
 pub const fn invalidate_display_space_cache(_path: &Path) {}
 
+/// What test builds have in place of macOS's purgeable-space query. Only
+/// macOS asks `CacheDelete`; elsewhere the count is zero and nothing seeds.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use std::path::Path;
+
+    /// Cache a purgeable estimate for `path`'s volume, as a query would.
+    ///
+    /// The estimate is `purgeable` bytes above raw free space, left where
+    /// another caller's `CacheDelete` query would leave it. False where
+    /// there is no such cache or the volume has no identity.
+    #[cfg(target_os = "macos")]
+    pub fn seed_purgeable_estimate(path: &Path, purgeable: u64) -> bool {
+        crate::macos::capacity_test_support::seed_estimate(path, purgeable)
+    }
+
+    /// Cache a purgeable estimate for `path`'s volume, as a query would.
+    ///
+    /// Only macOS keeps such a cache, so this always says false.
+    #[cfg(not(target_os = "macos"))]
+    pub const fn seed_purgeable_estimate(
+        _path: &Path,
+        _purgeable: u64,
+    ) -> bool {
+        false
+    }
+
+    /// Purgeable-space queries this process sent to `CacheDelete`.
+    #[cfg(target_os = "macos")]
+    pub fn purgeable_system_queries() -> usize {
+        crate::macos::capacity_test_support::system_queries()
+    }
+
+    /// Purgeable-space queries this process sent to `CacheDelete`: none,
+    /// since only macOS asks it.
+    #[cfg(not(target_os = "macos"))]
+    pub const fn purgeable_system_queries() -> usize {
+        0
+    }
+}
+
 fn display_space(path: &Path, refresh: bool) -> io::Result<SpaceInfo> {
     #[cfg(not(target_os = "macos"))]
     let _ = refresh;

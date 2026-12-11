@@ -27,6 +27,8 @@ use rustix::fs::{AtFlags, FileType};
 use crate::sharing::CloneInfo;
 
 mod capacity;
+#[cfg(any(test, feature = "test-support"))]
+pub use capacity::test_support as capacity_test_support;
 pub use capacity::{
     ReclaimableAvailable, invalidate_cache as invalidate_space_cache,
     presentation as space_presentation, reclaimable_available,

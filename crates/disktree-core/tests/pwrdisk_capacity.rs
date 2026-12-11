@@ -1,13 +1,26 @@
 #![cfg(target_os = "macos")]
 
-use disktree_core::space::{
-    MACOS_DATA_VOLUME, display_space_info, refresh_display_space_info,
-};
-use std::path::Path;
-
+/// A workspace build turns `test-support` on through other crates' tests,
+/// and then the query is answered without macOS.
+#[cfg(feature = "test-support")]
 #[test]
 #[ignore = "opt in to real CacheDelete on the startup volume"]
 fn important_capacity_on_the_startup_volume() {
+    panic!(
+        "run alone: cargo test -p disktree-core --test pwrdisk_capacity \
+         -- --ignored"
+    );
+}
+
+#[cfg(not(feature = "test-support"))]
+#[test]
+#[ignore = "opt in to real CacheDelete on the startup volume"]
+fn important_capacity_on_the_startup_volume() {
+    use disktree_core::space::{
+        MACOS_DATA_VOLUME, display_space_info, refresh_display_space_info,
+    };
+    use std::path::Path;
+
     let root = Path::new("/");
     let cold = display_space_info(root).expect("read startup volume");
     assert_eq!(cold.reclaimable_available(), None);

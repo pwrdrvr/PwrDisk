@@ -31,9 +31,25 @@ cached purgeable bytes a second time. While a scan or removal is running, the
 ticker uses only the cached estimate; finishing a removal invalidates its
 volume entry so Done reads the new split once.
 
+Tests never reach CacheDelete. The app, MCP, link and scan crates turn on
+`disktree-core`'s `test-support` feature through their dev-dependencies,
+which release builds never build, and core's own tests have it as well. With it, the probe
+answers as macOS does without an estimate, and counts any query that gets
+past it (`space::test_support::purgeable_system_queries`), which a
+`disktree-app` test holds at zero after saving a snapshot. Tests that need
+an estimate in the cache leave one with
+`space::test_support::seed_purgeable_estimate`.
+
+Window harnesses and screenshots never show a purgeable estimate. Their
+meter (`crates/disktree-app/src/meter.rs`) reads raw counters and volume
+usage, and drops any estimate a seed or another caller left in the shared
+cache. That cache expires on the wall clock, so a harness that read it
+could change its layout partway through a test.
+
 The capacity unit tests count calls at the probe boundary using a fake
 that exercises the production sampler. The native integration test is
-ignored by default and uses one query. Run it explicitly with
+ignored by default and uses one query. A workspace build turns
+`test-support` on for it, so run it on its own with
 
 ```sh
 cargo test -p disktree-core --test pwrdisk_capacity -- --ignored
