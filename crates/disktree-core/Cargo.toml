@@ -12,7 +12,10 @@ workspace = true
 [features]
 # Test builds answer macOS's purgeable-space query themselves instead of
 # asking CacheDelete, and can leave an estimate in its cache. Turn it on
-# only from dev-dependencies, which release builds never build.
+# only from dev-dependencies, which release builds never build. A build of
+# every workspace target (`--workspace --all-targets`) turns it on for the
+# `pwrdisk` binary too, which then never shows purgeable space: never run
+# or ship a binary from one.
 test-support = []
 
 [dependencies]

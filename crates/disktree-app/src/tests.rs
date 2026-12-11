@@ -115,8 +115,6 @@ fn fixture() -> tempfile::TempDir {
     temp
 }
 
-// Exhaust the delayed-query model: any source transition invalidates the
-// result, even if the old worker completes after a newer scan has started.
 /// A harness's meter never shows a purgeable estimate, even after another
 /// caller in the binary leaves one in the per-process cache. That cache
 /// fills on the wall clock, so the disk panel grew a row partway through
@@ -128,12 +126,16 @@ fn harness_meters_ignore_cached_purgeable_estimates() {
     use disktree_core::space::display_space_info;
     use disktree_core::space::test_support::seed_purgeable_estimate;
     let temp = fixture();
-    // Only macOS caches an estimate. A removal elsewhere in the binary can
-    // drop the seed between the two reads, so seed until one is seen.
+    // 1 GB above raw free fits under capacity on any disk that can run the
+    // suite. A finished removal elsewhere in the binary drops the volume's
+    // entry, so seed again until a read sees the estimate; ten tries outlast
+    // the few removal tests.
+    let mut seeded = false;
     let leaked = (0..10).any(|_| {
         if !seed_purgeable_estimate(temp.path(), 1_000_000_000) {
             return false;
         }
+        seeded = true;
         let cached = display_space_info(temp.path()).expect("space");
         let meter = crate::meter::read(temp.path()).expect("space");
         let shown = cached.reclaimable_available().is_some();
@@ -153,7 +155,12 @@ fn harness_meters_ignore_cached_purgeable_estimates() {
         }
         shown
     });
-    assert_eq!(leaked, cfg!(target_os = "macos"), "the seed was cached");
+    // Only macOS caches an estimate, and only on a volume with an identity.
+    if seeded {
+        assert!(leaked, "the seeded estimate was never read back");
+    } else {
+        eprintln!("no purgeable cache for the fixture's volume to seed");
+    }
 }
 
 /// Saving a snapshot checks its spill budget against macOS's purgeable
@@ -173,7 +180,9 @@ fn snapshot_saves_never_ask_cachedelete_in_tests(cx: &mut TestAppContext) {
     let saved = tempfile::tempdir().expect("tempdir");
     let path = saved.path().join("fixture.pwrdisk");
     let (view, cx) = view_over(temp.path(), cx);
-    // With nothing cached for the volume, the check asks for an estimate.
+    // With nothing cached for the volume, the check asks for an estimate,
+    // unless another test seeds it first. Either way the count below covers
+    // every query this process has made.
     disktree_core::space::invalidate_display_space_cache(saved.path());
     // No floor, so the save does not depend on how full this disk is; the
     // check still measures the volume first.
@@ -202,6 +211,8 @@ fn snapshot_saves_never_ask_cachedelete_in_tests(cx: &mut TestAppContext) {
     );
 }
 
+// Exhaust the delayed-query model: any source transition invalidates the
+// result, even if the old worker completes after a newer scan has started.
 #[gpui_kit::test]
 fn delayed_space_queries_obey_the_source_epoch_model(cx: &mut TestAppContext) {
     cx.update(init);
