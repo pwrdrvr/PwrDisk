@@ -307,6 +307,20 @@ impl DirSlot {
         large_bytes: &mut Vec<u64>,
     ) -> Self {
         let bytes = CompactBytes::encode(facts.bytes, large_bytes);
+        Self::with_bytes(
+            name, facts, bytes, first_dir, dir_len, leaf_loc, leaf_len,
+        )
+    }
+
+    fn with_bytes(
+        name: DirNameRef,
+        facts: &Facts,
+        bytes: CompactBytes,
+        first_dir: u32,
+        dir_len: u32,
+        leaf_loc: BlockLoc,
+        leaf_len: u32,
+    ) -> Self {
         let files_lo = u16::try_from(facts.files).unwrap_or(u16::MAX);
         let dirs_lo = u16::try_from(facts.dirs).unwrap_or(u16::MAX);
         let files_dirs = u32::from(files_lo) | (u32::from(dirs_lo) << 16);
@@ -2818,33 +2832,47 @@ impl Builder {
         let dir_name = lock_mu(&self.names).intern_dir(name, hash_name(name));
         let extra = self.alloc_extra(allocation, &facts);
         let dir_len = Store::index(subdirs.len());
-        let first_dir = if subdirs.is_empty() {
-            0
+        // Leaf directories with inline `bytes` (always 0 during `walk`) need
+        // zero `self.dirs` locks; directories with subdirectories take it once.
+        let slot = if subdirs.is_empty() {
+            if let Some(bytes) = CompactBytes::try_inline(facts.bytes) {
+                DirSlot::with_bytes(
+                    dir_name, &facts, bytes, 0, 0, packed.loc, packed.len,
+                )
+            } else {
+                let mut d = lock_mu(&self.dirs);
+                DirSlot::new(
+                    dir_name,
+                    &facts,
+                    0,
+                    0,
+                    packed.loc,
+                    packed.len,
+                    &mut d.large_bytes,
+                )
+            }
         } else {
             let mut d = lock_mu(&self.dirs);
-            let first = Store::index(d.dirs.len());
+            let first_dir = Store::index(d.dirs.len());
             d.dirs.reserve_quarter(subdirs.len());
             for (offset, child) in subdirs.into_iter().enumerate() {
                 let BuiltKind::Dir(child) = child.kind else {
                     unreachable!()
                 };
-                let child_id = first + offset as u32;
+                let child_id = first_dir + offset as u32;
                 Self::commit_dir_metadata(&mut d, child_id, &child);
                 d.dirs.push(child.slot);
             }
-            first
+            DirSlot::new(
+                dir_name,
+                &facts,
+                first_dir,
+                dir_len,
+                packed.loc,
+                packed.len,
+                &mut d.large_bytes,
+            )
         };
-        let mut d = lock_mu(&self.dirs);
-        let slot = DirSlot::new(
-            dir_name,
-            &facts,
-            first_dir,
-            dir_len,
-            packed.loc,
-            packed.len,
-            &mut d.large_bytes,
-        );
-        drop(d);
         Self::built_dir(PendingDirNode {
             slot,
             files_overflow: (facts.files >= u64::from(u16::MAX))

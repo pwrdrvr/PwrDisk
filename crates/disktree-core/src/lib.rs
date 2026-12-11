@@ -25,6 +25,7 @@ mod mft;
 pub mod path_style;
 pub mod payload;
 pub mod planning;
+pub mod power;
 pub mod query;
 pub mod remote;
 pub mod remote_progress;

@@ -16,11 +16,15 @@
 //! poll without locking, and cooperative cancellation so a re-scan can abandon
 //! a walk of a large home directory instead of queueing behind it.
 
+use std::borrow::Cow;
+use std::ffi::OsStr;
 #[cfg(not(any(windows, target_os = "macos")))]
 use std::fs::DirEntry;
 use std::fs::{self, Metadata};
 use std::io;
 use std::num::NonZeroU64;
+#[cfg(target_os = "macos")]
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -167,9 +171,50 @@ pub struct ScanSnapshot {
     pub messages: Vec<String>,
 }
 
+enum PreviewBucket {
+    Off,
+    Root,
+    Top(String),
+}
+
 impl ScanProgress {
     pub fn preview(&self) -> crate::scan_preview::Preview {
         lock(&self.preview).snapshot()
+    }
+
+    fn preview_add_bucket(
+        &self,
+        bucket: &PreviewBucket,
+        path: &Path,
+        bytes: u64,
+        files: u64,
+    ) {
+        let top = match bucket {
+            PreviewBucket::Off => return,
+            PreviewBucket::Root => None,
+            PreviewBucket::Top(name) => Some(name.as_str()),
+        };
+        if self.preview_root.get().is_none() {
+            return;
+        }
+        let mut preview = lock(&self.preview);
+        preview.add(top, bytes, files);
+        preview.directory(path);
+    }
+
+    fn preview_bucket(&self, path: &Path) -> PreviewBucket {
+        let Some(root) = self.preview_root.get() else {
+            return PreviewBucket::Off;
+        };
+        let Ok(below) = path.strip_prefix(root) else {
+            return PreviewBucket::Off;
+        };
+        match below.components().next() {
+            Some(part) => PreviewBucket::Top(
+                part.as_os_str().to_string_lossy().into_owned(),
+            ),
+            None => PreviewBucket::Root,
+        }
     }
 
     fn preview_add(&self, path: &Path, bytes: u64, files: u64) {
@@ -467,9 +512,16 @@ impl WalkContext {
     /// Decide what to do with an entry listed in `dir`.
     ///
     /// The entry's path is built only where it is used: most entries are
-    /// files, and a disk has millions of them. The name is moved out of
-    /// the entry last, so it is copied only once, into the tree's names.
-    fn classify(&self, dir: &Path, entry: &mut impl Listed) -> Classified {
+    /// files, and a disk has millions of them. For directories, `dir` is
+    /// extended in place and popped before returning so ordinary directory
+    /// checks perform zero heap allocations. The name is moved out of the
+    /// entry last, so it is copied only once, into the tree's names.
+    fn classify(
+        &self,
+        dir: &mut PathBuf,
+        entry: &mut impl Listed,
+        dir_fd: DirFd<'_>,
+    ) -> Classified {
         let listing = match entry.listing() {
             Ok(listing) => listing,
             Err(error) => {
@@ -494,6 +546,7 @@ impl WalkContext {
                         dir,
                         self.options.apparent_size,
                         self,
+                        dir_fd,
                     ) {
                         Ok(facts) => self.leaf(
                             entry.take_name(),
@@ -507,16 +560,24 @@ impl WalkContext {
                         }
                     };
                 }
+                let exact_name = entry.exact_name();
                 let path = entry.entry_path(dir);
-                return self.classify_symlink(&path, entry.take_name());
+                return self.classify_symlink(
+                    &path,
+                    entry.take_name(),
+                    exact_name,
+                );
             }
             Listing::Directory => {
-                let path = entry.entry_path(dir);
-                return self.classify_dir(entry, path);
+                let exact_name = entry.exact_name();
+                dir.push(&*entry.file_name());
+                let result = self.classify_dir(entry, dir, exact_name);
+                dir.pop();
+                return result;
             }
             Listing::Leaf(kind) => kind,
         };
-        match entry.facts(dir, self.options.apparent_size, self) {
+        match entry.facts(dir, self.options.apparent_size, self, dir_fd) {
             Ok(facts) => self.leaf(entry.take_name(), kind, facts),
             Err(error) => {
                 self.progress.record_error(&entry.entry_path(dir), &error);
@@ -528,25 +589,26 @@ impl WalkContext {
     fn classify_dir(
         &self,
         entry: &mut impl Listed,
-        path: PathBuf,
+        path: &Path,
+        exact_name: Option<Box<OsStr>>,
     ) -> Classified {
         if self
             .never_scanned
             .get()
-            .is_some_and(|never| never.contains(&path))
+            .is_some_and(|never| never.contains(path))
         {
             return Classified::Skipped;
         }
-        if self.data_volume.get() == Some(&path) {
+        if self.data_volume.get().map(PathBuf::as_path) == Some(path) {
             // `/` presents the system volume beside Data. Exclude only
             // known firmlink destinations, retaining Data-only contents.
             if let Some(error) = self.data_error.get() {
-                self.progress.record_error(&path, error);
+                self.progress.record_error(path, error);
                 return Classified::Unreadable;
             }
             return Classified::Subdirectory {
-                path,
                 name: entry.take_name(),
+                exact_name,
                 followed: false,
             };
         }
@@ -555,7 +617,7 @@ impl WalkContext {
         {
             // Checked by path before anything reads the directory, so an
             // automount point is never triggered.
-            if foreign.contains(&path) {
+            if foreign.contains(path) {
                 return Classified::Skipped;
             }
         }
@@ -576,7 +638,7 @@ impl WalkContext {
         if let Some(known) = &self.known
             && known.path == path
             && self.never_scanned.get().is_none_or(|never| {
-                !never.iter().any(|excluded| excluded.starts_with(&path))
+                !never.iter().any(|excluded| excluded.starts_with(path))
             })
         {
             return Classified::Known(entry.take_name());
@@ -589,7 +651,7 @@ impl WalkContext {
                     fs::metadata(data).map(|meta| device_of(&meta)).ok()
                 })
             } else {
-                self.root_device(&path)
+                self.root_device(path)
             };
             match (directory(), device) {
                 (Ok(directory), Some(root_device))
@@ -598,20 +660,25 @@ impl WalkContext {
                     return Classified::Skipped;
                 }
                 (Err(error), _) => {
-                    self.progress.record_error(&path, error);
+                    self.progress.record_error(path, error);
                     return Classified::Unreadable;
                 }
                 _ => {}
             }
         }
         Classified::Subdirectory {
-            path,
             name: entry.take_name(),
+            exact_name,
             followed: false,
         }
     }
 
-    fn classify_symlink(&self, path: &Path, name: Box<str>) -> Classified {
+    fn classify_symlink(
+        &self,
+        path: &Path,
+        name: Box<str>,
+        exact_name: Option<Box<OsStr>>,
+    ) -> Classified {
         if !self.options.follow_links {
             // Not followed: the link occupies only its target string, which
             // `du` reports as a handful of bytes or nothing at all.
@@ -656,8 +723,8 @@ impl WalkContext {
                 return Classified::Skipped;
             }
             return Classified::Subdirectory {
-                path: path.to_path_buf(),
                 name,
+                exact_name,
                 followed: true,
             };
         }
@@ -684,6 +751,12 @@ impl WalkContext {
     }
 }
 
+/// Borrowed open directory handle for relative follow-up syscalls on macOS.
+#[cfg(target_os = "macos")]
+type DirFd<'a> = Option<BorrowedFd<'a>>;
+#[cfg(not(target_os = "macos"))]
+type DirFd<'a> = ();
+
 /// What the walk reads about one directory entry.
 ///
 /// `std::fs::DirEntry` everywhere but Windows and macOS. On Windows the
@@ -695,6 +768,15 @@ impl WalkContext {
 trait Listed {
     /// The entry's path inside `dir`, the directory it was listed from.
     fn entry_path(&self, dir: &Path) -> PathBuf;
+    /// The entry's exact OS filename component.
+    fn file_name(&self) -> Cow<'_, OsStr>;
+    /// Non-UTF-8 exact OS filename when [`Self::name`] is lossy; `None` for
+    /// valid UTF-8 names (avoiding any extra allocation).
+    fn exact_name(&self) -> Option<Box<OsStr>> {
+        let raw = self.file_name();
+        (raw.as_encoded_bytes() != self.name().as_bytes())
+            .then(|| raw.into_owned().into_boxed_os_str())
+    }
     /// Non-UTF-8 names are lossy for display. The scan still measures them
     /// correctly; only the reported name is approximate.
     fn name(&self) -> &str;
@@ -708,6 +790,7 @@ trait Listed {
         _dir: &Path,
         apparent_size: bool,
         _context: &WalkContext,
+        _dir_fd: DirFd<'_>,
     ) -> io::Result<Facts>;
     /// What a directory is, read before the walk enters it.
     fn directory(&self) -> io::Result<Directory>;
@@ -753,6 +836,9 @@ struct Facts {
     /// worth keeping for hardlink de-duplication.
     shared: bool,
     clone_info: Option<crate::sharing::CloneInfo>,
+    /// True when a clone group was already present in `clone_cache` (a
+    /// repeated copy rather than a first sighting).
+    clone_cached: bool,
     links: u64,
     followed: bool,
 }
@@ -765,6 +851,7 @@ impl Facts {
             modified: modified_seconds(meta),
             shared: shares_inode(meta),
             clone_info: None,
+            clone_cached: false,
             links: link_count(meta),
             followed: false,
         }
@@ -797,6 +884,10 @@ impl Listed for Named {
         dir.join(self.entry.file_name())
     }
 
+    fn file_name(&self) -> Cow<'_, OsStr> {
+        Cow::Owned(self.entry.file_name())
+    }
+
     fn name(&self) -> &str {
         &self.name
     }
@@ -823,6 +914,7 @@ impl Listed for Named {
         _dir: &Path,
         apparent_size: bool,
         _context: &WalkContext,
+        _dir_fd: DirFd<'_>,
     ) -> io::Result<Facts> {
         let meta = self.entry.metadata()?;
         Ok(Facts::of(&meta, apparent_size))
@@ -840,6 +932,10 @@ impl Listed for Named {
 impl Listed for crate::macos::Entry {
     fn entry_path(&self, dir: &Path) -> PathBuf {
         self.path(dir)
+    }
+
+    fn file_name(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(self.file_name())
     }
 
     fn name(&self) -> &str {
@@ -864,7 +960,13 @@ impl Listed for crate::macos::Entry {
         dir: &Path,
         apparent_size: bool,
         context: &WalkContext,
+        dir_fd: DirFd<'_>,
     ) -> io::Result<Facts> {
+        let (clone_info, clone_cached) = if apparent_size {
+            (None, false)
+        } else {
+            self.clone_info_at(dir_fd, dir, &context.clone_cache)
+        };
         Ok(Facts {
             size: if apparent_size {
                 self.apparent()
@@ -874,11 +976,8 @@ impl Listed for crate::macos::Entry {
             identity: Some(self.identity()),
             modified: self.modified(),
             shared: self.shared(),
-            clone_info: if apparent_size {
-                None
-            } else {
-                self.clone_info(dir, &context.clone_cache)
-            },
+            clone_info,
+            clone_cached,
             links: self.links(),
             followed: false,
         })
@@ -896,6 +995,10 @@ impl Listed for crate::macos::Entry {
 impl Listed for crate::windows::Entry {
     fn entry_path(&self, dir: &Path) -> PathBuf {
         self.path(dir)
+    }
+
+    fn file_name(&self) -> Cow<'_, OsStr> {
+        Cow::Borrowed(self.file_name())
     }
 
     fn name(&self) -> &str {
@@ -919,6 +1022,7 @@ impl Listed for crate::windows::Entry {
         _dir: &Path,
         apparent_size: bool,
         _context: &WalkContext,
+        _dir_fd: DirFd<'_>,
     ) -> io::Result<Facts> {
         Ok(Facts {
             size: if apparent_size {
@@ -932,6 +1036,7 @@ impl Listed for crate::windows::Entry {
             // every file keeps one.
             shared: true,
             clone_info: None,
+            clone_cached: false,
             links: 1,
             followed: false,
         })
@@ -952,13 +1057,29 @@ impl Listed for crate::windows::Entry {
     }
 }
 
+/// Per-directory APFS clone listing policy, chosen from the parent's files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClonePolicy {
+    /// Request `ATTR_CMNEXT_EXT_FLAGS` only (no `REFCNT`/`DATAALLOCSIZE`).
+    /// Used for plain directories so non-cloned files pay no extra bulk work.
+    Flags,
+    /// Request `EXT_FLAGS` plus `REFCNT` and `DATAALLOCSIZE` in bulk.
+    /// Used for clone-bearing directories with cold/unseen clones so full
+    /// clones resolve in zero follow-up syscalls and seed `clone_cache`.
+    FlagsBulk,
+    /// Request only `(REALDEVID, CLONEID)` in bulk (no `EXT_FLAGS`).
+    /// Used for clone-heavy directories whose clone groups are already warm
+    /// in `clone_cache` (e.g., repeated worktrees).
+    Ids,
+}
+
 /// List a directory the way [`Listed`] describes.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn list(
     path: &Path,
     _volume: Option<u64>,
     _clones: bool,
-    _clone_flags: bool,
+    _clone_policy: ClonePolicy,
     _listed_dirs: bool,
 ) -> io::Result<impl Iterator<Item = io::Result<Named>>> {
     let entries = read_directory(path)?;
@@ -1014,22 +1135,31 @@ pub(crate) fn open_directory(path: &Path) -> io::Result<std::os::fd::OwnedFd> {
 }
 
 #[cfg(target_os = "macos")]
+const fn macos_clones(
+    clones: bool,
+    policy: ClonePolicy,
+) -> crate::macos::Clones {
+    use crate::macos::Clones;
+    if !clones {
+        return Clones::Off;
+    }
+    match policy {
+        ClonePolicy::Flags => Clones::Flags,
+        ClonePolicy::FlagsBulk => Clones::FlagsBulk,
+        ClonePolicy::Ids => Clones::Ids,
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn list(
     path: &Path,
     _volume: Option<u64>,
     clones: bool,
-    clone_flags: bool,
+    clone_policy: ClonePolicy,
     listed_dirs: bool,
 ) -> io::Result<crate::macos::ReadDir> {
-    use crate::macos::Clones;
-    let mut entries = crate::macos::read_dir(
-        path,
-        match (clones, clone_flags) {
-            (false, _) => Clones::Off,
-            (true, false) => Clones::Ids,
-            (true, true) => Clones::Flags,
-        },
-    )?;
+    let mut entries =
+        crate::macos::read_dir(path, macos_clones(clones, clone_policy))?;
     if listed_dirs {
         entries.use_listed_directories();
     }
@@ -1041,18 +1171,50 @@ fn list(
     path: &Path,
     volume: Option<u64>,
     _clones: bool,
-    _clone_flags: bool,
+    _clone_policy: ClonePolicy,
     _listed_dirs: bool,
 ) -> io::Result<crate::windows::ReadDir> {
     crate::windows::read_dir(path, volume)
 }
 
+#[cfg(target_os = "macos")]
+fn list_from_fd(
+    path: &Path,
+    fd: OwnedFd,
+    clones: bool,
+    clone_policy: ClonePolicy,
+    listed_dirs: bool,
+) -> crate::macos::ReadDir {
+    let mode = macos_clones(clones, clone_policy);
+    #[cfg(test)]
+    if mode == crate::macos::Clones::Ids {
+        crate::macos::note_without_flags(path);
+    }
+    let _ = path;
+    let mut entries = crate::macos::read_dir_from(fd, mode);
+    if listed_dirs {
+        entries.use_listed_directories();
+    }
+    entries
+}
+
+#[cfg(target_os = "macos")]
+fn open_child_directory(
+    parent: BorrowedFd<'_>,
+    name: &OsStr,
+) -> Result<OwnedFd, rustix::io::Errno> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags =
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(parent, name, flags, Mode::empty())
+}
+
 /// What a directory entry turned out to be.
 enum Classified {
-    /// Descend into this directory on a new task.
+    /// Descend into this directory.
     Subdirectory {
-        path: PathBuf,
         name: Box<str>,
+        exact_name: Option<Box<OsStr>>,
         followed: bool,
     },
     /// A leaf that contributes size.
@@ -1078,9 +1240,9 @@ struct PendingDir<'h> {
     read_error: AtomicBool,
     depth: usize,
     followed: bool,
-    /// Whether its listing asks for APFS sharing flags; see
-    /// [`subdirectory_flags`].
-    clone_flags: bool,
+    /// APFS clone listing policy for this directory; see
+    /// [`subdirectory_clone_policy`].
+    clone_policy: ClonePolicy,
 }
 
 /// What a directory's node is made of before it is built: the name the
@@ -1112,7 +1274,7 @@ impl<'h> PendingDir<'h> {
             read_error: AtomicBool::new(false),
             depth,
             followed: false,
-            clone_flags: true,
+            clone_policy: ClonePolicy::Flags,
         }
     }
 
@@ -1464,10 +1626,14 @@ fn leaf_listing(
         context.options.apfs_clone_metadata && !context.options.apparent_size;
     #[cfg(all(test, unix))]
     leaf_work::opened();
-    Ok(list(parent, None, clones, true, false)?.inspect(|_| {
-        #[cfg(all(test, unix))]
-        leaf_work::entry();
-    }))
+    Ok(
+        list(parent, None, clones, ClonePolicy::FlagsBulk, false)?.inspect(
+            |_| {
+                #[cfg(all(test, unix))]
+                leaf_work::entry();
+            },
+        ),
+    )
 }
 
 fn selected_leaf(
@@ -1475,7 +1641,12 @@ fn selected_leaf(
     entry: &mut impl Listed,
     context: &WalkContext,
 ) -> io::Result<Leaf> {
-    match context.classify(parent, entry) {
+    let mut dir = parent.to_path_buf();
+    #[cfg(target_os = "macos")]
+    let dir_fd = None;
+    #[cfg(not(target_os = "macos"))]
+    let dir_fd = ();
+    match context.classify(&mut dir, entry, dir_fd) {
         Classified::Entry(leaf) => Ok(leaf),
         _ => Err(io::Error::other("Cannot measure selected entry")),
     }
@@ -1566,10 +1737,25 @@ fn walk_tree(
         if !threads.adaptive
             && threads.max_threads == rayon::current_num_threads()
         {
-            // Pool-sized fixed scans need no admission lock or ready queue. Keep
-            // existing core callers on Rayon's direct scheduling path.
+            // Pool-sized fixed scans need no admission lock or ready queue.
+            // Workers walk locally in DFS order and only spawn surplus
+            // subdirectories when in-flight tasks fall below the target.
+            let inflight = AtomicUsize::new(0);
+            let spawn_target = if threads.max_threads <= 1 {
+                1
+            } else {
+                threads.max_threads * 4
+            };
             rayon::scope(|scope| {
-                dispatch_fixed(scope, &root_dir, context, sink);
+                let _guard = InflightGuard::acquire(&inflight);
+                dispatch_fixed(
+                    scope,
+                    Arc::clone(&root_dir),
+                    context,
+                    sink,
+                    &inflight,
+                    spawn_target,
+                );
             });
         } else {
             let admission =
@@ -1672,21 +1858,618 @@ impl Tally {
         progress.add(self.files, self.dirs, self.bytes);
         *self = Self::default();
     }
+
+    fn flush_bucket(
+        &mut self,
+        progress: &ScanProgress,
+        bucket: &PreviewBucket,
+        path: &Path,
+    ) {
+        progress.preview_add_bucket(bucket, path, self.bytes, self.files);
+        progress.add(self.files, self.dirs, self.bytes);
+        *self = Self::default();
+    }
 }
 
-/// Read one directory, spawn a task per subdirectory, then report completion.
-///
-/// Flat tasks inside the scope: the worker stack never grows with tree depth.
-fn dispatch_fixed<'scope, 'h: 'scope>(
-    scope: &Scope<'scope>,
-    dir: &Arc<PendingDir<'h>>,
+/// Cap cached ancestor directory descriptors per worker thread so even a
+/// default macOS soft `RLIMIT_NOFILE` of 256 cannot be exhausted across
+/// concurrent workers; `EMFILE`/`ENFILE` still triggers an immediate drain.
+#[cfg(target_os = "macos")]
+const MAX_OPEN_FDS: usize = 24;
+
+/// Maximum directories batched in one top-level preview bucket before
+/// flushing progress counters and the preview lock.
+const TALLY_DIRS_EVERY: usize = 64;
+
+#[cfg(target_os = "macos")]
+type OpenedDir = Option<Result<OwnedFd, rustix::io::Errno>>;
+#[cfg(not(target_os = "macos"))]
+type OpenedDir = ();
+
+struct InflightGuard<'a>(&'a AtomicUsize);
+
+impl<'a> InflightGuard<'a> {
+    fn acquire(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::Relaxed);
+        Self(counter)
+    }
+}
+
+impl Drop for InflightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct LocalSubdir {
+    name: Box<str>,
+    exact_name: Option<Box<OsStr>>,
+    followed: bool,
+}
+
+impl LocalSubdir {
+    fn os_name(&self) -> &OsStr {
+        self.exact_name
+            .as_deref()
+            .unwrap_or_else(|| OsStr::new(&*self.name))
+    }
+}
+
+struct LocalFrame<'h> {
+    name: Box<str>,
+    depth: usize,
+    followed: bool,
+    read_error: bool,
+    child_clone_policy: ClonePolicy,
+    packed_leaves: Option<PackedLeaves<'h>>,
+    children: Vec<Built<'h>>,
+    subdirs: Vec<LocalSubdir>,
+    /// Present for `stack[0]` and any ancestor lazily promoted when a branch
+    /// spawns work onto Rayon. Its `pending` count retains `+1` for this
+    /// local worker until the frame is popped.
+    pending: Option<Arc<PendingDir<'h>>>,
+    #[cfg(target_os = "macos")]
+    fd: Option<OwnedFd>,
+}
+
+struct LocalWalk<'scope, 'h> {
+    cur_path: PathBuf,
+    bucket: PreviewBucket,
+    tally: Tally,
+    batched_dirs: usize,
+    found_buf: Vec<Leaf>,
+    stack: Vec<LocalFrame<'h>>,
+    #[cfg(target_os = "macos")]
+    open_fds: usize,
     context: &'scope WalkContext,
     sink: &'scope Sink<'h>,
-) {
-    for child in walk(dir, context, sink) {
-        scope.spawn(move |scope| {
-            dispatch_fixed(scope, &child, context, sink);
+}
+
+impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
+    fn flush_tally(&mut self) {
+        self.tally.flush_bucket(
+            &self.context.progress,
+            &self.bucket,
+            &self.cur_path,
+        );
+        self.batched_dirs = 0;
+    }
+
+    #[cfg(target_os = "macos")]
+    fn close_stack_fds(&mut self) {
+        for frame in &mut self.stack {
+            if frame.fd.take().is_some() {
+                self.open_fds -= 1;
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn open_listing(
+        &mut self,
+        clones: bool,
+        clone_policy: ClonePolicy,
+        listed_dirs: bool,
+        opened_fd: OpenedDir,
+    ) -> io::Result<crate::macos::ReadDir> {
+        match opened_fd {
+            Some(Ok(fd)) => Ok(list_from_fd(
+                &self.cur_path,
+                fd,
+                clones,
+                clone_policy,
+                listed_dirs,
+            )),
+            Some(Err(errno)) => Err(io::Error::from(errno)),
+            None => {
+                let result = list(
+                    &self.cur_path,
+                    self.context.volume.get().copied(),
+                    clones,
+                    clone_policy,
+                    listed_dirs,
+                );
+                match result {
+                    Err(err)
+                        if self.open_fds > 0
+                            && err.raw_os_error().is_some_and(|code| {
+                                code == rustix::io::Errno::MFILE.raw_os_error()
+                                    || code
+                                        == rustix::io::Errno::NFILE
+                                            .raw_os_error()
+                            }) =>
+                    {
+                        self.close_stack_fds();
+                        list(
+                            &self.cur_path,
+                            self.context.volume.get().copied(),
+                            clones,
+                            clone_policy,
+                            listed_dirs,
+                        )
+                    }
+                    other => other,
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn open_listing(
+        &mut self,
+        clones: bool,
+        clone_policy: ClonePolicy,
+        listed_dirs: bool,
+        _opened_fd: OpenedDir,
+    ) -> io::Result<impl Iterator<Item = io::Result<impl Listed>>> {
+        list(
+            &self.cur_path,
+            self.context.volume.get().copied(),
+            clones,
+            clone_policy,
+            listed_dirs,
+        )
+    }
+
+    fn list_dir(
+        &mut self,
+        name: Box<str>,
+        depth: usize,
+        followed: bool,
+        clone_policy: ClonePolicy,
+        pending: Option<Arc<PendingDir<'h>>>,
+        opened_fd: OpenedDir,
+    ) -> LocalFrame<'h> {
+        let mut subdirs = Vec::new();
+        let mut leaves = Vec::new();
+        let mut read_error = false;
+        self.found_buf.clear();
+
+        let clones = self.context.options.apfs_clone_metadata
+            && !self.context.options.apparent_size;
+        let listed_dirs = self.context.options.one_filesystem
+            && self.context.foreign_mounts.get().is_some();
+        let descend = self
+            .context
+            .options
+            .max_depth
+            .is_none_or(|max_depth| depth < max_depth);
+
+        #[cfg(target_os = "macos")]
+        let mut keep_fd = None;
+
+        match self.open_listing(clones, clone_policy, listed_dirs, opened_fd) {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next() {
+                    if self.context.cancelled() {
+                        break;
+                    }
+                    match entry {
+                        Ok(mut entry) => {
+                            #[cfg(target_os = "macos")]
+                            let dir_fd = Some(entries.dir_fd());
+                            #[cfg(not(target_os = "macos"))]
+                            let dir_fd = ();
+                            match self.context.classify(
+                                &mut self.cur_path,
+                                &mut entry,
+                                dir_fd,
+                            ) {
+                                Classified::Subdirectory {
+                                    name,
+                                    exact_name,
+                                    followed,
+                                } => {
+                                    self.tally.dirs += 1;
+                                    if descend {
+                                        subdirs.push(LocalSubdir {
+                                            name,
+                                            exact_name,
+                                            followed,
+                                        });
+                                    }
+                                }
+                                Classified::Entry(leaf) => {
+                                    self.tally.add(&leaf.facts);
+                                    self.found_buf.push(leaf);
+                                }
+                                Classified::Known(name) => {
+                                    let known =
+                                        self.context.known.as_ref().expect(
+                                            "only a known path is reused",
+                                        );
+                                    let node = self
+                                        .sink
+                                        .builder
+                                        .copy_named(known.tree.root(), &name);
+                                    self.tally
+                                        .add_built(&node, self.sink.builder);
+                                    leaves.push(node);
+                                }
+                                Classified::Skipped => {}
+                                Classified::Unreadable => {
+                                    read_error = true;
+                                }
+                            }
+                            if self.tally.files + self.tally.dirs >= TALLY_EVERY
+                            {
+                                self.flush_tally();
+                            }
+                        }
+                        Err(error) => {
+                            self.context
+                                .progress
+                                .record_error(&self.cur_path, &error);
+                            read_error = true;
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if !self.context.cancelled()
+                    && self.open_fds < MAX_OPEN_FDS
+                    && subdirs.iter().any(|sub| !sub.followed)
+                {
+                    keep_fd = Some(entries.into_fd());
+                    self.open_fds += 1;
+                }
+            }
+            Err(error) => {
+                self.context.progress.record_error(&self.cur_path, &error);
+                read_error = true;
+            }
+        }
+
+        let child_clone_policy = if !clones || always_flags() {
+            ClonePolicy::Flags
+        } else {
+            subdirectory_clone_policy(clone_policy, &self.found_buf)
+        };
+        let packed_leaves = (!self.found_buf.is_empty()).then(|| {
+            self.found_buf.sort_unstable_by(|left, right| {
+                right
+                    .facts
+                    .bytes
+                    .cmp(&left.facts.bytes)
+                    .then_with(|| left.name.cmp(&right.name))
+            });
+            self.sink
+                .builder
+                .pack_leaves_sorted(self.found_buf.iter().map(|leaf| {
+                    (&*leaf.name, leaf.facts, leaf.allocation.as_deref())
+                }))
         });
+        if self.found_buf.capacity() > 4096 {
+            self.found_buf = Vec::new();
+        } else {
+            self.found_buf.clear();
+        }
+
+        LocalFrame {
+            name,
+            depth,
+            followed,
+            read_error,
+            child_clone_policy,
+            packed_leaves,
+            children: leaves,
+            subdirs,
+            pending,
+            #[cfg(target_os = "macos")]
+            fd: keep_fd,
+        }
+    }
+
+    fn promote_stack(&mut self) {
+        for idx in 1..self.stack.len() {
+            if self.stack[idx].pending.is_some() {
+                continue;
+            }
+            let parent_pd = Arc::clone(
+                self.stack[idx - 1]
+                    .pending
+                    .as_ref()
+                    .expect("ancestor frames are always promoted first"),
+            );
+            parent_pd.pending.fetch_add(1, Ordering::AcqRel);
+            let name = std::mem::take(&mut self.stack[idx].name);
+            let mut pd = PendingDir::new(
+                PathBuf::new(),
+                name,
+                Some(parent_pd),
+                self.stack[idx].depth,
+            );
+            pd.followed = self.stack[idx].followed;
+            pd.read_error
+                .store(self.stack[idx].read_error, Ordering::Relaxed);
+            self.stack[idx].pending = Some(Arc::new(pd));
+        }
+    }
+
+    fn spawn_surplus(
+        &mut self,
+        scope: &Scope<'scope>,
+        inflight: &'scope AtomicUsize,
+        spawn_target: usize,
+    ) {
+        let top_idx = self.stack.len() - 1;
+        if self.stack[top_idx].subdirs.len() <= 1
+            || inflight.load(Ordering::Relaxed) >= spawn_target
+        {
+            return;
+        }
+        self.promote_stack();
+        let parent_pd = Arc::clone(
+            self.stack[top_idx]
+                .pending
+                .as_ref()
+                .expect("stack top was just promoted"),
+        );
+        let child_depth = self.stack[top_idx].depth + 1;
+        let child_clone_policy = self.stack[top_idx].child_clone_policy;
+        let context = self.context;
+        let sink = self.sink;
+        while self.stack[top_idx].subdirs.len() > 1
+            && inflight.load(Ordering::Relaxed) < spawn_target
+        {
+            if context.cancelled() {
+                break;
+            }
+            let subdir =
+                self.stack[top_idx].subdirs.pop().expect("len > 1 checked");
+            let child_path = self.cur_path.join(subdir.os_name());
+            parent_pd.pending.fetch_add(1, Ordering::AcqRel);
+            let mut child_pd = PendingDir::new(
+                child_path,
+                subdir.name,
+                Some(Arc::clone(&parent_pd)),
+                child_depth,
+            );
+            child_pd.followed = subdir.followed;
+            child_pd.clone_policy = child_clone_policy;
+            let child_pd = Arc::new(child_pd);
+            let guard = InflightGuard::acquire(inflight);
+            scope.spawn(move |scope| {
+                let _guard = guard;
+                dispatch_fixed(
+                    scope,
+                    child_pd,
+                    context,
+                    sink,
+                    inflight,
+                    spawn_target,
+                );
+            });
+        }
+    }
+
+    fn pop_frame(&mut self, root_depth: usize) {
+        #[cfg(target_os = "macos")]
+        let mut frame = self.stack.pop().expect("non-empty stack");
+        #[cfg(not(target_os = "macos"))]
+        let frame = self.stack.pop().expect("non-empty stack");
+        #[cfg(target_os = "macos")]
+        if frame.fd.take().is_some() {
+            self.open_fds -= 1;
+        }
+        if frame.depth == 1 && root_depth == 0 {
+            if self.batched_dirs > 0
+                || self.tally.files > 0
+                || self.tally.dirs > 0
+                || self.tally.bytes > 0
+            {
+                self.flush_tally();
+            }
+            self.bucket = if self.context.progress.preview_root.get().is_some()
+            {
+                PreviewBucket::Root
+            } else {
+                PreviewBucket::Off
+            };
+        }
+        if let Some(pd) = frame.pending {
+            if frame.read_error {
+                pd.read_error.store(true, Ordering::Relaxed);
+            }
+            if frame.packed_leaves.is_some() || !frame.children.is_empty() {
+                let mut partial = lock(&pd.partial);
+                if frame.packed_leaves.is_some() {
+                    partial.packed_leaves = frame.packed_leaves;
+                }
+                partial.children.extend(frame.children);
+            }
+            signal_done(&pd, self.sink);
+        } else {
+            let completed = CompletedDir {
+                partial: Partial {
+                    name: frame.name,
+                    packed_leaves: frame.packed_leaves,
+                    children: frame.children,
+                },
+                read_error: frame.read_error,
+                followed: frame.followed,
+            };
+            let node = completed.build(self.sink.builder);
+            self.stack
+                .last_mut()
+                .expect("unpromoted frame always has a parent")
+                .children
+                .push(node);
+        }
+        if !self.stack.is_empty() {
+            self.cur_path.pop();
+        }
+    }
+
+    fn descend_next(&mut self, root_depth: usize) {
+        let top_idx = self.stack.len() - 1;
+        let subdir = self.stack[top_idx]
+            .subdirs
+            .pop()
+            .expect("non-empty subdirs checked");
+        let child_depth = self.stack[top_idx].depth + 1;
+        let child_clone_policy = self.stack[top_idx].child_clone_policy;
+
+        // Open relative to parent fd on macOS; release parent fd immediately
+        // when popping its last remaining child (tail-fd-close).
+        #[cfg(target_os = "macos")]
+        let opened_fd = if subdir.followed {
+            if self.stack[top_idx].subdirs.is_empty()
+                && self.stack[top_idx].fd.take().is_some()
+            {
+                self.open_fds -= 1;
+            }
+            None
+        } else {
+            let is_last = self.stack[top_idx].subdirs.is_empty();
+            let result = if is_last {
+                if let Some(parent_fd) = self.stack[top_idx].fd.take() {
+                    self.open_fds -= 1;
+                    Some(open_child_directory(
+                        parent_fd.as_fd(),
+                        subdir.os_name(),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                self.stack[top_idx].fd.as_ref().map(|parent_fd| {
+                    open_child_directory(parent_fd.as_fd(), subdir.os_name())
+                })
+            };
+            match result {
+                Some(Err(
+                    rustix::io::Errno::MFILE | rustix::io::Errno::NFILE,
+                )) => {
+                    self.close_stack_fds();
+                    None
+                }
+                other => other,
+            }
+        };
+        #[cfg(not(target_os = "macos"))]
+        let opened_fd = ();
+
+        self.cur_path.push(subdir.os_name());
+        if child_depth == 1 && root_depth == 0 {
+            self.bucket = if self.context.progress.preview_root.get().is_some()
+            {
+                PreviewBucket::Top(subdir.name.to_string())
+            } else {
+                PreviewBucket::Off
+            };
+        }
+
+        let child_frame = self.list_dir(
+            subdir.name,
+            child_depth,
+            subdir.followed,
+            child_clone_policy,
+            None,
+            opened_fd,
+        );
+        self.batched_dirs += 1;
+        if self.batched_dirs >= TALLY_DIRS_EVERY
+            || self.tally.files + self.tally.dirs >= TALLY_EVERY
+        {
+            self.flush_tally();
+        }
+        self.stack.push(child_frame);
+    }
+}
+
+/// Walk a subtree locally with an explicit heap stack (O(1) Rust call stack),
+/// lazily promoting frames to `PendingDir` and spawning surplus subdirectories
+/// only when in-flight tasks fall below `spawn_target`.
+fn dispatch_fixed<'scope, 'h: 'scope>(
+    scope: &Scope<'scope>,
+    task_root: Arc<PendingDir<'h>>,
+    context: &'scope WalkContext,
+    sink: &'scope Sink<'h>,
+    inflight: &'scope AtomicUsize,
+    spawn_target: usize,
+) {
+    if context.cancelled() {
+        signal_done(&task_root, sink);
+        return;
+    }
+
+    let cur_path = task_root.path.clone();
+    let bucket = context.progress.preview_bucket(&cur_path);
+    let root_depth = task_root.depth;
+    let root_followed = task_root.followed;
+    let root_clone_policy = task_root.clone_policy;
+
+    let mut local = LocalWalk {
+        cur_path,
+        bucket,
+        tally: Tally::default(),
+        batched_dirs: 0,
+        found_buf: Vec::new(),
+        stack: Vec::with_capacity(16),
+        #[cfg(target_os = "macos")]
+        open_fds: 0,
+        context,
+        sink,
+    };
+
+    #[cfg(target_os = "macos")]
+    let opened = None;
+    #[cfg(not(target_os = "macos"))]
+    let opened = ();
+    let root_frame = local.list_dir(
+        Box::default(),
+        root_depth,
+        root_followed,
+        root_clone_policy,
+        Some(task_root),
+        opened,
+    );
+    local.batched_dirs += 1;
+    if root_depth == 0 {
+        // Flush depth-0 ("Files in root") before descending into top-level
+        // subdirectories so each child bucket starts clean.
+        local.flush_tally();
+    }
+    local.stack.push(root_frame);
+
+    while let Some(top_idx) = local.stack.len().checked_sub(1) {
+        if context.cancelled() || local.stack[top_idx].subdirs.is_empty() {
+            local.pop_frame(root_depth);
+            continue;
+        }
+        local.spawn_surplus(scope, inflight, spawn_target);
+        if context.cancelled() {
+            continue;
+        }
+        local.descend_next(root_depth);
+    }
+
+    if local.batched_dirs > 0
+        || local.tally.files > 0
+        || local.tally.dirs > 0
+        || local.tally.bytes > 0
+    {
+        local.flush_tally();
     }
 }
 
@@ -1733,34 +2516,47 @@ fn walk<'h>(
     let mut found: Vec<Leaf> = Vec::new();
     let mut leaves: Vec<Built<'h>> = Vec::new();
     let mut tally = Tally::default();
+    let mut dir_path = dir.path.clone();
 
     let clones =
         context.options.apfs_clone_metadata && !context.options.apparent_size;
     match list(
-        &dir.path,
+        &dir_path,
         context.volume.get().copied(),
         clones,
-        dir.clone_flags,
+        dir.clone_policy,
         // The bulk listing describes the covered directory at a mount.
         // With boundaries checked by path, no mounted root reaches the
         // directory metadata checks and ordinary entries need no stat.
         context.options.one_filesystem
             && context.foreign_mounts.get().is_some(),
     ) {
-        Ok(entries) => {
-            for entry in entries {
+        Ok(mut entries) => {
+            while let Some(entry) = entries.next() {
                 if context.cancelled() {
                     break;
                 }
                 match entry {
                     Ok(mut entry) => {
-                        match context.classify(&dir.path, &mut entry) {
+                        #[cfg(target_os = "macos")]
+                        let dir_fd = Some(entries.dir_fd());
+                        #[cfg(not(target_os = "macos"))]
+                        let dir_fd = ();
+                        match context.classify(
+                            &mut dir_path,
+                            &mut entry,
+                            dir_fd,
+                        ) {
                             Classified::Subdirectory {
-                                path,
                                 name,
+                                exact_name,
                                 followed,
                             } => {
                                 tally.dirs += 1;
+                                let path = match exact_name.as_deref() {
+                                    Some(raw) => dir_path.join(raw),
+                                    None => dir_path.join(&*name),
+                                };
                                 let mut child = PendingDir::new(
                                     path,
                                     name,
@@ -1791,25 +2587,27 @@ fn walk<'h>(
                             }
                         }
                         if tally.files + tally.dirs >= TALLY_EVERY {
-                            tally.flush(&context.progress, &dir.path);
+                            tally.flush(&context.progress, &dir_path);
                         }
                     }
                     Err(error) => {
-                        context.progress.record_error(&dir.path, &error);
+                        context.progress.record_error(&dir_path, &error);
                         dir.read_error.store(true, Ordering::Relaxed);
                     }
                 }
             }
         }
         Err(error) => {
-            context.progress.record_error(&dir.path, &error);
+            context.progress.record_error(&dir_path, &error);
             dir.read_error.store(true, Ordering::Relaxed);
         }
     }
-    tally.flush(&context.progress, &dir.path);
-    let clone_flags = !clones
-        || always_flags()
-        || subdirectory_flags(dir.clone_flags, &found);
+    tally.flush(&context.progress, &dir_path);
+    let clone_policy = if !clones || always_flags() {
+        ClonePolicy::Flags
+    } else {
+        subdirectory_clone_policy(dir.clone_policy, &found)
+    };
 
     // A depth-limited scan still measures what is directly in the directory,
     // it just does not descend further.
@@ -1849,7 +2647,7 @@ fn walk<'h>(
                 break;
             }
             dir.pending.fetch_add(1, Ordering::AcqRel);
-            subdir.clone_flags = clone_flags;
+            subdir.clone_policy = clone_policy;
             children.push(Arc::new(subdir));
         }
     }
@@ -1874,17 +2672,21 @@ const fn always_flags() -> bool {
     false
 }
 
-/// Whether the subdirectories of a directory whose files are `found`
-/// list their files' APFS sharing flags. Without them a file whose clone
-/// group the scan has not met is read on its own, as most clones are
-/// anyway to measure their private size, and a file never cloned is read
-/// for nothing; per file that read cost about twice what the flags cost a
-/// clone in a listing (on a home Library, a folder of checkouts and agent
-/// worktrees). Folders resemble their parents, so a directory whose files
-/// are clones two to one or more lists its subdirectories without the
-/// flags, and others with. A directory of no files passes its own on.
-fn subdirectory_flags(own: bool, found: &[Leaf]) -> bool {
-    let (mut clones, mut plain) = (0_usize, 0_usize);
+/// Choose the APFS clone listing policy for subdirectories from the parent's
+/// direct files:
+///
+/// - No files: inherit `own`.
+/// - No clones (plain directory): [`ClonePolicy::Flags`] (`EXT_FLAGS` only,
+///   avoiding `REFCNT`/`DATAALLOCSIZE` overhead on non-cloned files).
+/// - Clone-heavy (`clones > 2 * plain`) AND mostly cache hits
+///   (`hits >= 2 * misses`, e.g., repeated worktrees whose groups were already
+///   seeded): [`ClonePolicy::Ids`] (skips `EXT_FLAGS` and resolves hits with
+///   zero follow-up syscalls).
+/// - Otherwise (cold/unseen or partial clones): [`ClonePolicy::FlagsBulk`]
+///   (`EXT_FLAGS | REFCNT | DATAALLOCSIZE`, resolving full clones in zero
+///   follow-up syscalls and seeding `clone_cache`).
+fn subdirectory_clone_policy(own: ClonePolicy, found: &[Leaf]) -> ClonePolicy {
+    let (mut hits, mut misses, mut plain) = (0_usize, 0_usize, 0_usize);
     for leaf in found
         .iter()
         .filter(|leaf| leaf.facts.kind == NodeKind::File)
@@ -1894,15 +2696,26 @@ fn subdirectory_flags(own: bool, found: &[Leaf]) -> bool {
             .as_ref()
             .is_some_and(|allocation| allocation.clone.is_some())
         {
-            clones += 1;
+            if leaf.clone_cached {
+                hits += 1;
+            } else {
+                misses += 1;
+            }
         } else {
             plain += 1;
         }
     }
+    let clones = hits + misses;
     if clones + plain == 0 {
-        own
+        return own;
+    }
+    if clones == 0 {
+        return ClonePolicy::Flags;
+    }
+    if clones > 2 * plain && hits >= 2 * misses {
+        ClonePolicy::Ids
     } else {
-        2 * plain >= clones
+        ClonePolicy::FlagsBulk
     }
 }
 
@@ -1992,6 +2805,7 @@ fn leaf_node(
         name,
         facts: node,
         allocation,
+        clone_cached: facts.clone_cached,
     }
 }
 
@@ -2001,6 +2815,7 @@ struct Leaf {
     name: Box<str>,
     facts: crate::tree::Facts,
     allocation: Option<Box<crate::sharing::Allocation>>,
+    clone_cached: bool,
 }
 
 /// Last write time in Unix seconds, from the metadata the walk already has:
@@ -2157,8 +2972,8 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn subdirectories_list_sharing_flags_unless_clones_outnumber_files() {
-        let leaf = |kind, clone: bool| Leaf {
+    fn subdirectories_choose_clone_policy_from_hits_and_plain_ratio() {
+        let leaf = |kind, clone: bool, clone_cached: bool| Leaf {
             name: "leaf".into(),
             facts: crate::tree::Facts::entry(kind, 4096),
             allocation: clone.then(|| {
@@ -2170,23 +2985,52 @@ mod tests {
                     clone: Some(crate::sharing::CloneInfo::default()),
                 })
             }),
+            clone_cached,
         };
-        let files = |clones: usize, plain: usize| {
-            let mut found: Vec<Leaf> = (0..clones)
-                .map(|_| leaf(NodeKind::File, true))
-                .chain((0..plain).map(|_| leaf(NodeKind::File, false)))
+        let files = |hits: usize, misses: usize, plain: usize| {
+            let mut found: Vec<Leaf> = (0..hits)
+                .map(|_| leaf(NodeKind::File, true, true))
+                .chain((0..misses).map(|_| leaf(NodeKind::File, true, false)))
+                .chain((0..plain).map(|_| leaf(NodeKind::File, false, false)))
                 .collect();
-            found.push(leaf(NodeKind::Symlink, false));
+            found.push(leaf(NodeKind::Symlink, false, false));
             found
         };
-        // No files: as the directory itself was listed.
-        for own in [false, true] {
-            assert_eq!(subdirectory_flags(own, &files(0, 0)), own);
+        // No files: inherit own policy.
+        for own in
+            [ClonePolicy::Flags, ClonePolicy::FlagsBulk, ClonePolicy::Ids]
+        {
+            assert_eq!(subdirectory_clone_policy(own, &files(0, 0, 0)), own);
         }
-        assert!(subdirectory_flags(false, &files(0, 1)));
-        assert!(subdirectory_flags(false, &files(2, 1)));
-        assert!(!subdirectory_flags(true, &files(3, 1)));
-        assert!(!subdirectory_flags(true, &files(5, 0)));
+        // Plain-only directories avoid REFCNT/DATAALLOCSIZE bulk overhead.
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::Ids, &files(0, 0, 1)),
+            ClonePolicy::Flags
+        );
+        // Cold/unseen clones use FlagsBulk to resolve full clones in 0 syscalls
+        // and seed clone_cache.
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::Flags, &files(0, 5, 0)),
+            ClonePolicy::FlagsBulk
+        );
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::Flags, &files(2, 2, 0)),
+            ClonePolicy::FlagsBulk
+        );
+        // Mixed plain + warm clones stay in FlagsBulk when plain >= clones/2.
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::Flags, &files(2, 0, 1)),
+            ClonePolicy::FlagsBulk
+        );
+        // Warm clone-heavy directories switch to Ids (fastest bulk + 0 syscalls).
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::FlagsBulk, &files(3, 1, 1)),
+            ClonePolicy::Ids
+        );
+        assert_eq!(
+            subdirectory_clone_policy(ClonePolicy::Flags, &files(5, 0, 0)),
+            ClonePolicy::Ids
+        );
     }
 
     #[test]
@@ -3219,6 +4063,197 @@ mod tests {
             "the rest was walked"
         );
         assert_eq!(tree.files, known.root().files + 1);
+    }
+
+    fn tree_signature(
+        node: crate::tree::Node<'_>,
+    ) -> Vec<(String, u64, u64, u32)> {
+        fn visit(
+            prefix: &str,
+            node: crate::tree::Node<'_>,
+            out: &mut Vec<(String, u64, u64, u32)>,
+        ) {
+            let label = if prefix.is_empty() {
+                node.name().to_owned()
+            } else {
+                format!("{prefix}/{}", node.name())
+            };
+            out.push((label.clone(), node.bytes, node.files, node.dirs));
+            for child in node.children() {
+                visit(&label, child, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit("", node, &mut out);
+        out
+    }
+
+    fn fixed_threads(max_threads: usize) -> ScanThreads {
+        ScanThreads {
+            max_threads,
+            adaptive: false,
+            ..ScanThreads::default()
+        }
+    }
+
+    fn adaptive_threads(max_threads: usize) -> ScanThreads {
+        ScanThreads {
+            max_threads,
+            adaptive: true,
+            ..ScanThreads::default()
+        }
+    }
+
+    #[test]
+    fn deep_branching_tree_exceeding_fd_cap_matches_across_workers_and_depth() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+        let mut cur = root.to_path_buf();
+        let mut expected_bytes = 0_u64;
+        let mut expected_files = 0_u64;
+        for level in 0..36_usize {
+            let size = (level + 1) * 17;
+            // Side branch at every level ensures parent fds stay live past
+            // MAX_OPEN_FDS (24), exercising both openat and the fd cap fallback.
+            let side = cur.join(format!("side-{level}"));
+            fs::create_dir(&side).expect("mkdir side");
+            fs::write(side.join("leaf.bin"), vec![b's'; size]).expect("write");
+            expected_bytes += size as u64;
+            expected_files += 1;
+
+            cur = cur.join(format!("d{level}"));
+            fs::create_dir(&cur).expect("mkdir deep");
+            fs::write(cur.join("payload.bin"), vec![b'd'; size + 3])
+                .expect("write");
+            expected_bytes += (size + 3) as u64;
+            expected_files += 1;
+        }
+
+        let single = scan(
+            root,
+            ScanOptions {
+                threads: fixed_threads(1),
+                ..options()
+            },
+        )
+        .expect("single-thread scan");
+        assert_eq!(single.root().bytes, expected_bytes);
+        assert_eq!(single.root().files, expected_files);
+        let expected_sig = tree_signature(single.root());
+
+        for threads in [fixed_threads(2), fixed_threads(4), adaptive_threads(4)]
+        {
+            let actual = scan(
+                root,
+                ScanOptions {
+                    threads,
+                    ..options()
+                },
+            )
+            .expect("worker scan");
+            assert_eq!(
+                tree_signature(actual.root()),
+                expected_sig,
+                "parity mismatch for {threads:?}"
+            );
+        }
+
+        let capped = scan(
+            root,
+            ScanOptions {
+                max_depth: Some(10),
+                threads: fixed_threads(4),
+                ..options()
+            },
+        )
+        .expect("depth-capped scan");
+        let capped_single = scan(
+            root,
+            ScanOptions {
+                max_depth: Some(10),
+                threads: fixed_threads(1),
+                ..options()
+            },
+        )
+        .expect("depth-capped single");
+        assert_eq!(
+            tree_signature(capped.root()),
+            tree_signature(capped_single.root())
+        );
+    }
+
+    #[test]
+    fn lazy_promotion_matches_oracle_across_workers_and_preview_totals() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path();
+        write(root, "root.bin", 123);
+        for wide in 0..40_usize {
+            write(root, &format!("wide/w{wide:02}/f.bin"), 100 + wide);
+            fs::create_dir_all(root.join(format!("wide/w{wide:02}/empty")))
+                .expect("empty");
+        }
+        for i in 0..12_usize {
+            write(
+                root,
+                &format!(
+                    "chain/{}/f.bin",
+                    (0..=i)
+                        .map(|n| format!("c{n}"))
+                        .collect::<Vec<_>>()
+                        .join("/")
+                ),
+                50 + i,
+            );
+        }
+        let linked = write(root, "hardlinks/a.bin", 512);
+        fs::hard_link(&linked, root.join("hardlinks/b.bin")).expect("link");
+
+        let baseline = scan(
+            root,
+            ScanOptions {
+                threads: fixed_threads(1),
+                ..options()
+            },
+        )
+        .expect("baseline");
+        let expected_sig = tree_signature(baseline.root());
+
+        for threads in [
+            fixed_threads(1),
+            fixed_threads(2),
+            fixed_threads(4),
+            fixed_threads(8),
+            adaptive_threads(4),
+        ] {
+            let handle = ScanHandle::spawn(
+                root.to_path_buf(),
+                ScanOptions {
+                    threads,
+                    ..options()
+                },
+            );
+            let tree = loop {
+                if let Some(outcome) = handle.poll() {
+                    break outcome.expect("scan");
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            assert_eq!(
+                tree_signature(tree.root()),
+                expected_sig,
+                "tree mismatch for {threads:?}"
+            );
+            let preview = handle.progress.preview();
+            let preview_bytes: u64 =
+                preview.entries.iter().map(|entry| entry.bytes).sum();
+            // Preview counts every visited leaf before hardlink deduplication
+            // (`a.bin` and `b.bin` are both reported while walking).
+            assert_eq!(
+                preview_bytes,
+                tree.root().bytes + 512,
+                "preview mismatch for {threads:?}"
+            );
+        }
     }
 
     /// A real whole-disk scan, run by hand: `cargo test -p disktree-core

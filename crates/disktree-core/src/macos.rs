@@ -18,7 +18,7 @@ use std::fs::Metadata;
 use std::os::unix::fs::MetadataExt as _;
 
 use std::io;
-use std::os::fd::{AsRawFd as _, OwnedFd};
+use std::os::fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 
@@ -50,11 +50,17 @@ pub fn release_unused_memory() {
     }
 }
 
-/// APFS listing throughput can fall as more workers contend in the kernel.
-/// On an 8P/4E M2 Max, ten workers beat twelve on 6.2 million files while
-/// using 19% less system CPU. Keep all performance cores and half the
-/// efficiency cores; unknown topologies and smaller Rayon pools keep their
-/// existing budget. An explicit `ScanThreads` budget bypasses this default.
+/// Default macOS `WALK_POOL` cap. APFS catalog and object-map lookups contend
+/// on container `IORWLock`s past ~6 concurrent walkers on Apple Silicon: on an
+/// 18-core M5 Max, 6 workers match or beat 12 workers in wall time while
+/// cutting total CPU by >50% and lowering peak memory footprint.
+const MACOS_WALK_THREAD_CAP: usize = 6;
+
+/// APFS listing throughput falls and kernel `IORWLock` CPU climbs sharply as
+/// more workers contend on the same container. Keep `performance +
+/// efficiency.div_ceil(2)` up to [`MACOS_WALK_THREAD_CAP`]; unknown topologies
+/// and smaller Rayon pools keep their existing budget. An explicit
+/// `ScanThreads` budget bypasses this default.
 pub fn walk_threads(threads: usize) -> usize {
     let Some((performance, efficiency)) =
         logical_cpus(c"hw.perflevel0.logicalcpu")
@@ -76,7 +82,12 @@ const fn walk_threads_for(
     {
         return threads;
     }
-    performance + efficiency.div_ceil(2)
+    let budget = performance + efficiency.div_ceil(2);
+    if budget > MACOS_WALK_THREAD_CAP {
+        MACOS_WALK_THREAD_CAP
+    } else {
+        budget
+    }
 }
 
 fn logical_cpus(name: &CStr) -> Option<usize> {
@@ -136,6 +147,9 @@ const ATTR_FILE_LINKCOUNT: u32 = 0x0000_0001;
 const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
 /// The data fork alone, which is what `st_size` is.
 const ATTR_FILE_DATALENGTH: u32 = 0x0000_0200;
+/// Data-fork allocation, requested alongside clone flags so full clones
+/// need zero follow-up `getattrlist` calls.
+const ATTR_FILE_DATAALLOCSIZE: u32 = libc::ATTR_FILE_DATAALLOCSIZE;
 const VREG: u32 = 1;
 const VDIR: u32 = 2;
 const VLNK: u32 = 5;
@@ -178,6 +192,15 @@ unsafe extern "C" {
         attr_buf: *mut c_void,
         attr_buf_size: usize,
         options: u64,
+    ) -> c_int;
+
+    fn getattrlistat(
+        dirfd: c_int,
+        path: *const libc::c_char,
+        attr_list: *mut c_void,
+        attr_buf: *mut c_void,
+        attr_buf_size: usize,
+        options: libc::c_ulong,
     ) -> c_int;
 }
 
@@ -223,6 +246,10 @@ struct Hints {
     id: u64,
     /// `ATTR_CMNEXT_EXT_FLAGS`, when the listing asked for them.
     flags: Option<u64>,
+    /// `ATTR_CMNEXT_CLONE_REFCNT`, when the bulk listing returned it.
+    references: Option<u32>,
+    /// `ATTR_FILE_DATAALLOCSIZE`, when the bulk listing returned it.
+    data_bytes: Option<u64>,
 }
 
 /// What a listing asks about clones; see [`IDS`] and [`HINTS`].
@@ -231,10 +258,17 @@ pub enum Clones {
     Off,
     /// Clone groups only. A file's sharing flags then come from another
     /// member of its group met earlier in the scan, or from the file's own
-    /// metadata read, which most clones pay for anyway.
+    /// metadata read. Fastest when the clone cache is already warm.
     Ids,
-    /// Clone groups and every file's sharing flags.
+    /// Clone groups and every file's sharing flags (`ATTR_CMNEXT_EXT_FLAGS`),
+    /// without `REFCNT` or `DATAALLOCSIZE`. Avoids extra bulk attribute cost
+    /// on plain non-cloned directories.
     Flags,
+    /// Sharing flags plus `ATTR_CMNEXT_CLONE_REFCNT` and
+    /// `ATTR_FILE_DATAALLOCSIZE` in `getattrlistbulk`. Resolves full clones
+    /// with zero follow-up syscalls and seeds `clone_cache` for repeated
+    /// subtrees.
+    FlagsBulk,
 }
 
 impl Clones {
@@ -242,7 +276,7 @@ impl Clones {
         match self {
             Self::Off => 0,
             Self::Ids => IDS,
-            Self::Flags => HINTS,
+            Self::Flags | Self::FlagsBulk => HINTS,
         }
     }
 }
@@ -336,16 +370,33 @@ impl Entry {
     /// no two files of a group disagreed. A group the scan has not met yet
     /// is read from the file itself, in the read that measures its private
     /// size.
+    #[cfg(test)]
     pub fn clone_info(
         &self,
         dir: &Path,
         cache: &crate::clone_cache::Cache,
     ) -> Option<CloneInfo> {
-        let hints = self.hints?;
+        self.clone_info_at(None, dir, cache).0
+    }
+
+    /// Like [`Self::clone_info`], but issues any needed follow-up query via
+    /// `getattrlistat(dir_fd, name)` when the parent directory handle is still
+    /// open, skipping full-path VFS resolution from `/`.
+    ///
+    /// The returned boolean is `true` when a clone group was already present
+    /// in `cache` (a repeated copy rather than a first sighting).
+    pub(crate) fn clone_info_at(
+        &self,
+        dir_fd: Option<BorrowedFd<'_>>,
+        dir: &Path,
+        cache: &crate::clone_cache::Cache,
+    ) -> (Option<CloneInfo>, bool) {
+        let Some(hints) = self.hints else {
+            return (None, false);
+        };
         if self.kind != Kind::File {
-            return None;
+            return (None, false);
         }
-        // The path is joined only for a read: most clones never need one.
         resolve(
             hints,
             self.inode,
@@ -353,11 +404,27 @@ impl Entry {
             self.allocated,
             cache,
             || {
-                private_info(
-                    &self.path(dir),
+                private_info_at(
+                    dir_fd,
+                    self.file_name(),
+                    dir,
                     hints.device,
                     self.inode,
                     hints.id,
+                    hints.flags,
+                    true,
+                )
+            },
+            |references, data_bytes| {
+                private_size_only_at(
+                    dir_fd,
+                    self.file_name(),
+                    dir,
+                    hints.device,
+                    self.inode,
+                    hints.id,
+                    references,
+                    data_bytes,
                 )
             },
         )
@@ -397,26 +464,35 @@ impl Entry {
     }
 }
 
-/// A regular file's clone facts from what its listing said, `read`
-/// being the file's own metadata read: its private size, reference count
-/// and, when the read found the file the listing did, its sharing flags.
-/// [`Entry::clone_info`] calls it for regular files only, with the read
-/// by path; the tests stand in for the read.
+/// A regular file's clone facts from what its listing said.
+///
+/// `read_full` performs the complete per-file metadata query (returning flags
+/// when the file matched); `read_private` queries only `ATTR_CMNEXT_PRIVATESIZE`
+/// (plus identity verification) when `references` and `data_bytes` are already
+/// known from the bulk listing, avoiding redundant kernel `get_dstream_id_refcnt`
+/// B-tree lookups.
 fn resolve(
     hints: Hints,
     inode: u64,
     links: u64,
     allocated: u64,
     cache: &crate::clone_cache::Cache,
-    read: impl Fn() -> (CloneInfo, Option<u64>),
-) -> Option<CloneInfo> {
-    let Hints { device, id, flags } = hints;
+    read_full: impl Fn() -> (CloneInfo, Option<u64>),
+    read_private: impl Fn(u32, u64) -> CloneInfo,
+) -> (Option<CloneInfo>, bool) {
+    let Hints {
+        device,
+        id,
+        flags,
+        references,
+        data_bytes,
+    } = hints;
     let mut measured = None;
     let flags = match flags {
         Some(flags) => flags,
         None if cache.shares_all(device, id) => MAY_SHARE | FULL_SHARE,
         None => {
-            let (info, flags) = read();
+            let (info, flags) = read_full();
             measured = Some(info);
             // A file that could not be read again may be a clone: its
             // private size stays unknown, the side that never overstates
@@ -425,22 +501,64 @@ fn resolve(
         }
     };
     if flags & MAY_SHARE == 0 {
-        return None;
+        return (None, false);
     }
-    let measure = || measured.unwrap_or_else(|| read().0);
-    if flags & FULL_SHARE == 0 {
-        return Some(measure());
+    if flags & FULL_SHARE != 0 {
+        // When the bulk listing already delivered `EF_SHARES_ALL_BLOCKS`,
+        // `REFCNT >= 2`, and `DATAALLOCSIZE`, every block in the data fork is
+        // shared and zero follow-up syscalls are needed.
+        if measured.is_none()
+            && let (Some(references), Some(data_bytes)) =
+                (references, data_bytes)
+            && references >= 2
+        {
+            let info = CloneInfo {
+                device,
+                id,
+                references,
+                private_bytes: Some(0),
+                data_bytes,
+            };
+            let hit = cache.seed(device, id, inode, links, info);
+            return (Some(info), hit);
+        }
+        let mut missed = measured.is_some();
+        let measure = || {
+            missed = true;
+            measured.unwrap_or_else(|| read_full().0)
+        };
+        // A resource fork can differ even when the data fork is cloned. Reuse
+        // only when the listing agrees with the cached data allocation.
+        let info = cache.get(device, id, inode, links, allocated, measure);
+        return (Some(info), !missed);
     }
-    // A resource fork can differ even when the data fork is cloned. Reuse
-    // only when the listing agrees with the cached data allocation.
-    Some(cache.get(device, id, inode, links, allocated, measure))
+    // Partial/modified clone (`MAY_SHARE` set, `FULL_SHARE` unset).
+    if let Some(info) = measured {
+        return (Some(info), false);
+    }
+    if let (Some(references), Some(data_bytes)) = (references, data_bytes) {
+        if data_bytes == 0 {
+            return (
+                Some(CloneInfo {
+                    device,
+                    id,
+                    references,
+                    private_bytes: Some(0),
+                    data_bytes: 0,
+                }),
+                false,
+            );
+        }
+        return (Some(read_private(references, data_bytes)), false);
+    }
+    (Some(read_full().0), false)
 }
 
 /// A directory being listed; like `std::fs::ReadDir`, it leaves out `.`
 /// and `..`.
 #[derive(Debug)]
 pub struct ReadDir {
-    fd: OwnedFd,
+    fd: Option<OwnedFd>,
     /// `u64`s for alignment; the records themselves are 4-byte aligned.
     buffer: Option<Box<[u64]>>,
     /// Records in the buffer not yet handed out.
@@ -449,6 +567,10 @@ pub struct ReadDir {
     offset: usize,
     done: bool,
     clones: Clones,
+    /// Ask `getattrlistbulk` for `ATTR_CMNEXT_CLONE_REFCNT` and
+    /// `ATTR_FILE_DATAALLOCSIZE` alongside `Clones::Flags`. Disabled
+    /// automatically on kernels/filesystems that reject `REFCNT` in bulk.
+    bulk_refcnt: bool,
     listed_dirs: bool,
 }
 
@@ -458,15 +580,22 @@ pub struct ReadDir {
 static WITHOUT_FLAGS: std::sync::Mutex<Vec<PathBuf>> =
     std::sync::Mutex::new(Vec::new());
 
+/// Record a directory listed without sharing flags via `read_dir_from`, so
+/// tests that inspect `WITHOUT_FLAGS` see `openat`-opened listings too.
+#[cfg(test)]
+pub fn note_without_flags(dir: &Path) {
+    WITHOUT_FLAGS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(dir.to_path_buf());
+}
+
 /// List `dir`, with each entry's size, identity and age. A link at `dir`
 /// itself is followed, as `std::fs::read_dir` follows it.
 pub fn read_dir(dir: &Path, clones: Clones) -> io::Result<ReadDir> {
     #[cfg(test)]
     if clones == Clones::Ids {
-        WITHOUT_FLAGS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(dir.to_path_buf());
+        note_without_flags(dir);
     }
     let fd = crate::scan::open_directory(dir)?;
     Ok(read_dir_from(fd, clones))
@@ -480,12 +609,13 @@ pub fn read_dir_from(fd: OwnedFd, clones: Clones) -> ReadDir {
         .with_borrow_mut(Option::take)
         .unwrap_or_else(|| vec![0; BUFFER_BYTES / 8].into_boxed_slice());
     ReadDir {
-        fd,
+        fd: Some(fd),
         buffer: Some(buffer),
         remaining: 0,
         offset: 0,
         done: false,
         clones,
+        bulk_refcnt: clones == Clones::FlagsBulk,
         listed_dirs: false,
     }
 }
@@ -543,17 +673,39 @@ impl ReadDir {
         self.listed_dirs = true;
     }
 
+    /// Borrow the open directory descriptor for relative `getattrlistat` calls.
+    pub(crate) fn dir_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_ref().expect("held until into_fd").as_fd()
+    }
+
+    /// Return the open directory descriptor for relative `openat` descent into
+    /// subdirectories, recycling the listing buffer back into thread-local storage.
+    pub(crate) fn into_fd(mut self) -> OwnedFd {
+        if let Some(buffer) = self.buffer.take() {
+            SPARE.with_borrow_mut(|spare| *spare = Some(buffer));
+        }
+        self.fd.take().expect("held until into_fd")
+    }
+
     /// Ask the kernel for the next buffer of records; how many it wrote.
     fn fill(&mut self) -> io::Result<u32> {
+        let fd = self.fd.as_ref().expect("held until into_fd").as_raw_fd();
         let buffer = self.buffer.as_mut().expect("held until drop");
+        let with_refcnt = self.clones == Clones::FlagsBulk && self.bulk_refcnt;
         let mut request = AttrList {
             bitmapcount: ATTR_BIT_MAP_COUNT,
             reserved: 0,
             commonattr: COMMON_ATTRIBUTES,
             volattr: 0,
             dirattr: 0,
-            fileattr: FILE_ATTRIBUTES,
-            forkattr: self.clones.attributes(),
+            fileattr: FILE_ATTRIBUTES
+                | if with_refcnt {
+                    ATTR_FILE_DATAALLOCSIZE
+                } else {
+                    0
+                },
+            forkattr: self.clones.attributes()
+                | if with_refcnt { REFCNT } else { 0 },
         };
         loop {
             // SAFETY: the descriptor is an open directory owned by `self`;
@@ -562,7 +714,7 @@ impl ReadDir {
             // that many bytes and not otherwise borrowed during the call.
             let count = unsafe {
                 getattrlistbulk(
-                    self.fd.as_raw_fd(),
+                    fd,
                     &raw mut request,
                     buffer.as_mut_ptr().cast(),
                     BUFFER_BYTES,
@@ -579,15 +731,22 @@ impl ReadDir {
             let error = io::Error::last_os_error();
             // Optional clone hints must not disable ordinary enumeration on
             // volumes or kernels that reject extended attributes.
-            if self.clones != Clones::Off
-                && matches!(
-                    error.raw_os_error(),
-                    Some(libc::EINVAL | libc::ENOTSUP)
-                )
-            {
-                self.clones = Clones::Off;
-                request.forkattr = 0;
-                continue;
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOTSUP)
+            ) {
+                if self.clones == Clones::FlagsBulk && self.bulk_refcnt {
+                    self.bulk_refcnt = false;
+                    request.fileattr = FILE_ATTRIBUTES;
+                    request.forkattr = self.clones.attributes();
+                    continue;
+                }
+                if self.clones != Clones::Off {
+                    self.clones = Clones::Off;
+                    request.fileattr = FILE_ATTRIBUTES;
+                    request.forkattr = 0;
+                    continue;
+                }
             }
             if error.kind() != io::ErrorKind::Interrupted {
                 return Err(error);
@@ -648,8 +807,8 @@ impl ReadDir {
     /// An entry the file system described only in part, read the ordinary
     /// way, relative to the directory already open.
     fn stat(&self, name: &[u8]) -> io::Result<Entry> {
-        let stat =
-            rustix::fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
+        let fd = self.fd.as_ref().expect("held until into_fd");
+        let stat = rustix::fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW)?;
         Ok(Entry::from_stat(name, &stat))
     }
 }
@@ -766,6 +925,11 @@ impl<'a> Cursor<'a> {
         } else {
             return Ok(None);
         };
+        let data_bytes = if file & ATTR_FILE_DATAALLOCSIZE != 0 {
+            Some(self.u64()?)
+        } else {
+            None
+        };
         let real_device = if extended & REAL_DEVICE != 0 {
             u64::from(self.u32()?)
         } else {
@@ -781,6 +945,11 @@ impl<'a> Cursor<'a> {
         } else {
             None
         };
+        let clone_references = if extended & REFCNT != 0 {
+            Some(self.u32()?)
+        } else {
+            None
+        };
         // Flags that were asked for and not given mean no clone facts, as
         // they always have; flags not asked for come from the group.
         let hints = clone_id
@@ -789,6 +958,8 @@ impl<'a> Cursor<'a> {
                 device: real_device,
                 id,
                 flags: clone_flags,
+                references: clone_references,
+                data_bytes,
             });
         let (name, exact) = Entry::named(name);
         Ok(Some(Entry {
@@ -815,11 +986,14 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn default_walk_budget_keeps_performance_cores_and_explicit_pools() {
-        assert_eq!(walk_threads_for(12, 8, 4), 10);
-        assert_eq!(walk_threads_for(18, 12, 6), 15);
-        assert_eq!(walk_threads_for(10, 8, 2), 9);
-        assert_eq!(walk_threads_for(8, 8, 0), 8);
+    fn default_walk_budget_caps_apfs_contention_and_keeps_explicit_pools() {
+        assert_eq!(walk_threads_for(12, 8, 4), 6);
+        assert_eq!(walk_threads_for(18, 12, 6), 6);
+        assert_eq!(walk_threads_for(18, 6, 12), 6);
+        assert_eq!(walk_threads_for(10, 8, 2), 6);
+        assert_eq!(walk_threads_for(8, 4, 4), 6);
+        assert_eq!(walk_threads_for(4, 2, 2), 3);
+        assert_eq!(walk_threads_for(4, 4, 0), 4);
         assert_eq!(walk_threads_for(12, 0, 0), 12);
         // A smaller caller pool is already a deliberate concurrency budget.
         for threads in 1..12 {
@@ -832,8 +1006,11 @@ mod tests {
                     let budget =
                         walk_threads_for(threads, performance, efficiency);
                     assert!((1..=threads).contains(&budget));
-                    if performance + efficiency == threads {
-                        assert!(budget >= performance);
+                    if performance + efficiency == threads && performance > 0 {
+                        assert!(budget <= MACOS_WALK_THREAD_CAP);
+                        assert!(
+                            budget >= performance.min(MACOS_WALK_THREAD_CAP)
+                        );
                     }
                 }
             }
@@ -1017,26 +1194,149 @@ const fn clone_attrs(common: u32, file: u32, extended: u32) -> libc::attrlist {
     }
 }
 
-/// A clone's private size and reference count, read again by path, and
-/// its sharing flags when the read found the file the listing did.
+/// Convert `bytes` to a NUL-terminated C string on the stack when it fits
+/// (all APFS filenames are <= 255 bytes), falling back to `CString` for long
+/// full paths.
+fn with_c_bytes<R>(
+    bytes: &[u8],
+    f: impl FnOnce(*const libc::c_char) -> R,
+) -> Option<R> {
+    if bytes.contains(&0) {
+        return None;
+    }
+    if bytes.len() < 256 {
+        let mut stack = [0_u8; 256];
+        stack[..bytes.len()].copy_from_slice(bytes);
+        return Some(f(stack.as_ptr().cast()));
+    }
+    let heap = CString::new(bytes).ok()?;
+    Some(f(heap.as_ptr()))
+}
+
+/// Issue `getattrlistat(dir_fd, name, ...)` when the parent directory is open,
+/// otherwise `getattrlist(dir/name, ...)`.
+fn call_getattrlist(
+    dir_fd: Option<BorrowedFd<'_>>,
+    name: &OsStr,
+    dir: &Path,
+    request: &mut libc::attrlist,
+    buffer: &mut [u8],
+) -> Option<c_int> {
+    let options =
+        EXTENDED | libc::FSOPT_NOFOLLOW | libc::FSOPT_PACK_INVAL_ATTRS;
+    if let Some(fd) = dir_fd {
+        with_c_bytes(name.as_bytes(), |c_name| {
+            // SAFETY: `fd` is an open directory descriptor, `c_name` is
+            // NUL-terminated, `request` is initialized, and `buffer` is
+            // writable for `buffer.len()` bytes. `FSOPT_NOFOLLOW` never asks a
+            // symlink target for data.
+            unsafe {
+                getattrlistat(
+                    fd.as_raw_fd(),
+                    c_name,
+                    (&raw mut *request).cast(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    libc::c_ulong::from(options),
+                )
+            }
+        })
+    } else {
+        let full = dir.join(name);
+        with_c_bytes(full.as_os_str().as_bytes(), |c_path| {
+            // SAFETY: valid NUL-terminated path, initialized ABI request and
+            // writable buffer. NOFOLLOW never asks a symlink target for data.
+            unsafe {
+                libc::getattrlist(
+                    c_path,
+                    (&raw mut *request).cast(),
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len(),
+                    options,
+                )
+            }
+        })
+    }
+}
+
+/// A clone's private size and reference count, read via `getattrlistat` when
+/// `dir_fd` is open (else by full path), and its sharing flags when the read
+/// found the file the listing did.
+///
+/// When `known_flags` is `None` (`Clones::Ids`) or has `FULL_SHARE` set, probe
+/// without `ATTR_CMNEXT_PRIVATESIZE` first — even when `id == inode` (which is
+/// true for every original cloned file and every uncloned file). Plain files
+/// (`MAY_SHARE == 0`) and confirmed full clones (`FULL_SHARE` + `refcnt >= 2`)
+/// then skip APFS's expensive `fs_count_freeable_blocks_in_dstream` extent walk.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal syscall wrapper passing verified bulk-listing fields"
+)]
+fn private_info_at(
+    dir_fd: Option<BorrowedFd<'_>>,
+    name: &OsStr,
+    dir: &Path,
+    device: u64,
+    inode: u64,
+    id: u64,
+    known_flags: Option<u64>,
+    skip_plain: bool,
+) -> (CloneInfo, Option<u64>) {
+    let skip_probe =
+        known_flags.is_some_and(|f| f & MAY_SHARE != 0 && f & FULL_SHARE == 0);
+    if !skip_probe {
+        let sampled =
+            clone_metadata_at(dir_fd, name, dir, device, inode, id, false);
+        if sampled.0.private_bytes.is_some() {
+            return sampled;
+        }
+        // A file that vanished or changed identity (`flags == None`) stops.
+        let Some(flags) = sampled.1 else {
+            return sampled;
+        };
+        // In `resolve`, a file with `MAY_SHARE == 0` is discarded immediately
+        // and never needs an extent walk (`fs_count_freeable_blocks_in_dstream`).
+        if skip_plain && flags & MAY_SHARE == 0 {
+            return sampled;
+        }
+        // Partial clone whose `references` and `data_bytes` we just fetched:
+        // zero allocated data blocks cannot have positive private bytes, and
+        // non-zero ones only need `ATTR_CMNEXT_PRIVATESIZE` (not a second
+        // `get_dstream_id_refcnt` lookup).
+        if flags & FULL_SHARE == 0 && sampled.0.references > 0 {
+            if sampled.0.data_bytes == 0 {
+                let mut info = sampled.0;
+                info.private_bytes = Some(0);
+                return (info, Some(flags));
+            }
+            let info = private_size_only_at(
+                dir_fd,
+                name,
+                dir,
+                sampled.0.device,
+                inode,
+                id,
+                sampled.0.references,
+                sampled.0.data_bytes,
+            );
+            return (info, Some(flags));
+        }
+    }
+    clone_metadata_at(dir_fd, name, dir, device, inode, id, true)
+}
+
+/// Path-based entry point retained for followed symlinks and unit tests.
 fn private_info(
     path: &Path,
     device: u64,
     inode: u64,
     id: u64,
 ) -> (CloneInfo, Option<u64>) {
-    // A different data-stream ID predicts a full clone in APFS listings,
-    // but is never evidence of sharing by itself:
-    // confirm the flags and reference count in one metadata read. Asking
-    // for private size too makes APFS walk the stream's extents even when
-    // it has just established that every block is shared.
-    if id != inode {
-        let sampled = clone_metadata(path, device, inode, id, false);
-        if sampled.0.private_bytes.is_some() {
-            return sampled;
-        }
-    }
-    clone_metadata(path, device, inode, id, true)
+    let (dir, name) = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => (parent, name),
+        _ => (Path::new(""), path.as_os_str()),
+    };
+    private_info_at(None, name, dir, device, inode, id, None, false)
 }
 
 #[cfg(test)]
@@ -1046,8 +1346,109 @@ thread_local! {
     };
 }
 
-fn clone_metadata(
-    path: &Path,
+/// Minimal per-file query for partial/modified clones whose `references` and
+/// `data_bytes` were already returned by `getattrlistbulk` (or a probe).
+///
+/// Omits `ATTR_CMNEXT_EXT_FLAGS`, `ATTR_CMNEXT_CLONE_REFCNT` and
+/// `ATTR_FILE_DATAALLOCSIZE` so APFS skips `get_clone_info` and
+/// `get_dstream_id_refcnt`, while still re-checking `(inode, real_device, id)`
+/// against concurrent replacement.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal syscall wrapper passing verified bulk-listing fields"
+)]
+fn private_size_only_at(
+    dir_fd: Option<BorrowedFd<'_>>,
+    name: &OsStr,
+    dir: &Path,
+    device: u64,
+    inode: u64,
+    id: u64,
+    references: u32,
+    data_bytes: u64,
+) -> CloneInfo {
+    #[cfg(test)]
+    PRIVATE_READS.with(|reads| reads.set(reads.get() + 1));
+    let fallback = CloneInfo {
+        device,
+        id,
+        ..CloneInfo::default()
+    };
+    let mut request = clone_attrs(
+        libc::ATTR_CMN_FILEID,
+        0,
+        IDS | libc::ATTR_CMNEXT_PRIVATESIZE,
+    );
+    let mut buffer = [0_u8; 64];
+    let Some(0) =
+        call_getattrlist(dir_fd, name, dir, &mut request, &mut buffer)
+    else {
+        return fallback;
+    };
+    decode_private_size_only(&buffer, device, inode, id, references, data_bytes)
+}
+
+fn decode_private_size_only(
+    buffer: &[u8],
+    device: u64,
+    inode: u64,
+    id: u64,
+    references: u32,
+    data_bytes: u64,
+) -> CloneInfo {
+    let fallback = CloneInfo {
+        device,
+        id,
+        ..CloneInfo::default()
+    };
+    let Some(length) = clone_read_u32(buffer, 0) else {
+        return fallback;
+    };
+    let Some(buffer) = buffer.get(..length as usize) else {
+        return fallback;
+    };
+    let common = clone_read_u32(buffer, 4).unwrap_or(0);
+    let extended = clone_read_u32(buffer, 20).unwrap_or(0);
+    if common & libc::ATTR_CMN_FILEID == 0
+        || clone_read_u64(buffer, 24) != Some(inode)
+    {
+        return fallback;
+    }
+    // Extended attribute order with PACK_INVAL_ATTRS:
+    //   [32..40] ATTR_CMNEXT_PRIVATESIZE (0x0008)
+    //   [40..44] ATTR_CMNEXT_REALDEVID   (0x0040)
+    //   [44..52] ATTR_CMNEXT_CLONEID     (0x0100)
+    let real_device = if extended & REAL_DEVICE != 0 {
+        u64::from(clone_read_u32(buffer, 40).unwrap_or(0))
+    } else {
+        0
+    };
+    if device != 0 && device != real_device {
+        return fallback;
+    }
+    if extended & libc::ATTR_CMNEXT_CLONEID == 0
+        || clone_read_u64(buffer, 44) != Some(id)
+    {
+        return fallback;
+    }
+    let private_bytes = if extended & libc::ATTR_CMNEXT_PRIVATESIZE != 0 {
+        clone_read_u64(buffer, 32)
+    } else {
+        None
+    };
+    CloneInfo {
+        device: real_device,
+        id,
+        references,
+        private_bytes,
+        data_bytes,
+    }
+}
+
+fn clone_metadata_at(
+    dir_fd: Option<BorrowedFd<'_>>,
+    name: &OsStr,
+    dir: &Path,
     device: u64,
     inode: u64,
     id: u64,
@@ -1061,9 +1462,6 @@ fn clone_metadata(
         device,
         id,
         ..CloneInfo::default()
-    };
-    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
-        return (info, None);
     };
     // Re-read identity alongside private size: a replacement between the
     // listing/stat and this call must not receive the old file's estimate.
@@ -1080,16 +1478,10 @@ fn clone_metadata(
     );
     let mut buffer = [0_u8; 96];
     loop {
-        // SAFETY: valid NUL-terminated path, initialized ABI request and
-        // writable buffer. NOFOLLOW never asks a symlink target for data.
-        let result = unsafe {
-            libc::getattrlist(
-                path.as_ptr(),
-                (&raw mut request).cast(),
-                buffer.as_mut_ptr().cast(),
-                buffer.len(),
-                EXTENDED | libc::FSOPT_NOFOLLOW | libc::FSOPT_PACK_INVAL_ATTRS,
-            )
+        let Some(result) =
+            call_getattrlist(dir_fd, name, dir, &mut request, &mut buffer)
+        else {
+            return (info, None);
         };
         if result == 0 {
             break;
@@ -1103,6 +1495,21 @@ fn clone_metadata(
         return (info, None);
     }
     decode_clone_metadata(&buffer, device, inode, id, private)
+}
+
+#[cfg(test)]
+fn clone_metadata(
+    path: &Path,
+    device: u64,
+    inode: u64,
+    id: u64,
+    private: bool,
+) -> (CloneInfo, Option<u64>) {
+    let (dir, name) = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => (parent, name),
+        _ => (Path::new(""), path.as_os_str()),
+    };
+    clone_metadata_at(None, name, dir, device, inode, id, private)
 }
 
 fn decode_clone_metadata(
@@ -1304,6 +1711,164 @@ mod clone_tests {
         }
         for length in 0..record.len() {
             assert_eq!(decode(&record[..length]).0.private_bytes, None);
+        }
+    }
+
+    #[test]
+    fn private_size_only_decoder_requires_returned_facts_and_matching_identity()
+    {
+        let mut record = [0_u8; 52];
+        record[..4].copy_from_slice(&52_u32.to_ne_bytes());
+        record[4..8].copy_from_slice(&libc::ATTR_CMN_FILEID.to_ne_bytes());
+        let extended = libc::ATTR_CMNEXT_PRIVATESIZE
+            | REAL_DEVICE
+            | libc::ATTR_CMNEXT_CLONEID;
+        record[20..24].copy_from_slice(&extended.to_ne_bytes());
+        record[24..32].copy_from_slice(&11_u64.to_ne_bytes());
+        record[32..40].copy_from_slice(&8192_u64.to_ne_bytes());
+        record[40..44].copy_from_slice(&7_u32.to_ne_bytes());
+        record[44..52].copy_from_slice(&10_u64.to_ne_bytes());
+
+        let decode =
+            |buf: &[u8]| decode_private_size_only(buf, 7, 11, 10, 3, 16_384);
+        assert_eq!(
+            decode(&record),
+            CloneInfo {
+                device: 7,
+                id: 10,
+                references: 3,
+                private_bytes: Some(8192),
+                data_bytes: 16_384,
+            }
+        );
+        for (at, mask) in [
+            (4, libc::ATTR_CMN_FILEID),
+            (20, libc::ATTR_CMNEXT_PRIVATESIZE),
+            (20, REAL_DEVICE),
+            (20, libc::ATTR_CMNEXT_CLONEID),
+        ] {
+            let mut missing = record;
+            let bits = clone_read_u32(&missing, at).expect("bitmap") & !mask;
+            missing[at..at + 4].copy_from_slice(&bits.to_ne_bytes());
+            assert_eq!(decode(&missing).private_bytes, None);
+        }
+        for at in [24, 40, 44] {
+            let mut changed = record;
+            changed[at..at + 4].copy_from_slice(&0_u32.to_ne_bytes());
+            assert_eq!(decode(&changed).private_bytes, None);
+        }
+        for length in 0..record.len() {
+            assert_eq!(decode(&record[..length]).private_bytes, None);
+        }
+    }
+
+    #[test]
+    fn bulk_full_clones_and_ids_mode_avoid_private_extent_walks() {
+        let temp = fixture();
+        let root = temp.path();
+        fs::write(root.join("plain"), vec![0x22; 64 * 1024]).expect("plain");
+        assert!(
+            Command::new("cp")
+                .arg("-c")
+                .arg(root.join("original"))
+                .arg(root.join("partial"))
+                .status()
+                .expect("cp -c")
+                .success()
+        );
+        let mut partial = fs::OpenOptions::new()
+            .write(true)
+            .open(root.join("partial"))
+            .expect("open partial");
+        partial.seek(SeekFrom::Start(0)).expect("seek");
+        partial.write_all(&[0x77; 4096]).expect("write");
+        partial.sync_all().expect("sync");
+
+        // Clones::FlagsBulk: full clones (both original id == inode and copy
+        // id != inode) and plain files must do zero private-size queries; only
+        // the modified partial clone queries ATTR_CMNEXT_PRIVATESIZE.
+        let cache = crate::clone_cache::Cache::default();
+        let mut listing =
+            read_dir(root, Clones::FlagsBulk).expect("flags-bulk listing");
+        while let Some(entry) = listing.next() {
+            let entry = entry.expect("entry");
+            let hints = entry.hints.expect("hints");
+            let path = entry.path(root);
+            let oracle = clone_metadata(
+                &path,
+                hints.device,
+                entry.inode,
+                hints.id,
+                true,
+            );
+            PRIVATE_READS.with(|reads| reads.set(0));
+            let (actual, _) =
+                entry.clone_info_at(Some(listing.dir_fd()), root, &cache);
+            let reads = PRIVATE_READS.with(std::cell::Cell::get);
+            match entry.name() {
+                "plain" => {
+                    assert_eq!(actual, None);
+                    assert_eq!(reads, 0, "plain file must not read private");
+                }
+                "original" | "clone" => {
+                    assert_eq!(actual, Some(oracle.0));
+                    assert_eq!(
+                        reads,
+                        0,
+                        "full clone {} must not read private",
+                        entry.name()
+                    );
+                }
+                "partial" => {
+                    assert_eq!(actual, Some(oracle.0));
+                    assert_eq!(reads, 1, "partial clone reads private once");
+                }
+                other => panic!("unexpected entry {other}"),
+            }
+        }
+
+        // Clones::Ids (cold cache): plain files and full clones (including
+        // original where id == inode) must still do zero private-size walks.
+        let cold_cache = crate::clone_cache::Cache::default();
+        let mut listing = read_dir(root, Clones::Ids).expect("ids listing");
+        while let Some(entry) = listing.next() {
+            let entry = entry.expect("entry");
+            let hints = entry.hints.expect("hints");
+            let path = entry.path(root);
+            let oracle = clone_metadata(
+                &path,
+                hints.device,
+                entry.inode,
+                hints.id,
+                true,
+            );
+            PRIVATE_READS.with(|reads| reads.set(0));
+            let (actual, _) =
+                entry.clone_info_at(Some(listing.dir_fd()), root, &cold_cache);
+            let reads = PRIVATE_READS.with(std::cell::Cell::get);
+            match entry.name() {
+                "plain" => {
+                    assert_eq!(actual, None);
+                    assert_eq!(
+                        reads, 0,
+                        "Ids mode plain file must not read private"
+                    );
+                }
+                "original" | "clone" => {
+                    assert_eq!(actual, Some(oracle.0));
+                    assert_eq!(
+                        reads,
+                        0,
+                        "Ids mode full clone {} must not read private",
+                        entry.name()
+                    );
+                }
+                "partial" => {
+                    assert_eq!(actual, Some(oracle.0));
+                    assert_eq!(reads, 1);
+                }
+                other => panic!("unexpected entry {other}"),
+            }
         }
     }
 
@@ -1868,8 +2433,10 @@ mod resolve_tests {
                     device: file.device,
                     id: file.id,
                     flags: flags.then_some(file.flags),
+                    references: None,
+                    data_bytes: None,
                 };
-                let found = resolve(
+                let (found, _) = resolve(
                     hints,
                     file.inode,
                     file.links,
@@ -1878,6 +2445,10 @@ mod resolve_tests {
                     || {
                         reads.set(reads.get() + 1);
                         file.read
+                    },
+                    |_, _| {
+                        reads.set(reads.get() + 1);
+                        file.read.0
                     },
                 );
                 if file.flags & MAY_SHARE == 0 {
