@@ -31,14 +31,14 @@ use std::time::Duration;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable as _, Font, FontWeight, HighlightStyle, Hsla,
-    IndentAdjustment, InteractiveElement as _, IntoElement, KeyDownEvent,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase,
+    Entity, FocusHandle, Focusable as _, Font, FontWeight, HighlightStyle,
+    Hsla, IndentAdjustment, InteractiveElement as _, IntoElement, KeyDownEvent,
     LineFragment, ListAlignment, ListOffset, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems, Render,
     ScrollWheelEvent, SharedString, StatefulInteractiveElement as _,
-    Styled as _, StyledText, TextLayout, Window, WindowHandle, deferred, div,
-    list, px,
+    Styled as _, StyledText, TextLayout, Window, WindowHandle, canvas,
+    deferred, div, list, px,
 };
 use gpui_omarchy::{
     ActiveTheme as _, ButtonVariant, IconName, Theme, button, icon,
@@ -60,6 +60,9 @@ use crate::ui::{icon as icon_size, size, space, text};
 const POLL_EVERY: Duration = Duration::from_millis(500);
 /// How long a status note ("Copied 3 lines") stays.
 const NOTE_FOR: Duration = Duration::from_secs(3);
+/// How often a drag held past the lines' top or bottom scrolls them: once
+/// a frame at 60 Hz.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(16);
 /// Rows kept above a line the window scrolls to (a match, the line Esc
 /// returns to), so what led to it shows.
 const REVEAL_ABOVE: usize = 2;
@@ -226,6 +229,11 @@ pub struct LogsWindow {
     /// What the next frame scrolls to, once the list has the new rows.
     pending_reveal: Reveal,
     strip_drag: bool,
+    /// Pixels a tick scrolls while a drag is held past the lines' top
+    /// (negative) or bottom; `None` while the pointer is within them.
+    autoscroll: Option<f32>,
+    /// The autoscroll timer is running.
+    autoscrolling: bool,
 }
 
 impl Drags for LogsWindow {
@@ -299,6 +307,8 @@ impl LogsWindow {
             note_generation: 0,
             pending_reveal: Reveal::None,
             strip_drag: false,
+            autoscroll: None,
+            autoscrolling: false,
         };
         this.reload(window);
         this
@@ -674,10 +684,9 @@ impl LogsWindow {
     }
 
     /// The shown lines inside the selection, as indexes into the view.
-    fn selected_indexes(&self) -> Vec<usize> {
-        self.selected().map_or_else(Vec::new, |(low, high)| {
-            self.view.shown_between(low, high)
-        })
+    fn selected_indexes(&self) -> &[usize] {
+        self.selected()
+            .map_or(&[], |(low, high)| self.view.shown_between(low, high))
     }
 
     /// Selects line `number` from the keys; with Shift it extends the
@@ -768,9 +777,121 @@ impl LogsWindow {
         }
     }
 
-    /// The button came up: whatever was being dragged stays selected.
+    /// The button came up: whatever was being dragged stays selected, and
+    /// the list stops scrolling under it.
     pub const fn release_drag(&mut self) {
         self.select.release();
+        self.autoscroll = None;
+    }
+
+    /// The pointer moved anywhere, in the window or out of it, with
+    /// `pressed` held. A drag held past the lines' top or bottom scrolls
+    /// them, faster the farther past; back within them, it stops.
+    fn pointer_moved(
+        &mut self,
+        y: Pixels,
+        pressed: Option<MouseButton>,
+        cx: &Context<'_, Self>,
+    ) {
+        // The button up, even where no row saw it come up (off the
+        // window): whatever was dragged is let go.
+        if pressed != Some(MouseButton::Left) {
+            self.release_drag();
+            return;
+        }
+        if self.select.drag == Drag::Idle {
+            self.autoscroll = None;
+            return;
+        }
+        let viewport = self.list.viewport_bounds();
+        self.autoscroll = autoscroll_step(
+            y.as_f32(),
+            viewport.top().as_f32(),
+            viewport.bottom().as_f32(),
+        );
+        if self.autoscroll.is_some() && !self.autoscrolling {
+            self.autoscrolling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_EVERY).await;
+                    let more =
+                        this.update(cx, Self::autoscroll_tick).unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// One autoscroll step: the lines move, and the drag reaches the line
+    /// now at the edge it is held past. Returns whether to go on.
+    fn autoscroll_tick(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let Some(step) =
+            self.autoscroll.filter(|_| self.select.drag != Drag::Idle)
+        else {
+            self.autoscroll = None;
+            self.autoscrolling = false;
+            return false;
+        };
+        let at = |list: &ListState| {
+            let top = list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        };
+        let before = at(&self.list);
+        self.list.scroll_by(px(step));
+        let moved = at(&self.list) != before;
+        // Scrolling up leaves the end: following stops, or the next line
+        // would pull the list back down under the pointer. A drag down a
+        // list that is following stays at its end.
+        if moved && step < 0.0 {
+            self.live = false;
+        }
+        self.drag_to_edge(step > 0.0);
+        cx.notify();
+        true
+    }
+
+    /// The held drag reaches the line at the lines' bottom edge (`down`)
+    /// or top: its start for text above, its end below.
+    fn drag_to_edge(&mut self, down: bool) {
+        let top = self.list.logical_scroll_top().item_ix;
+        let row = if down {
+            let bottom = self.list.viewport_bounds().bottom();
+            // The last row that starts above the bottom edge, as far as
+            // rows are measured.
+            (top..self.list.item_count())
+                .take_while(|&ix| {
+                    self.list
+                        .bounds_for_item(ix)
+                        .is_some_and(|bounds| bounds.top() < bottom)
+                })
+                .last()
+                .unwrap_or(top)
+        } else {
+            top
+        };
+        // A gap or the mark at the edge: the nearest line inside.
+        let Some(number) = self.view.line_near_row(row, !down) else {
+            return;
+        };
+        match self.select.drag {
+            Drag::Idle => {}
+            Drag::Lines => {
+                self.select.drag_line(number, self.view.newest());
+            }
+            Drag::Text => {
+                let offset = if down {
+                    self.line_text(number).map_or(0, |raw| raw.len())
+                } else {
+                    0
+                };
+                let picked =
+                    self.select.drag_text(TextPoint { number, offset });
+                self.pause_for_text(picked);
+            }
+        }
     }
 
     /// Text being picked stops the tail, so new lines cannot scroll it
@@ -804,7 +925,7 @@ impl LogsWindow {
     /// lines, as a browser's copy of nothing drawn would.
     pub fn copy_selection(&mut self, cx: &mut Context<'_, Self>) {
         match self.select.copy_source() {
-            CopySource::Text(text) if self.view.text_chars(&text) > 0 => {
+            CopySource::Text(text) if self.view.text_shows(&text) => {
                 self.copy_text(&text, cx);
             }
             CopySource::Text(_) | CopySource::Lines(..)
@@ -822,7 +943,7 @@ impl LogsWindow {
     fn picked(&self) -> Option<TextSelection> {
         self.select
             .active_text()
-            .filter(|text| self.view.text_chars(text) > 0)
+            .filter(|text| self.view.text_shows(text))
     }
 
     /// The picked text on the clipboard, as it is highlighted.
@@ -844,7 +965,8 @@ impl LogsWindow {
     /// The selected lines on the clipboard, after the diagnostics report
     /// when asked: what a bug report wants. Neither holds a scanned path.
     fn copy_lines(&mut self, cx: &mut Context<'_, Self>) {
-        let indexes = self.selected_indexes();
+        // Owned: the note below needs the window back.
+        let indexes = self.selected_indexes().to_vec();
         if indexes.is_empty() {
             return;
         }
@@ -1653,6 +1775,32 @@ impl LogsWindow {
                     }
                 })),
             )
+            // Every move of the pointer, over the window or past it, while
+            // a drag is held: past the lines' top or bottom, they scroll.
+            .child({
+                let this = cx.weak_entity();
+                canvas(
+                    |_, _, _| {},
+                    move |_, (), window, _| {
+                        window.on_mouse_event(
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    this.pointer_moved(
+                                        event.position.y,
+                                        event.pressed_button,
+                                        cx,
+                                    );
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .size_full()
+            })
             .when(!self.live && self.new_lines > 0, |frame| {
                 frame.child(self.pill(theme, cx))
             })
@@ -2079,7 +2227,7 @@ impl LogsWindow {
                 }),
             )
         } else {
-            let label = match indexes.as_slice() {
+            let label = match indexes {
                 [] => "No shown lines selected".to_owned(),
                 many if since_mark => format!(
                     "{} {} since mark",
@@ -2488,6 +2636,24 @@ fn hit(
     })
 }
 
+/// Pixels an autoscroll tick moves for a pointer at `y` held past a list
+/// spanning `top` to `bottom`: negative above, positive below, `None`
+/// within. Half the distance past the edge, so a pointer just past it
+/// creeps (2 px, a tenth of a row, a tick) and one far past it moves about
+/// two rows a tick (48 px).
+fn autoscroll_step(y: f32, top: f32, bottom: f32) -> Option<f32> {
+    const SLOWEST: f32 = 2.0;
+    const FASTEST: f32 = 48.0;
+    let past = if y < top {
+        y - top
+    } else if y > bottom {
+        y - bottom
+    } else {
+        return None;
+    };
+    Some((past / 2.0).abs().clamp(SLOWEST, FASTEST).copysign(past))
+}
+
 /// The fill behind picked text: stronger than a selected line's, so text
 /// picked in one still shows.
 fn text_selection_fill(theme: &Theme) -> Hsla {
@@ -2691,6 +2857,45 @@ mod tests {
         // Only the first style reaches the row, moved to its start.
         assert_eq!(clipped.len(), 1);
         assert_eq!(clipped[0].0, 0..3);
+    }
+
+    #[test]
+    fn a_drag_past_an_edge_scrolls_faster_the_farther_past() {
+        assert_eq!(autoscroll_step(150.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(100.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(400.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(401.0, 100.0, 400.0), Some(2.0));
+        assert_eq!(autoscroll_step(99.0, 100.0, 400.0), Some(-2.0));
+        assert_eq!(autoscroll_step(440.0, 100.0, 400.0), Some(20.0));
+        assert_eq!(autoscroll_step(2000.0, 100.0, 400.0), Some(48.0));
+        assert_eq!(autoscroll_step(-900.0, 100.0, 400.0), Some(-48.0));
+    }
+
+    proptest::proptest! {
+        /// Past the top the step is negative, past the bottom positive,
+        /// within neither; it never shrinks as the pointer goes farther,
+        /// and stays between a creep and two rows.
+        #[test]
+        fn the_autoscroll_step_follows_the_pointer(
+            top in -500.0_f32..500.0,
+            height in 0.0_f32..2000.0,
+            y in -3000.0_f32..3000.0,
+            further in 0.0_f32..500.0,
+        ) {
+            let bottom = top + height;
+            let step = autoscroll_step(y, top, bottom);
+            if (top..=bottom).contains(&y) {
+                proptest::prop_assert_eq!(step, None);
+                return Ok(());
+            }
+            let step = step.expect("past an edge");
+            proptest::prop_assert_eq!(step < 0.0, y < top);
+            proptest::prop_assert!((2.0..=48.0).contains(&step.abs()));
+            let farther = if y < top { y - further } else { y + further };
+            let next = autoscroll_step(farther, top, bottom)
+                .expect("still past");
+            proptest::prop_assert!(next.abs() >= step.abs());
+        }
     }
 
     proptest::proptest! {

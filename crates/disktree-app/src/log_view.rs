@@ -552,6 +552,23 @@ impl LogView {
         }
     }
 
+    /// The line at row `row` or, when that row is a gap or the mark, the
+    /// nearest line row from it toward later rows (`later`) or earlier
+    /// ones: the line a drag reaches when the list scrolls under a pointer
+    /// held past an edge. `None` when no line row lies that way.
+    pub fn line_near_row(&self, row: usize, later: bool) -> Option<usize> {
+        let number = |row: &Row| match row {
+            Row::Line { index, .. } => Some(self.first_number + index),
+            Row::Gap { .. } | Row::Mark => None,
+        };
+        let row = row.min(self.rows.len().checked_sub(1)?);
+        if later {
+            self.rows[row..].iter().find_map(number)
+        } else {
+            self.rows[..=row].iter().rev().find_map(number)
+        }
+    }
+
     /// The row that shows line `number`, when one does.
     pub fn row_of(&self, number: usize) -> Option<usize> {
         let index = number.checked_sub(self.first_number)?;
@@ -638,14 +655,14 @@ impl LogView {
 
     /// The shown lines numbered `low` through `high`, as indexes into
     /// [`Self::lines`]: what a line selection copies. Lines the levels or
-    /// the search hide are not in it.
-    pub fn shown_between(&self, low: usize, high: usize) -> Vec<usize> {
+    /// the search hide are not in it. A slice of [`Self::visible`], found
+    /// by halving: the selection bar asks on every frame, and a drag or an
+    /// autoscroll draws one per move or tick.
+    pub fn shown_between(&self, low: usize, high: usize) -> &[usize] {
         let first = self.first_number;
-        self.visible
-            .iter()
-            .copied()
-            .filter(|index| (low..=high).contains(&(first + index)))
-            .collect()
+        let from = self.visible.partition_point(|&index| first + index < low);
+        let to = self.visible.partition_point(|&index| first + index <= high);
+        &self.visible[from..to.max(from)]
     }
 
     /// The text `selection` covers, as Copy takes it: its part of each
@@ -654,7 +671,7 @@ impl LogView {
     pub fn text_of(&self, selection: &TextSelection) -> String {
         let (start, end) = selection.ordered();
         let mut parts = Vec::new();
-        for index in self.shown_between(start.number, end.number) {
+        for &index in self.shown_between(start.number, end.number) {
             let raw = self.lines[index].raw();
             if let Some(range) =
                 selection.range_in(self.first_number + index, raw)
@@ -665,23 +682,44 @@ impl LogView {
         parts.join("\n")
     }
 
-    /// Characters in [`Self::text_of`], counted without building it: the
-    /// selection bar asks on every frame, and a pick can span every line.
+    /// Characters in [`Self::text_of`], counted without building it. A
+    /// line between the ends is whole, so its kept count serves; only the
+    /// two end lines are counted out.
     pub fn text_chars(&self, selection: &TextSelection) -> usize {
         let (start, end) = selection.ordered();
         let mut parts = 0_usize;
         let mut chars = 0;
-        for index in self.shown_between(start.number, end.number) {
-            let raw = self.lines[index].raw();
-            if let Some(range) =
-                selection.range_in(self.first_number + index, raw)
-            {
+        for &index in self.shown_between(start.number, end.number) {
+            let line = &self.lines[index];
+            let number = self.first_number + index;
+            if number != start.number && number != end.number {
+                if line.chars > 0 {
+                    parts += 1;
+                    chars += line.chars;
+                }
+            } else if let Some(range) = selection.range_in(number, line.raw()) {
                 parts += 1;
-                chars += raw[range].chars().count();
+                chars += line.raw()[range].chars().count();
             }
         }
         // One newline between each two parts.
         chars + parts.saturating_sub(1)
+    }
+
+    /// Whether `selection` covers any shown text: what Copy takes it for.
+    /// Stops at the first shown line with some.
+    pub fn text_shows(&self, selection: &TextSelection) -> bool {
+        let (start, end) = selection.ordered();
+        self.shown_between(start.number, end.number)
+            .iter()
+            .any(|&index| {
+                selection
+                    .range_in(
+                        self.first_number + index,
+                        self.lines[index].raw(),
+                    )
+                    .is_some()
+            })
     }
 }
 
@@ -1488,6 +1526,33 @@ mod tests {
     }
 
     #[test]
+    fn lookups_count_from_the_first_line_kept() {
+        let mut view = LogView::default();
+        view.replace(&numbered(0..MAX_LINES + 10, "07:31:02"));
+        assert_eq!(view.first_number, 11);
+        // Numbers before the first kept line select nothing of it.
+        assert!(view.shown_between(1, 10).is_empty());
+        assert_eq!(view.shown_between(11, 12), [0, 1]);
+        let newest = view.newest().unwrap();
+        assert_eq!(view.shown_between(newest, newest + 5), [MAX_LINES - 1]);
+        let pick = TextSelection {
+            anchor: TextPoint {
+                number: 3,
+                offset: 0,
+            },
+            focus: TextPoint {
+                number: 12,
+                offset: 4,
+            },
+        };
+        assert_eq!(
+            view.text_of(&pick),
+            format!("{}\n2026", view.lines[0].raw())
+        );
+        assert_eq!(view.text_chars(&pick), view.text_of(&pick).chars().count());
+    }
+
+    #[test]
     fn row_keys_survive_lines_dropped_from_the_front() {
         let mut view = LogView::default();
         let text = numbered(0..MAX_LINES, "07:31:02");
@@ -1758,6 +1823,88 @@ mod tests {
             prop_assert_eq!(select.copy_source(), CopySource::Lines(a, b));
         }
 
+        /// The halved lookups agree with a plain filter of the shown lines,
+        /// whatever the levels, search, mode and context hide, and the
+        /// picked text's count and presence agree with the text itself.
+        #[test]
+        fn lookups_agree_with_a_plain_filter(
+            lines in proptest::collection::vec(
+                (0..4usize, any::<bool>()),
+                1..40,
+            ),
+            levels in any::<[bool; 4]>(),
+            search in any::<bool>(),
+            highlight in any::<bool>(),
+            context in 0..3usize,
+            low in 0..45usize,
+            high in 0..45usize,
+            ends in (0..45usize, 0..60usize, 0..45usize, 0..60usize),
+        ) {
+            let mut view = view_of(&lines, levels, search, context);
+            if highlight {
+                view.set_mode(SearchMode::Highlight);
+            }
+            let first = view.first_number;
+            let naive: Vec<usize> = view
+                .visible()
+                .iter()
+                .copied()
+                .filter(|index| (low..=high).contains(&(first + index)))
+                .collect();
+            prop_assert_eq!(view.shown_between(low, high), naive.as_slice());
+            let pick = TextSelection {
+                anchor: point(ends.0, ends.1),
+                focus: point(ends.2, ends.3),
+            };
+            let text = view.text_of(&pick);
+            prop_assert_eq!(view.text_chars(&pick), text.chars().count());
+            prop_assert_eq!(view.text_shows(&pick), !text.is_empty());
+        }
+
+        /// The line an autoscrolled drag reaches from a row is that row's
+        /// line, or the first line row past it in the asked direction:
+        /// never a gap or the mark, and never past a nearer line.
+        #[test]
+        fn an_edge_row_maps_to_the_nearest_line_inward(
+            lines in proptest::collection::vec(
+                (0..4usize, any::<bool>()),
+                1..30,
+            ),
+            levels in any::<[bool; 4]>(),
+            context in 0..3usize,
+            mark in any::<bool>(),
+            row in 0..40usize,
+            later in any::<bool>(),
+        ) {
+            let mut view = view_of(&lines, levels, true, context);
+            if mark {
+                view.set_mark("12:00:00");
+            }
+            let rows = view.rows().to_vec();
+            let got = view.line_near_row(row, later);
+            // The oracle: walk the rows from the clamped row.
+            let expected = if rows.is_empty() {
+                None
+            } else {
+                let at = row.min(rows.len() - 1);
+                let walk: Box<dyn Iterator<Item = &Row>> = if later {
+                    Box::new(rows[at..].iter())
+                } else {
+                    Box::new(rows[..=at].iter().rev())
+                };
+                walk.into_iter().find_map(|row| match row {
+                    Row::Line { index, .. } => {
+                        Some(view.first_number + index)
+                    }
+                    _ => None,
+                })
+            };
+            prop_assert_eq!(got, expected);
+            if let Some(number) = got {
+                prop_assert!(view.row_of(number).is_some());
+            }
+        }
+
         /// Picked text is cut at whole characters, reads the same picked
         /// either way, and copies each shown line's part between its ends.
         #[test]
@@ -1822,6 +1969,10 @@ mod tests {
             prop_assert_eq!(
                 view.text_chars(&forward),
                 view.text_of(&forward).chars().count()
+            );
+            prop_assert_eq!(
+                view.text_shows(&forward),
+                !view.text_of(&forward).is_empty()
             );
         }
 

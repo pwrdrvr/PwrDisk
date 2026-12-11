@@ -3960,6 +3960,112 @@ fn logs_hidden_picked_text_leaves_copy_to_the_lines(cx: &mut TestAppContext) {
     assert_eq!(clipboard(cx), format!("{warn}\n"));
 }
 
+/// A drag held past the lines' bottom or top scrolls them and carries the
+/// selection to the lines that come into view, for line numbers and for
+/// text alike; back inside the lines, or let go, the scrolling stops.
+#[gpui_kit::test]
+fn logs_drag_held_past_an_edge_scrolls_and_extends(cx: &mut TestAppContext) {
+    let (_dir, _path, view, cx) = logs_over(cx, &invented_log(300));
+    // At the top, with nothing selected.
+    cx.update(|window, cx| {
+        view.read(cx)
+            .search_state()
+            .update(cx, |search, cx| search.focus(window, cx));
+    });
+    draw(cx);
+    press(cx, "escape");
+    press(cx, "home");
+    press(cx, "escape");
+    let lines = |cx: &mut Window| cx.update(|_, cx| view.read(cx).select.lines);
+    let tick = |cx: &mut Window, ticks: usize| {
+        for _ in 0..ticks {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            draw(cx);
+        }
+    };
+    assert_eq!(first_log_row(cx), Some(1));
+    let viewport = bounds_of(cx, "logs-viewport");
+    let start = bounds_of(cx, "log-number-2").center();
+    let below =
+        gpui_kit::point(start.x, viewport.bottom() + gpui_kit::px(40.0));
+    // Far enough past the top for the fastest step, so the way back up
+    // takes few ticks.
+    let above = gpui_kit::point(start.x, viewport.top() - gpui_kit::px(120.0));
+
+    // Down the gutter and past the bottom: the lines scroll, and the
+    // selection follows the line at the bottom edge.
+    log_press(cx, start, 1, gpui_kit::Modifiers::none());
+    log_drag(cx, below);
+    let shown_before = (1..=300)
+        .rev()
+        .find(|n| {
+            cx.debug_bounds(Box::leak(format!("log-row-{n}").into_boxed_str()))
+                .is_some()
+        })
+        .expect("a last row");
+    tick(cx, 40);
+    let (anchor, end) = lines(cx).expect("lines picked");
+    assert_eq!(anchor, 2);
+    assert!(end > shown_before + 10, "{end} vs {shown_before}");
+    assert!(first_log_row(cx).unwrap_or(1) > 1, "the list scrolled");
+    // Up past the top: back over the anchor to the first line.
+    log_drag(cx, above);
+    for _ in 0..100 {
+        if first_log_row(cx) == Some(1) && lines(cx) == Some((2, 1)) {
+            break;
+        }
+        tick(cx, 1);
+    }
+    assert_eq!(lines(cx), Some((2, 1)));
+    assert_eq!(first_log_row(cx), Some(1));
+    // A move with the button up, off the lines, lets go as a release
+    // would: holding it again past the edge scrolls nothing.
+    let at_rest = lines(cx);
+    cx.simulate_mouse_move(below, None, gpui_kit::Modifiers::none());
+    log_drag(cx, below);
+    tick(cx, 20);
+    assert_eq!((lines(cx), first_log_row(cx)), (at_rest, Some(1)));
+    // Let go: nothing moves any more.
+    log_press(cx, start, 1, gpui_kit::Modifiers::none());
+    log_drag(cx, below);
+    tick(cx, 5);
+    let held = lines(cx);
+    log_release(cx, below);
+    let row = first_log_row(cx);
+    tick(cx, 30);
+    assert_eq!((first_log_row(cx), lines(cx)), (row, held));
+
+    // Text: a press in line 3 dragged past the bottom picks whole lines
+    // past it, and stops once the pointer is back among the lines.
+    press(cx, "home");
+    press(cx, "escape");
+    let text = bounds_of(cx, "log-text-3-0");
+    log_press(
+        cx,
+        gpui_kit::point(text.left() + gpui_kit::px(1.0), text.center().y),
+        1,
+        gpui_kit::Modifiers::none(),
+    );
+    log_drag(cx, below);
+    tick(cx, 40);
+    let picked = cx
+        .update(|_, cx| view.read(cx).select.active_text())
+        .expect("text picked");
+    assert!(picked.focus.number > shown_before + 10, "{picked:?}");
+    assert!(!cx.update(|_, cx| view.read(cx).live), "picking pauses");
+    log_drag(cx, viewport.center());
+    let row = first_log_row(cx);
+    tick(cx, 30);
+    assert_eq!(first_log_row(cx), row, "back inside, it stops");
+    log_release(cx, viewport.center());
+    cx.simulate_keystrokes("ctrl-c");
+    let copied = clipboard(cx);
+    assert!(copied.starts_with("2026-10-31T12:00:00.000-04:00"));
+    assert!(copied.lines().count() > 10, "{copied}");
+}
+
 /// Restart to update never exits while a removal runs, wherever it is
 /// asked from (Settings goes through the main window): it says why.
 #[gpui_kit::test]
