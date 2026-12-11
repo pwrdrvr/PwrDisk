@@ -44,11 +44,25 @@ pub enum Step {
         #[serde(default)]
         compare: bool,
     },
+    /// The Logs window over an invented `main.log`, written beside the
+    /// fixture root: no line is read from this computer.
+    Logs,
     Hover {
         at: [f32; 2],
     },
     Click {
         at: [f32; 2],
+    },
+    /// The left button pressed at `from` (`clicks` in a row, one unless
+    /// given), held through `moves` moves along the line to `to`, and let
+    /// go there.
+    Drag {
+        from: [f32; 2],
+        to: [f32; 2],
+        #[serde(default = "one")]
+        clicks: usize,
+        #[serde(default = "eight")]
+        moves: u16,
     },
     /// One trackpad swipe at `at`: `events` events of `pixels` each, the
     /// first began and the last ended, with no time between them.
@@ -184,7 +198,32 @@ impl Scenario {
                          Updates"
                     );
                 }
-                Step::UsageHistory { .. } => {}
+                Step::UsageHistory { .. } | Step::Logs => {}
+                Step::Drag {
+                    from,
+                    to,
+                    clicks,
+                    moves,
+                } => {
+                    ensure!(
+                        from.iter()
+                            .chain(to)
+                            .zip(self.size.iter().cycle())
+                            .all(|(&v, &side)| {
+                                v.is_finite() && v >= 0.0 && v < f32::from(side)
+                            }),
+                        "pointer must be inside the logical window"
+                    );
+                    ensure!(
+                        (1..=3).contains(clicks),
+                        "a drag starts with 1..3 clicks"
+                    );
+                    ensure!(
+                        (1..=200).contains(moves),
+                        "a drag needs 1..200 moves"
+                    );
+                    moved = true;
+                }
                 Step::Scroll { at, pixels, events } => {
                     ensure!(
                         at.iter().zip(self.size).all(|(&v, side)| {
@@ -287,6 +326,14 @@ impl Scenario {
         ensure!(!names.is_empty(), "scenario has no captures");
         Ok(())
     }
+}
+
+const fn one() -> usize {
+    1
+}
+
+const fn eight() -> u16 {
+    8
 }
 
 fn output_name(name: &str) -> bool {
@@ -406,8 +453,12 @@ mod tests {
             {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
             {"op": "setup", "state": {"type": "removal_check"}},
             {"op": "setup", "state": {"type": "removal_refused"}},
+            {"op": "logs"},
             {"op": "hover", "at": [100, 200]},
             {"op": "click", "at": [100, 200]},
+            {"op": "drag", "from": [57, 146], "to": [57, 246]},
+            {"op": "drag", "from": [600, 246], "to": [600, 246], "clicks": 2,
+             "moves": 1},
             {"op": "scroll", "at": [100, 200], "pixels": 5.0, "events": 24},
             {"op": "wait", "ms": 900},
             {"op": "capture", "name": "hover.png", "pointer": true}
@@ -446,6 +497,40 @@ mod tests {
                 "client": "an agent with a very long name"}}]),
         ] {
             assert!(Scenario::parse(&script(&steps)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_drag_stays_in_the_window_and_is_bounded() {
+        let drag = |step: serde_json::Value| {
+            Scenario::parse(&script(&json!([
+                {"op": "logs"},
+                step,
+                {"op": "capture", "name": "drag.png", "pointer": true}
+            ])))
+        };
+        let parsed = drag(json!({"op": "drag", "from": [1, 2], "to": [3, 4]}))
+            .expect("defaults");
+        assert!(matches!(
+            parsed.steps[1],
+            Step::Drag {
+                clicks: 1,
+                moves: 8,
+                ..
+            }
+        ));
+        for step in [
+            json!({"op": "drag", "from": [1, 2], "to": [1180, 4]}),
+            json!({"op": "drag", "from": [-1, 2], "to": [3, 4]}),
+            json!({"op": "drag", "from": [1, 2], "to": [3, 620]}),
+            json!({"op": "drag", "from": [1, 2], "to": [3, 4], "clicks": 0}),
+            json!({"op": "drag", "from": [1, 2], "to": [3, 4], "clicks": 4}),
+            json!({"op": "drag", "from": [1, 2], "to": [3, 4], "moves": 0}),
+            json!({"op": "drag", "from": [1, 2], "to": [3, 4], "moves": 201}),
+            json!({"op": "drag", "from": [1, 2]}),
+            json!({"op": "logs", "path": "/tmp/main.log"}),
+        ] {
+            assert!(drag(step.clone()).is_err(), "{step}");
         }
     }
 

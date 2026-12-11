@@ -3,8 +3,11 @@
 //! highlights, previous and next match, the level toggles with Error and
 //! Warning counts, Wrap with a hanging indent, Mark and Select since mark,
 //! Live / Paused with a "new lines" pill, line selection in the number
-//! gutter with Copy (and the diagnostics report, when asked), and the
-//! file's Copy path and Reveal. Wrap, the search mode, Context, Include
+//! gutter (a click, Shift-click or drag) with Copy (and the diagnostics
+//! report, when asked), text picked in the lines as PwrAgent's viewer
+//! does (a drag, a double-click's word, a triple-click's line; picking
+//! pauses, and Copy takes it before the lines), and the file's Copy path
+//! and Reveal. Wrap, the search mode, Context, Include
 //! diagnostics and the levels but Debug are remembered in `logs-view.json`
 //! in the settings folder.
 //!
@@ -28,13 +31,14 @@ use std::time::Duration;
 use gpui_kit::base::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClipboardItem, Context, Entity,
-    FocusHandle, Focusable as _, Font, FontWeight, HighlightStyle, Hsla,
-    IndentAdjustment, InteractiveElement as _, IntoElement, KeyDownEvent,
+    AnyElement, App, AppContext as _, ClipboardItem, Context, DispatchPhase,
+    Entity, FocusHandle, Focusable as _, Font, FontWeight, HighlightStyle,
+    Hsla, IndentAdjustment, InteractiveElement as _, IntoElement, KeyDownEvent,
     LineFragment, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, Rems, Render, ScrollWheelEvent,
-    SharedString, StatefulInteractiveElement as _, Styled as _, StyledText,
-    Window, WindowHandle, deferred, div, list, px,
+    MouseDownEvent, MouseMoveEvent, ParentElement as _, Pixels, Rems, Render,
+    ScrollWheelEvent, SharedString, StatefulInteractiveElement as _,
+    Styled as _, StyledText, TextLayout, Window, WindowHandle, canvas,
+    deferred, div, list, px,
 };
 use gpui_omarchy::{
     ActiveTheme as _, ButtonVariant, IconName, Theme, button, icon,
@@ -46,8 +50,9 @@ use serde::{Deserialize, Serialize};
 use crate::aux_window::{self, Spec};
 use crate::chrome::Drags;
 use crate::log_view::{
-    CONTEXT_CHOICES, Level, LogLine, LogView, Read, Row, RowKey, SearchMode,
-    Shown, Tail, thousands,
+    CONTEXT_CHOICES, CopySource, Drag, Level, LogLine, LogView, Read, Row,
+    RowKey, SearchMode, Selection, Shown, Tail, TextPoint, TextSelection,
+    boundary, thousands,
 };
 use crate::ui::{icon as icon_size, size, space, text};
 
@@ -55,6 +60,9 @@ use crate::ui::{icon as icon_size, size, space, text};
 const POLL_EVERY: Duration = Duration::from_millis(500);
 /// How long a status note ("Copied 3 lines") stays.
 const NOTE_FOR: Duration = Duration::from_secs(3);
+/// How often a drag held past the lines' top or bottom scrolls them: once
+/// a frame at 60 Hz.
+const AUTOSCROLL_EVERY: Duration = Duration::from_millis(16);
 /// Rows kept above a line the window scrolls to (a match, the line Esc
 /// returns to), so what led to it shows.
 const REVEAL_ABOVE: usize = 2;
@@ -63,7 +71,9 @@ const REVEAL_ABOVE: usize = 2;
 const READER_LABEL: &str = "Logs; Tab moves through controls; Escape \
      leaves search; Up/Down selects lines, Shift extends selection, \
      Home/End reaches either end, PageUp/PageDown scroll within wrapped \
-     lines; Command or Control C copies selected lines";
+     lines; dragging in the line numbers selects lines and dragging in \
+     the text selects text; Command or Control C copies the selected text, \
+     else the selected lines";
 /// Where the view's settings are kept, in the settings folder.
 const PREFS_FILE: &str = "logs-view.json";
 
@@ -196,13 +206,9 @@ pub struct LogsWindow {
     /// Lines and errors that came in while paused.
     pub new_lines: usize,
     new_errors: usize,
-    /// Selected lines, by number (`LogView::first_number` counting): the
-    /// anchor and the other end.
-    pub selection: Option<(usize, usize)>,
-    /// The selection's far end moves with new lines: Select since mark,
-    /// or a Shift-click that reached the newest line. A plain click or
-    /// Select All stays put.
-    follows_tail: bool,
+    /// Lines picked in the gutter (by number, `LogView::first_number`
+    /// counting), text picked in the lines, and what a held button drags.
+    pub select: Selection,
     pub include_diagnostics: bool,
     /// Long lines wrap; off, they scroll sideways.
     pub wrap: bool,
@@ -223,6 +229,11 @@ pub struct LogsWindow {
     /// What the next frame scrolls to, once the list has the new rows.
     pending_reveal: Reveal,
     strip_drag: bool,
+    /// Pixels a tick scrolls while a drag is held past the lines' top
+    /// (negative) or bottom; `None` while the pointer is within them.
+    autoscroll: Option<f32>,
+    /// The autoscroll timer is running.
+    autoscrolling: bool,
 }
 
 impl Drags for LogsWindow {
@@ -283,8 +294,7 @@ impl LogsWindow {
             live: true,
             new_lines: 0,
             new_errors: 0,
-            selection: None,
-            follows_tail: false,
+            select: Selection::default(),
             include_diagnostics: prefs.include_diagnostics,
             wrap: prefs.wrap,
             h_offset: 0.0,
@@ -297,6 +307,8 @@ impl LogsWindow {
             note_generation: 0,
             pending_reveal: Reveal::None,
             strip_drag: false,
+            autoscroll: None,
+            autoscrolling: false,
         };
         this.reload(window);
         this
@@ -342,8 +354,7 @@ impl LogsWindow {
             Read::All(text) => {
                 self.view.replace(&text);
                 self.problem = None;
-                self.selection = None;
-                self.follows_tail = false;
+                self.select.clear();
                 self.new_lines = 0;
                 self.new_errors = 0;
                 // Numbers start again at 1 for other text, so a row's key
@@ -360,27 +371,10 @@ impl LogsWindow {
                         self.view.lines.len() + self.view.first_number - before;
                     self.new_errors += errors;
                 }
-                self.follow_selection(newest);
+                self.select.follow(newest, self.view.newest());
             }
         }
         cx.notify();
-    }
-
-    /// A following selection that ended on the newest line grows with the
-    /// lines that came after it, so Copy at the end of a repro takes them
-    /// too.
-    const fn follow_selection(&mut self, newest_before: Option<usize>) {
-        let (true, Some((anchor, end)), Some(before), Some(newest)) = (
-            self.follows_tail,
-            self.selection,
-            newest_before,
-            self.view.newest(),
-        ) else {
-            return;
-        };
-        if end == before {
-            self.selection = Some((anchor, newest));
-        }
     }
 
     /// A row's height before it is measured: one line of text.
@@ -653,8 +647,9 @@ impl LogsWindow {
         cx: &mut Context<'_, Self>,
     ) {
         if let Some(range) = self.view.since_mark() {
-            self.selection = Some(range);
-            self.follows_tail = true;
+            self.select.text = None;
+            self.select.lines = Some(range);
+            self.select.follows_tail = true;
             window.focus(&self.focus, cx);
             cx.notify();
         }
@@ -683,55 +678,295 @@ impl LogsWindow {
         cx.notify();
     }
 
-    /// The selected range, low to high, by number.
+    /// The selected lines, low to high, by number.
     fn selected(&self) -> Option<(usize, usize)> {
-        self.selection.map(|(a, b)| (a.min(b), a.max(b)))
+        self.select.lines_ordered()
     }
 
     /// The shown lines inside the selection, as indexes into the view.
-    fn selected_indexes(&self) -> Vec<usize> {
-        let Some((low, high)) = self.selected() else {
-            return Vec::new();
-        };
-        let first = self.view.first_number;
-        self.view
-            .visible()
-            .iter()
-            .copied()
-            .filter(|index| (low..=high).contains(&(first + index)))
-            .collect()
+    fn selected_indexes(&self) -> &[usize] {
+        self.selected()
+            .map_or(&[], |(low, high)| self.view.shown_between(low, high))
     }
 
-    /// A click in the gutter selects line `number`; with Shift it extends
-    /// the selection from its anchor.
+    /// Selects line `number` from the keys; with Shift it extends the
+    /// selection from its anchor. Picked text goes.
     pub fn click_number(
         &mut self,
         number: usize,
         extend: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.selection = match (self.selection, extend) {
-            (Some((anchor, _)), true) => Some((anchor, number)),
-            _ => Some((number, number)),
-        };
-        self.follows_tail = extend && self.view.newest() == Some(number);
+        self.select.text = None;
+        self.select.pick_line(number, extend, self.view.newest());
         cx.notify();
+    }
+
+    /// A press on line `number`'s gutter: a click, and the start of a
+    /// drag that extends the selection over the numbers it passes.
+    /// Following is left as it was: picking lines is not reading them.
+    pub fn press_number(
+        &mut self,
+        number: usize,
+        extend: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.select.press_line(number, extend, self.view.newest());
+        cx.notify();
+    }
+
+    /// The pointer is over line `number`'s gutter with `pressed` held: a
+    /// gutter drag extends to it, and a text drag reaches its start.
+    fn hover_number(
+        &mut self,
+        number: usize,
+        pressed: Option<MouseButton>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if pressed != Some(MouseButton::Left) {
+            self.release_drag();
+            return;
+        }
+        let changed = match self.select.drag {
+            Drag::Idle => false,
+            Drag::Lines => self.select.drag_line(number, self.view.newest()),
+            Drag::Text => {
+                let at = TextPoint { number, offset: 0 };
+                let picked = self.select.drag_text(at);
+                self.pause_for_text(picked);
+                true
+            }
+        };
+        if changed {
+            cx.notify();
+        }
+    }
+
+    /// A press in line `number`'s text at `at` bytes (`clicks` in a row;
+    /// Shift extends what is picked).
+    pub fn press_text(
+        &mut self,
+        at: TextPoint,
+        clicks: usize,
+        extend: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let Some(raw) = self.line_text(at.number) else {
+            return;
+        };
+        let picked = self.select.press_text(at, clicks, extend, &raw);
+        self.pause_for_text(picked);
+        cx.notify();
+    }
+
+    /// The pointer moved in line `at.number`'s text with `pressed` held.
+    pub fn drag_text(
+        &mut self,
+        at: TextPoint,
+        pressed: Option<MouseButton>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if pressed != Some(MouseButton::Left) {
+            self.release_drag();
+            return;
+        }
+        if self.select.drag == Drag::Text {
+            let picked = self.select.drag_text(at);
+            self.pause_for_text(picked);
+            cx.notify();
+        }
+    }
+
+    /// The button came up: whatever was being dragged stays selected, and
+    /// the list stops scrolling under it.
+    pub const fn release_drag(&mut self) {
+        self.select.release();
+        self.autoscroll = None;
+    }
+
+    /// The pointer moved anywhere, in the window or out of it, with
+    /// `pressed` held. A drag held past the lines' top or bottom scrolls
+    /// them, faster the farther past; back within them, it stops.
+    fn pointer_moved(
+        &mut self,
+        y: Pixels,
+        pressed: Option<MouseButton>,
+        cx: &Context<'_, Self>,
+    ) {
+        // The button up, even where no row saw it come up (off the
+        // window): whatever was dragged is let go.
+        if pressed != Some(MouseButton::Left) {
+            self.release_drag();
+            return;
+        }
+        if self.select.drag == Drag::Idle {
+            self.autoscroll = None;
+            return;
+        }
+        let viewport = self.list.viewport_bounds();
+        self.autoscroll = autoscroll_step(
+            y.as_f32(),
+            viewport.top().as_f32(),
+            viewport.bottom().as_f32(),
+        );
+        if self.autoscroll.is_some() && !self.autoscrolling {
+            self.autoscrolling = true;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(AUTOSCROLL_EVERY).await;
+                    let more =
+                        this.update(cx, Self::autoscroll_tick).unwrap_or(false);
+                    if !more {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+    }
+
+    /// One autoscroll step: the lines move, and the drag reaches the line
+    /// now at the edge it is held past. Returns whether to go on.
+    fn autoscroll_tick(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let Some(step) =
+            self.autoscroll.filter(|_| self.select.drag != Drag::Idle)
+        else {
+            self.autoscroll = None;
+            self.autoscrolling = false;
+            return false;
+        };
+        let at = |list: &ListState| {
+            let top = list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item)
+        };
+        let before = at(&self.list);
+        self.list.scroll_by(px(step));
+        let moved = at(&self.list) != before;
+        // Scrolling up leaves the end: following stops, or the next line
+        // would pull the list back down under the pointer. A drag down a
+        // list that is following stays at its end.
+        if moved && step < 0.0 {
+            self.live = false;
+        }
+        self.drag_to_edge(step > 0.0);
+        cx.notify();
+        true
+    }
+
+    /// The held drag reaches the line at the lines' bottom edge (`down`)
+    /// or top: its start for text above, its end below.
+    fn drag_to_edge(&mut self, down: bool) {
+        let top = self.list.logical_scroll_top().item_ix;
+        let row = if down {
+            let bottom = self.list.viewport_bounds().bottom();
+            // The last row that starts above the bottom edge, as far as
+            // rows are measured.
+            (top..self.list.item_count())
+                .take_while(|&ix| {
+                    self.list
+                        .bounds_for_item(ix)
+                        .is_some_and(|bounds| bounds.top() < bottom)
+                })
+                .last()
+                .unwrap_or(top)
+        } else {
+            top
+        };
+        // A gap or the mark at the edge: the nearest line inside.
+        let Some(number) = self.view.line_near_row(row, !down) else {
+            return;
+        };
+        match self.select.drag {
+            Drag::Idle => {}
+            Drag::Lines => {
+                self.select.drag_line(number, self.view.newest());
+            }
+            Drag::Text => {
+                let offset = if down {
+                    self.line_text(number).map_or(0, |raw| raw.len())
+                } else {
+                    0
+                };
+                let picked =
+                    self.select.drag_text(TextPoint { number, offset });
+                self.pause_for_text(picked);
+            }
+        }
+    }
+
+    /// Text being picked stops the tail, so new lines cannot scroll it
+    /// from under the pointer; picking lines in the gutter does not.
+    const fn pause_for_text(&mut self, picked: bool) {
+        if picked {
+            self.live = false;
+        }
+    }
+
+    /// Line `number`'s text, when it is kept.
+    fn line_text(&self, number: usize) -> Option<SharedString> {
+        let index = number.checked_sub(self.view.first_number)?;
+        self.view.lines.get(index).map(|line| line.raw().clone())
     }
 
     pub fn select_all(&mut self, cx: &mut Context<'_, Self>) {
         let visible = self.view.visible();
         if let (Some(first), Some(last)) = (visible.first(), visible.last()) {
             let base = self.view.first_number;
-            self.selection = Some((base + first, base + last));
-            self.follows_tail = false;
+            self.select.text = None;
+            self.select.lines = Some((base + first, base + last));
+            self.select.follows_tail = false;
             cx.notify();
         }
     }
 
-    /// The selection on the clipboard, after the diagnostics report when
-    /// asked: what a bug report wants. Neither holds a scanned path.
+    /// Copy and Command or Control C: the picked text when there is some,
+    /// exactly as highlighted; else the selected lines.
+    /// Picked text that hides behind no level or search makes way for the
+    /// lines, as a browser's copy of nothing drawn would.
     pub fn copy_selection(&mut self, cx: &mut Context<'_, Self>) {
-        let indexes = self.selected_indexes();
+        match self.select.copy_source() {
+            CopySource::Text(text) if self.view.text_shows(&text) => {
+                self.copy_text(&text, cx);
+            }
+            CopySource::Text(_) | CopySource::Lines(..)
+                if self.select.lines.is_some() =>
+            {
+                self.copy_lines(cx);
+            }
+            CopySource::Text(_)
+            | CopySource::Lines(..)
+            | CopySource::Nothing => {}
+        }
+    }
+
+    /// The picked text Copy takes: some is picked, and some of it shows.
+    fn picked(&self) -> Option<TextSelection> {
+        self.select
+            .active_text()
+            .filter(|text| self.view.text_shows(text))
+    }
+
+    /// The picked text on the clipboard, as it is highlighted.
+    fn copy_text(&mut self, text: &TextSelection, cx: &mut Context<'_, Self>) {
+        let out = self.view.text_of(text);
+        if out.is_empty() {
+            return;
+        }
+        let count = out.chars().count();
+        cx.write_to_clipboard(ClipboardItem::new_string(out));
+        let characters = if count == 1 {
+            "character"
+        } else {
+            "characters"
+        };
+        self.set_note(format!("Copied {} {characters}", thousands(count)), cx);
+    }
+
+    /// The selected lines on the clipboard, after the diagnostics report
+    /// when asked: what a bug report wants. Neither holds a scanned path.
+    fn copy_lines(&mut self, cx: &mut Context<'_, Self>) {
+        // Owned: the note below needs the window back.
+        let indexes = self.selected_indexes().to_vec();
         if indexes.is_empty() {
             return;
         }
@@ -850,7 +1085,7 @@ impl LogsWindow {
                     })
                     .collect();
                 if let Some(last) = numbers.len().checked_sub(1) {
-                    let at = self.selection.and_then(|(_, number)| {
+                    let at = self.select.lines.and_then(|(_, number)| {
                         numbers.iter().position(|n| *n == number)
                     });
                     // With nothing selected yet, moving down starts at
@@ -874,7 +1109,7 @@ impl LogsWindow {
                 }
             }
             (false, "escape") => {
-                self.selection = None;
+                self.select.clear();
                 self.context_open = false;
                 cx.notify();
             }
@@ -1077,6 +1312,15 @@ impl Render for LogsWindow {
                 },
             ))
             .track_focus(&self.focus)
+            // A drag ends wherever the button comes up: over the window,
+            // or off it.
+            .capture_any_mouse_up(cx.listener(|this, _, _, _| {
+                this.release_drag();
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| this.release_drag()),
+            )
             .role(gpui_kit::Role::Group)
             .aria_label(READER_LABEL)
             .on_key_down(cx.listener(
@@ -1531,10 +1775,36 @@ impl LogsWindow {
                     }
                 })),
             )
+            // Every move of the pointer, over the window or past it, while
+            // a drag is held: past the lines' top or bottom, they scroll.
+            .child({
+                let this = cx.weak_entity();
+                canvas(
+                    |_, _, _| {},
+                    move |_, (), window, _| {
+                        window.on_mouse_event(
+                            move |event: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let _ = this.update(cx, |this, cx| {
+                                    this.pointer_moved(
+                                        event.position.y,
+                                        event.pressed_button,
+                                        cx,
+                                    );
+                                });
+                            },
+                        );
+                    },
+                )
+                .absolute()
+                .size_full()
+            })
             .when(!self.live && self.new_lines > 0, |frame| {
                 frame.child(self.pill(theme, cx))
             })
-            .when(self.selection.is_some(), |frame| {
+            .when(self.bar_shown(), |frame| {
                 frame.child(self.selection_bar(theme, cx))
             })
     }
@@ -1631,28 +1901,61 @@ impl LogsWindow {
                 highlights = merge_hits(highlights, &styled);
             }
         }
+        // Picked text on top of everything, keeping each token's ink.
+        if let Some(picked) = self
+            .select
+            .active_text()
+            .and_then(|text| text.range_in(number, &raw))
+        {
+            highlights = overlay_selection(
+                highlights,
+                &picked,
+                text_selection_fill(theme),
+            );
+        }
         let ink = if context {
             theme.secondary
         } else {
             theme.bright
         };
+        // Each drawn row of the text, by its first byte, so a press or a
+        // drag finds the byte under the pointer.
+        let mut parts: Vec<(usize, TextLayout)> = Vec::new();
         let body = if self.wrap {
             let segments = self.segments(&raw, window, cx);
-            div().flex().flex_col().children(
-                segments.into_iter().enumerate().map(|(at, range)| {
+            let rows: Vec<_> = segments
+                .into_iter()
+                .enumerate()
+                .map(|(at, range)| {
                     let part = clip_highlights(&highlights, &range);
-                    line_text(raw[range].to_owned().into(), part, ink, theme)
-                        .when(at > 0, |row| row.pl(space::LG))
-                }),
-            )
+                    let start = range.start;
+                    let (text, layout) = line_text(
+                        raw[range].to_owned().into(),
+                        part,
+                        ink,
+                        theme,
+                    );
+                    parts.push((start, layout));
+                    text.debug_selector(move || {
+                        format!("log-text-{number}-{at}")
+                    })
+                    .when(at > 0, |row| row.pl(space::LG))
+                })
+                .collect();
+            div().flex().flex_col().children(rows)
         } else {
+            let (text, layout) = line_text(raw.clone(), highlights, ink, theme);
+            parts.push((0, layout));
             div().overflow_hidden().child(
-                line_text(raw, highlights, ink, theme)
+                text
                     // Scrolled sideways by the pointer.
                     .ml(px(-self.h_offset))
                     .debug_selector(move || format!("log-text-{number}")),
             )
         };
+        let parts = std::rc::Rc::new(parts);
+        let down_parts = parts.clone();
+        let down_raw = raw.clone();
         div()
             .id(("log-row", number))
             .debug_selector(move || format!("log-row-{number}"))
@@ -1664,7 +1967,7 @@ impl LogsWindow {
             ))
             .aria_selected(selected)
             .when(
-                self.selection.is_some_and(|(_, end)| end == number),
+                self.select.lines.is_some_and(|(_, end)| end == number),
                 gpui_kit::StatefulInteractiveElement::aria_active_descendant,
             )
             .w_full()
@@ -1672,14 +1975,17 @@ impl LogsWindow {
             .flex_row()
             .when_some(background, gpui_kit::Styled::bg)
             .child(
+                // As tall as the row, so a drag down the gutter passes
+                // through every row of a wrapped line; the number sits
+                // beside the line's first row.
                 div()
                     .id(("log-number", number))
                     .debug_selector(move || format!("log-number-{number}"))
                     .w(size::LOG_GUTTER)
-                    .h(size::LOG_ROW)
+                    .min_h(size::LOG_ROW)
                     .flex()
                     .flex_none()
-                    .items_center()
+                    .items_start()
                     .justify_end()
                     .pr(space::SM)
                     .border_r_1()
@@ -1689,14 +1995,16 @@ impl LogsWindow {
                     })
                     .cursor_pointer()
                     .hover(|gutter| gutter.bg(theme.hover_fill()))
-                    .child(caption(
-                        number.to_string(),
-                        if selected {
-                            theme.accent
-                        } else {
-                            theme.secondary
-                        },
-                        theme,
+                    .child(div().h(size::LOG_ROW).flex().items_center().child(
+                        caption(
+                            number.to_string(),
+                            if selected {
+                                theme.accent
+                            } else {
+                                theme.secondary
+                            },
+                            theme,
+                        ),
                     ))
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1705,21 +2013,76 @@ impl LogsWindow {
                                 // The lines take the keys now: Copy, Select
                                 // All and Esc are the selection's.
                                 window.focus(&this.focus, cx);
-                                this.click_number(
+                                this.press_number(
                                     number,
                                     event.modifiers.shift,
                                     cx,
                                 );
                             },
                         ),
-                    ),
+                    )
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &MouseMoveEvent, _, cx| {
+                            this.hover_number(number, event.pressed_button, cx);
+                        },
+                    )),
             )
             .child(
                 div()
+                    .id(("log-line-text", number))
                     .flex_1()
                     .min_w_0()
                     .pl(space::MD)
                     .pr(space::LG)
+                    .cursor_text()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(
+                            move |this, event: &MouseDownEvent, window, cx| {
+                                let Some(hit) =
+                                    hit(&down_parts, &down_raw, event.position)
+                                else {
+                                    return;
+                                };
+                                // Copy and Esc are the reader's keys.
+                                window.focus(&this.focus, cx);
+                                // The word under the pointer for a new
+                                // double-click; Shift extends to the caret.
+                                let offset = if event.click_count >= 2
+                                    && !event.modifiers.shift
+                                {
+                                    hit.under
+                                } else {
+                                    hit.caret
+                                };
+                                this.press_text(
+                                    TextPoint { number, offset },
+                                    event.click_count,
+                                    event.modifiers.shift,
+                                    cx,
+                                );
+                            },
+                        ),
+                    )
+                    .on_mouse_move(cx.listener(
+                        move |this, event: &MouseMoveEvent, _, cx| {
+                            if this.select.drag == Drag::Idle {
+                                return;
+                            }
+                            let Some(hit) = hit(&parts, &raw, event.position)
+                            else {
+                                return;
+                            };
+                            this.drag_text(
+                                TextPoint {
+                                    number,
+                                    offset: hit.caret,
+                                },
+                                event.pressed_button,
+                                cx,
+                            );
+                        },
+                    ))
                     .child(body),
             )
             .into_any_element()
@@ -1798,7 +2161,7 @@ impl LogsWindow {
         }
         div()
             .absolute()
-            .bottom(if self.selection.is_some() {
+            .bottom(if self.bar_shown() {
                 size::LOG_PILL_ABOVE_BAR
             } else {
                 space::LG
@@ -1830,6 +2193,11 @@ impl LogsWindow {
             )
     }
 
+    /// The selection bar shows while lines or text are selected.
+    fn bar_shown(&self) -> bool {
+        self.select.lines.is_some() || self.picked().is_some()
+    }
+
     fn selection_bar(
         &self,
         theme: &Theme,
@@ -1840,21 +2208,42 @@ impl LogsWindow {
         let since_mark = self.view.since_mark().is_some()
             && self.selected() == self.view.since_mark();
         let lines = |count: usize| if count == 1 { "line" } else { "lines" };
-        let label = match indexes.as_slice() {
-            [] => "No shown lines selected".to_owned(),
-            many if since_mark => format!(
-                "{} {} since mark",
-                thousands(many.len()),
-                lines(many.len())
-            ),
-            [only] => format!("Line {}", first + only),
-            many => format!("{} lines selected", thousands(many.len())),
-        };
-        let range = match (indexes.first(), indexes.last()) {
-            (Some(low), Some(high)) if low != high => {
-                Some(format!("{}\u{2013}{}", first + low, first + high))
-            }
-            _ => None,
+        // Picked text is what Copy takes while there is some.
+        let text = self.picked();
+        let (label, range) = if let Some(text) = text {
+            let count = self.view.text_chars(&text);
+            let characters = if count == 1 {
+                "character"
+            } else {
+                "characters"
+            };
+            let (start, end) = text.ordered();
+            (
+                format!("{} {characters} selected", thousands(count)),
+                Some(if start.number == end.number {
+                    format!("line {}", start.number)
+                } else {
+                    format!("lines {}\u{2013}{}", start.number, end.number)
+                }),
+            )
+        } else {
+            let label = match indexes {
+                [] => "No shown lines selected".to_owned(),
+                many if since_mark => format!(
+                    "{} {} since mark",
+                    thousands(many.len()),
+                    lines(many.len())
+                ),
+                [only] => format!("Line {}", first + only),
+                many => format!("{} lines selected", thousands(many.len())),
+            };
+            let range = match (indexes.first(), indexes.last()) {
+                (Some(low), Some(high)) if low != high => {
+                    Some(format!("{}\u{2013}{}", first + low, first + high))
+                }
+                _ => None,
+            };
+            (label, range)
         };
         let check = if self.include_diagnostics {
             "\u{2611}"
@@ -1896,7 +2285,9 @@ impl LogsWindow {
                     .when_some(range, |bar, range| {
                         bar.child(caption(range, theme.secondary, theme))
                     })
-                    .child(with_tooltip(
+                    // The report goes before copied lines; picked text is
+                    // copied exactly as highlighted.
+                    .when(text.is_none(), |bar| bar.child(with_tooltip(
                         div()
                             .id(DIAGNOSTICS_ID)
                             .debug_selector(|| DIAGNOSTICS_ID.into())
@@ -1934,11 +2325,13 @@ impl LogsWindow {
                                 this.toggle_diagnostics(cx);
                             })),
                         "Start the copy with Copy Diagnostics Info's report",
-                    ))
+                    )))
                     .child(with_tooltip(
                         button(COPY_ID, "Copy", ButtonVariant::Primary, cx)
                             .debug_selector(|| COPY_ID.into())
-                            .semantic_disabled(indexes.is_empty())
+                            .semantic_disabled(
+                                text.is_none() && indexes.is_empty(),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.copy_selection(cx);
                             })),
@@ -1954,7 +2347,7 @@ impl LogsWindow {
                         )
                         .on_click(cx.listener(
                             |this, _, _, cx| {
-                                this.selection = None;
+                                this.select.clear();
                                 cx.notify();
                             },
                         )),
@@ -2154,21 +2547,158 @@ fn gap_row(
     .into_any_element()
 }
 
-/// One visual row of a line's text, unwrapped.
+/// One visual row of a line's text, unwrapped, and its layout once drawn:
+/// where each byte landed, for the pointer.
 fn line_text(
     content: SharedString,
     highlights: Vec<(Range<usize>, HighlightStyle)>,
     ink: Hsla,
     theme: &Theme,
-) -> gpui_kit::Div {
-    div()
+) -> (gpui_kit::Div, TextLayout) {
+    let styled = StyledText::new(content).with_highlights(highlights);
+    let layout = styled.layout().clone();
+    let row = div()
         .h(size::LOG_ROW)
         .whitespace_nowrap()
         .font_family(theme.mono_font.clone())
         .text_size(text::BODY)
         .line_height(size::LOG_ROW)
         .text_color(ink)
-        .child(StyledText::new(content).with_highlights(highlights))
+        .child(styled);
+    (row, layout)
+}
+
+/// Where the pointer is in a line's text: the byte of the character under
+/// it, for a double-click's word, and the character boundary nearest it,
+/// where a click puts the caret.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Hit {
+    under: usize,
+    caret: usize,
+}
+
+/// Where `position` falls in `raw` drawn as `parts`, each a drawn row's
+/// first byte and its layout; `None` for a line drawn in no rows. Above
+/// or below every row is the nearest one; left or right of the text, its
+/// nearest end.
+fn hit(
+    parts: &[(usize, TextLayout)],
+    raw: &str,
+    position: gpui_kit::Point<Pixels>,
+) -> Option<Hit> {
+    // The handlers that call this come from the frame that drew these
+    // layouts, so each has its bounds.
+    let (start, layout, bounds) = parts
+        .iter()
+        .map(|(start, layout)| (*start, layout, layout.bounds()))
+        .reduce(|chosen, next| {
+            if position.y >= next.2.top() {
+                next
+            } else {
+                chosen
+            }
+        })?;
+    // Into the row's own band, so a pointer above or below it still finds
+    // the nearest character across.
+    let y = position.y.clamp(
+        bounds.top(),
+        bounds.bottom() - px(1.0).min(bounds.size.height),
+    );
+    let inside = gpui_kit::point(position.x, y);
+    let end = layout.len();
+    let snap = |offset: usize| start + boundary(&raw[start..], offset.min(end));
+    Some(match layout.index_for_position(inside) {
+        Ok(under) => {
+            let under = snap(under);
+            let next = raw[under..]
+                .chars()
+                .next()
+                .map_or(under, |ch| under + ch.len_utf8());
+            let left = layout.position_for_index(under - start);
+            let right = layout.position_for_index(next - start);
+            let caret = match (left, right) {
+                (Some(left), Some(right))
+                    if position.x - left.x > right.x - position.x =>
+                {
+                    next
+                }
+                _ => under,
+            };
+            Hit { under, caret }
+        }
+        Err(edge) => {
+            let edge = snap(edge);
+            Hit {
+                under: edge,
+                caret: edge,
+            }
+        }
+    })
+}
+
+/// Pixels an autoscroll tick moves for a pointer at `y` held past a list
+/// spanning `top` to `bottom`: negative above, positive below, `None`
+/// within. Half the distance past the edge, so a pointer just past it
+/// creeps (2 px, a tenth of a row, a tick) and one far past it moves about
+/// two rows a tick (48 px).
+fn autoscroll_step(y: f32, top: f32, bottom: f32) -> Option<f32> {
+    const SLOWEST: f32 = 2.0;
+    const FASTEST: f32 = 48.0;
+    let past = if y < top {
+        y - top
+    } else if y > bottom {
+        y - bottom
+    } else {
+        return None;
+    };
+    Some((past / 2.0).abs().clamp(SLOWEST, FASTEST).copysign(past))
+}
+
+/// The fill behind picked text: stronger than a selected line's, so text
+/// picked in one still shows.
+fn text_selection_fill(theme: &Theme) -> Hsla {
+    theme.accent.opacity(0.4)
+}
+
+/// `highlights` (in order and apart, as GPUI wants them) with `picked`
+/// filled by `fill`: each style keeps its ink inside, and bytes no style
+/// covers get the fill alone.
+fn overlay_selection(
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    picked: &Range<usize>,
+    fill: Hsla,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let filled = |style: HighlightStyle| HighlightStyle {
+        background_color: Some(fill),
+        ..style
+    };
+    let mut out = Vec::with_capacity(highlights.len() + 3);
+    // The first byte of the picked text not yet given a style.
+    let mut covered = picked.start;
+    for (range, style) in highlights {
+        if range.start < picked.start {
+            out.push((range.start..range.end.min(picked.start), style));
+        }
+        let inner = range.start.max(picked.start)..range.end.min(picked.end);
+        if inner.start < inner.end {
+            if covered < inner.start {
+                out.push((
+                    covered..inner.start,
+                    filled(HighlightStyle::default()),
+                ));
+            }
+            covered = inner.end;
+            out.push((inner, filled(style)));
+        }
+        if range.end > picked.end {
+            out.push((range.start.max(picked.end)..range.end, style));
+        }
+    }
+    if covered < picked.end {
+        out.push((covered..picked.end, filled(HighlightStyle::default())));
+    }
+    out.sort_by_key(|(range, _)| range.start);
+    out
 }
 
 /// Small mono text: numbers, counts and key hints.
@@ -2327,6 +2857,115 @@ mod tests {
         // Only the first style reaches the row, moved to its start.
         assert_eq!(clipped.len(), 1);
         assert_eq!(clipped[0].0, 0..3);
+    }
+
+    #[test]
+    fn a_drag_past_an_edge_scrolls_faster_the_farther_past() {
+        assert_eq!(autoscroll_step(150.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(100.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(400.0, 100.0, 400.0), None);
+        assert_eq!(autoscroll_step(401.0, 100.0, 400.0), Some(2.0));
+        assert_eq!(autoscroll_step(99.0, 100.0, 400.0), Some(-2.0));
+        assert_eq!(autoscroll_step(440.0, 100.0, 400.0), Some(20.0));
+        assert_eq!(autoscroll_step(2000.0, 100.0, 400.0), Some(48.0));
+        assert_eq!(autoscroll_step(-900.0, 100.0, 400.0), Some(-48.0));
+    }
+
+    proptest::proptest! {
+        /// Past the top the step is negative, past the bottom positive,
+        /// within neither; it never shrinks as the pointer goes farther,
+        /// and stays between a creep and two rows.
+        #[test]
+        fn the_autoscroll_step_follows_the_pointer(
+            top in -500.0_f32..500.0,
+            height in 0.0_f32..2000.0,
+            y in -3000.0_f32..3000.0,
+            further in 0.0_f32..500.0,
+        ) {
+            let bottom = top + height;
+            let step = autoscroll_step(y, top, bottom);
+            if (top..=bottom).contains(&y) {
+                proptest::prop_assert_eq!(step, None);
+                return Ok(());
+            }
+            let step = step.expect("past an edge");
+            proptest::prop_assert_eq!(step < 0.0, y < top);
+            proptest::prop_assert!((2.0..=48.0).contains(&step.abs()));
+            let farther = if y < top { y - further } else { y + further };
+            let next = autoscroll_step(farther, top, bottom)
+                .expect("still past");
+            proptest::prop_assert!(next.abs() >= step.abs());
+        }
+    }
+
+    proptest::proptest! {
+        /// Picked text laid over the token styles and search hits leaves
+        /// them in order and apart, as GPUI wants, keeps every byte's ink,
+        /// and fills exactly the picked bytes.
+        #[test]
+        fn picked_text_overlays_the_styles_without_overlap(
+            cuts in proptest::collection::btree_set(0..60usize, 0..12),
+            styled in proptest::collection::vec(
+                proptest::prelude::any::<bool>(),
+                6,
+            ),
+            picked in (0..60usize, 0..60usize),
+        ) {
+            // Every other run between the cuts is styled, each in its own
+            // weight so the test can tell them apart.
+            let cuts: Vec<usize> = cuts.into_iter().collect();
+            let weights = [100.0, 200.0, 300.0, 400.0, 500.0, 600.0];
+            let styles: Vec<(Range<usize>, HighlightStyle)> = cuts
+                .windows(2)
+                .enumerate()
+                .filter(|(at, pair)| styled[at % 6] && pair[0] < pair[1])
+                .map(|(at, pair)| {
+                    (
+                        pair[0]..pair[1],
+                        HighlightStyle {
+                            font_weight: Some(FontWeight(weights[at % 6])),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            let picked = picked.0.min(picked.1)..picked.0.max(picked.1);
+            proptest::prop_assume!(picked.start < picked.end);
+            let fill = gpui_kit::red();
+            let out = overlay_selection(styles.clone(), &picked, fill);
+            for pair in out.windows(2) {
+                proptest::prop_assert!(
+                    pair[0].0.end <= pair[1].0.start,
+                    "{out:?}"
+                );
+            }
+            for (range, _) in &out {
+                proptest::prop_assert!(range.start < range.end);
+            }
+            let at = |ranges: &[(Range<usize>, HighlightStyle)], byte: usize| {
+                ranges
+                    .iter()
+                    .find(|(range, _)| range.contains(&byte))
+                    .map(|(_, style)| *style)
+            };
+            for byte in 0..64 {
+                let before = at(&styles, byte);
+                let after = at(&out, byte);
+                if picked.contains(&byte) {
+                    let after = after.expect("picked bytes are filled");
+                    proptest::prop_assert_eq!(
+                        after.background_color,
+                        Some(fill)
+                    );
+                    proptest::prop_assert_eq!(
+                        after.font_weight,
+                        before.and_then(|style| style.font_weight)
+                    );
+                } else {
+                    proptest::prop_assert_eq!(after, before);
+                }
+            }
+        }
     }
 
     #[test]
