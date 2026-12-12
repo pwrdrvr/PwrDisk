@@ -4914,6 +4914,9 @@ impl Disktree {
                 // The list was built from the plan, so it already holds
                 // the total the worker announces.
                 RemovalEvent::Start { .. } => self.run_checked = true,
+                RemovalEvent::Progress { entries } => {
+                    self.run_list.note_progress(entries);
+                }
                 RemovalEvent::Item { path, outcome, .. } => {
                     if self.run_list.settle(&path, &outcome).is_some() {
                         self.scroll_to_focus();
@@ -5181,6 +5184,7 @@ impl Disktree {
                             .map_or(node.bytes, |estimate| estimate.lower)
                             .min(target.bytes)
                     }),
+                    entries: node.map(|node| node.files + u64::from(node.dirs)),
                     status: crate::run_list::Status::Waiting,
                 }
             })

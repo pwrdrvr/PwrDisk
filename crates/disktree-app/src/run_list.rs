@@ -34,6 +34,10 @@ pub struct Item {
     /// What the scan saw as only this item's. `None` where it cannot say,
     /// as in an apparent-size scan.
     pub private: Option<u64>,
+    /// Files and directories the scan counted at and beneath it, which a
+    /// permanent removal reports against as it goes. `None` where the tree
+    /// no longer has it.
+    pub entries: Option<u64>,
     pub status: Status,
 }
 
@@ -73,6 +77,16 @@ pub struct RunList {
     /// every failure, a start that failed included, against a listed one;
     /// counted anyway, so the run never reads as clean when it was not.
     unlisted_failures: usize,
+    /// Entries the worker has removed from the item in hand so far.
+    in_hand: u64,
+}
+
+/// How far a run has got: see [`RunList::progress`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Progress {
+    pub fraction: f32,
+    /// Entries done and in all, when the scan counted every item's.
+    pub entries: Option<(u64, u64)>,
 }
 
 /// The run's figures so far, beside what the whole run would come to.
@@ -108,6 +122,62 @@ impl RunList {
             follow: true,
             scrolled_by_hand: false,
             unlisted_failures: 0,
+            in_hand: 0,
+        }
+    }
+
+    /// The worker's count for the item in hand.
+    pub const fn note_progress(&mut self, entries: u64) {
+        self.in_hand = entries;
+    }
+
+    /// How far along the run is, from 0 to 1, and whether that is counted
+    /// in entries rather than items.
+    ///
+    /// Each settled item counts whole and the one in hand counts what the
+    /// worker reports against what the scan saw in it, never more than all
+    /// of it: a tree that grew since only holds the bar at that item's
+    /// end. Weighed by entries when the scan counted every item's, so a
+    /// million-file folder is not one step of two beside a lone file;
+    /// otherwise each item weighs the same.
+    pub fn progress(&self) -> Progress {
+        let by_entries = !self.items.is_empty()
+            && self.items.iter().all(|item| item.entries.is_some());
+        let weight = |item: &Item| {
+            if by_entries {
+                item.entries.unwrap_or(0).max(1)
+            } else {
+                1
+            }
+        };
+        let current = self.current();
+        let mut done = 0_u64;
+        let mut all = 0_u64;
+        // The item in hand's part of its own weight.
+        let mut partial = 0.0_f64;
+        for (index, item) in self.items.iter().enumerate() {
+            let weight = weight(item);
+            all += weight;
+            if item.status != Status::Waiting {
+                done += weight;
+            } else if Some(index) == current
+                && let Some(expected) = item.entries
+            {
+                let part = self.in_hand.min(expected);
+                if by_entries {
+                    done += part;
+                } else {
+                    partial = part as f64 / expected.max(1) as f64;
+                }
+            }
+        }
+        Progress {
+            fraction: if all == 0 {
+                0.0
+            } else {
+                ((done as f64 + partial) / all as f64) as f32
+            },
+            entries: by_entries.then_some((done, all)),
         }
     }
 
@@ -139,6 +209,7 @@ impl RunList {
             Ok(()) => Status::Removed,
             Err(error) => Status::Failed(error.clone()),
         };
+        self.in_hand = 0;
         self.next = index + 1;
         Some(index)
     }
@@ -397,6 +468,7 @@ mod tests {
             category: Category::Other,
             reclaim: None,
             private,
+            entries: None,
             status: Status::Waiting,
         }
     }
@@ -441,6 +513,94 @@ mod tests {
             "~/a-very-long-directory-name"
         );
         assert_eq!(elide_middle("~/one/two", '/', 4), "~/one/two");
+    }
+
+    fn counted(path: &str, entries: Option<u64>) -> Item {
+        Item {
+            entries,
+            ..item(path, 1, None)
+        }
+    }
+
+    /// The broken rule: one big item read "0 of 1" until it was gone.
+    /// Its progress follows the worker's count against the scan's.
+    #[test]
+    fn one_item_moves_with_its_entries() {
+        let mut list = RunList::new(vec![counted("/r/a", Some(1_000_000))]);
+        assert!(list.progress().fraction.abs() < 1e-6);
+        list.note_progress(900_000);
+        let progress = list.progress();
+        assert!((progress.fraction - 0.9).abs() < 1e-6);
+        assert_eq!(progress.entries, Some((900_000, 1_000_000)));
+        // More than the scan saw holds the item at its end, not past it.
+        list.note_progress(1_005_000);
+        assert!((list.progress().fraction - 1.0).abs() < 1e-6);
+        list.settle(Path::new("/r/a"), &Ok(()));
+        assert_eq!(list.progress().entries, Some((1_000_000, 1_000_000)));
+    }
+
+    /// Without every item's count it weighs items equally, the one in
+    /// hand by its own share where it has one.
+    #[test]
+    fn an_uncounted_item_weighs_items_equally() {
+        let mut list = RunList::new(vec![
+            counted("/r/a", Some(100)),
+            counted("/r/b", None),
+        ]);
+        list.note_progress(50);
+        let progress = list.progress();
+        assert_eq!(progress.entries, None);
+        assert!((progress.fraction - 0.25).abs() < 1e-6);
+    }
+
+    proptest::proptest! {
+        /// Whatever the worker reports and however items end, progress
+        /// stays within 0 and 1, never goes back, and reads 1 once every
+        /// item is settled.
+        #[test]
+        fn progress_only_moves_forward(
+            items in proptest::collection::vec(
+                proptest::option::weighted(0.9, 0_u64..1_000), 1..6),
+            reports in proptest::collection::vec(
+                proptest::collection::vec(0_u64..1_200, 0..5), 6),
+            failed in proptest::collection::vec(proptest::bool::ANY, 6),
+        ) {
+            let paths: Vec<String> =
+                (0..items.len()).map(|index| format!("/r/{index}")).collect();
+            let mut list = RunList::new(
+                items
+                    .iter()
+                    .zip(&paths)
+                    .map(|(entries, path)| counted(path, *entries))
+                    .collect(),
+            );
+            let mut last = list.progress().fraction;
+            for (index, path) in paths.iter().enumerate() {
+                let mut reports = reports[index].clone();
+                // The worker's count for one item only grows.
+                reports.sort_unstable();
+                for entries in reports {
+                    list.note_progress(entries);
+                    let now = list.progress();
+                    proptest::prop_assert!((0.0..=1.0).contains(&now.fraction));
+                    proptest::prop_assert!(now.fraction >= last - 1e-6);
+                    if let Some((done, all)) = now.entries {
+                        proptest::prop_assert!(done <= all);
+                    }
+                    last = now.fraction;
+                }
+                let outcome = if failed[index] {
+                    Err("denied".to_string())
+                } else {
+                    Ok(())
+                };
+                list.settle(Path::new(path), &outcome);
+                let now = list.progress().fraction;
+                proptest::prop_assert!(now >= last - 1e-6);
+                last = now;
+            }
+            proptest::prop_assert!((last - 1.0).abs() < 1e-6);
+        }
     }
 
     #[test]
