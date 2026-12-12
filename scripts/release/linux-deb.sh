@@ -36,6 +36,8 @@ Package: pwrdisk
 Architecture: any
 EOF
 install -Dm755 "$binary" "$pkg/usr/bin/pwrdisk"
+install -Dm755 "$repo/packaging/pwrdisk-migrate-local" \
+    "$pkg/usr/bin/pwrdisk-migrate-local"
 depends=$(dpkg-shlibdeps -O -e"$pkg/usr/bin/pwrdisk")
 depends=${depends#shlibs:Depends=}
 

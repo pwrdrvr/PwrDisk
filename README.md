@@ -116,8 +116,10 @@ curl -fL https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-x86
 cd pwrdisk-*-x86_64-linux && ./install.sh
 ```
 
-If you switch from the tarball to APT, the files in `~/.local` can still take
-precedence. The APT-installed executable is `/usr/bin/pwrdisk`.
+If you switch from the default per-user install under `~/.local` to the
+Debian package, close PwrDisk and run `pwrdisk-migrate-local` once as your
+desktop user after installing the package. It backs up the per-user
+launcher and binary and makes old menu entries open `/usr/bin/pwrdisk`.
 
 You need a Wayland or X11 session with a GPU that does Vulkan. On Omarchy
 PwrDisk follows your theme; on Hyprland, see
@@ -126,8 +128,14 @@ PwrDisk follows your theme; on Hyprland, see
 **Updates.** The Mac app and Windows installs check for a new release when
 they start and every six hours, download it in the background, and install
 it when you quit (or right away from **Restart to update**). **Shift-U**
-shows the version and lets you pick a release channel. On Linux, update by
-downloading and installing the next release.
+shows the version and lets you pick a release channel. On Linux, close
+PwrDisk, download the next release in the format you installed, then install
+the new `.deb` with APT, or run `./install.sh` from the new tarball. For
+the Debian package, run this from the download directory:
+
+```sh
+sudo apt install "./PwrDisk-linux-$(dpkg --print-architecture).deb"
+```
 
 ## Using it
 

@@ -534,7 +534,7 @@ pub fn answer(
         Outcome::NotInstalled(_) => timed(
             Tone::Accent,
             "Updates unavailable",
-            not_updatable().into(),
+            updater::manual_update_help().into(),
             vec![Action::DownloadPage],
         ),
         Outcome::Failed(why) => timed(
@@ -545,16 +545,6 @@ pub fn answer(
         ),
         // Never settles a check: the running one does.
         Outcome::AlreadyChecking => None,
-    }
-}
-
-/// Why this copy cannot update itself.
-const fn not_updatable() -> &'static str {
-    if cfg!(debug_assertions) {
-        "A development build: updates are off here."
-    } else {
-        "This copy wasn't installed from the DMG, Setup.exe or the MSI, so \
-         it doesn't update itself."
     }
 }
 
@@ -1404,6 +1394,12 @@ mod tests {
                 .unwrap();
         assert_eq!(dev.title, "Updates unavailable");
         assert_eq!(dev.actions, [Action::DownloadPage]);
+        #[cfg(debug_assertions)]
+        assert_eq!(dev.body, "A development build: updates are off here.");
+        #[cfg(all(target_os = "linux", not(debug_assertions)))]
+        assert!(
+            dev.body.contains("apt install") && dev.body.contains("install.sh")
+        );
 
         let none =
             answer(&Outcome::NothingPublished("Beta".into()), None, slot)

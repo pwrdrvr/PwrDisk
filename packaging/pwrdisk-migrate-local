@@ -1,0 +1,82 @@
+#!/bin/sh
+# Run as the desktop user after switching from ~/.local to the Debian package.
+set -eu
+
+if [ "$(id -u)" -eq 0 ]; then
+    echo "Run pwrdisk-migrate-local as your desktop user, without sudo." >&2
+    exit 1
+fi
+
+package_bin_dir=$(dirname "$(readlink -f -- "$0")")
+package_binary="$package_bin_dir/pwrdisk"
+if [ ! -x "$package_binary" ]; then
+    echo "Install the PwrDisk .deb before migrating." >&2
+    exit 1
+fi
+
+local_binary="$HOME/.local/bin/pwrdisk"
+data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
+launcher="$data_home/applications/pwrdisk.desktop"
+# The tarball and make install default to ~/.local even with XDG_DATA_HOME set.
+if [ ! -e "$launcher" ] && [ ! -L "$launcher" ]; then
+    launcher="$HOME/.local/share/applications/pwrdisk.desktop"
+fi
+
+# Compare the whole entry. Name, icon and action overrides can keep Exec.
+is_stock_launcher() {
+    PWRDISK_LOCAL_BINARY="$local_binary" awk '
+        /^X-AppVersion=[0-9][0-9A-Za-z.+~-]*$/ { $0 = "X-AppVersion=" }
+        FILENAME == ARGV[1] {
+            if ($0 == "Exec=/usr/bin/pwrdisk %f")
+                $0 = "Exec=" ENVIRON["PWRDISK_LOCAL_BINARY"] " %f"
+            if ($0 == "Exec=/usr/bin/pwrdisk --disk")
+                $0 = "Exec=" ENVIRON["PWRDISK_LOCAL_BINARY"] " --disk"
+            stock[++lines] = $0
+            next
+        }
+        { if (++compared > lines || $0 != stock[compared]) exit 1 }
+        END { if (lines == 0 || compared != lines) exit 1 }
+    ' "$package_bin_dir/../share/applications/pwrdisk.desktop" "$launcher"
+}
+
+has_launcher=false
+if [ -e "$launcher" ] || [ -L "$launcher" ]; then
+    if [ -L "$launcher" ] || [ ! -f "$launcher" ] ||
+        ! is_stock_launcher; then
+        echo "Leaving custom launcher $launcher in place." >&2
+        exit 1
+    fi
+    has_launcher=true
+fi
+
+has_binary=false
+if [ -e "$local_binary" ] || [ -L "$local_binary" ]; then
+    if [ ! -L "$local_binary" ] && [ ! -f "$local_binary" ]; then
+        echo "Leaving unexpected entry $local_binary in place." >&2
+        exit 1
+    fi
+    if [ "$(readlink -- "$local_binary" || true)" != "$package_binary" ]; then
+        has_binary=true
+    fi
+fi
+
+if ! "$has_launcher" && ! "$has_binary"; then
+    echo "No per-user PwrDisk installation to migrate."
+    exit 0
+fi
+
+mkdir -p -- "$data_home"
+backup=$(mktemp -d "$data_home/pwrdisk-local-backup.XXXXXX")
+echo "Saving the old installation in $backup"
+if "$has_binary"; then
+    cp -a -- "$local_binary" "$backup/pwrdisk"
+fi
+
+# A running desktop shell can still invoke the old absolute Exec path.
+mkdir -p -- "$(dirname "$local_binary")"
+ln -sfnT -- "$package_binary" "$local_binary"
+if "$has_launcher"; then
+    mv -- "$launcher" "$backup/pwrdisk.desktop"
+fi
+
+echo "PwrDisk now launches from $package_binary."

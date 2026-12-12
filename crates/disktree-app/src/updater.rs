@@ -420,6 +420,18 @@ pub enum Installation {
     NotInstalled { why: String },
 }
 
+/// Update instructions for copies that lack an in-app installer.
+pub const fn manual_update_help() -> &'static str {
+    if cfg!(debug_assertions) {
+        "A development build: updates are off here."
+    } else if cfg!(target_os = "linux") {
+        "Download the next release. For a Debian package, use apt install \
+         with the downloaded .deb. For a tarball, run its install.sh."
+    } else {
+        "Download and install the next release to update this copy."
+    }
+}
+
 /// Reads the manifest beside the executable. Local files only.
 /// Read once: an update replaces this process rather than changing its
 /// manifest under it, and the Updates panel asks on every frame it draws.
