@@ -1740,21 +1740,24 @@ fn walk_tree(
             // Pool-sized fixed scans need no admission lock or ready queue.
             // Workers walk locally in DFS order and only spawn surplus
             // subdirectories when in-flight tasks fall below the target.
-            let inflight = AtomicUsize::new(0);
-            let spawn_target = if threads.max_threads <= 1 {
-                1
-            } else {
-                threads.max_threads * 4
+            let fixed = FixedScan {
+                inflight: AtomicUsize::new(0),
+                spawn_target: if threads.max_threads <= 1 {
+                    1
+                } else {
+                    threads.max_threads * 4
+                },
+                #[cfg(target_os = "macos")]
+                fd_budget: FdBudget::for_workers(threads.max_threads),
             };
             rayon::scope(|scope| {
-                let _guard = InflightGuard::acquire(&inflight);
+                let _guard = InflightGuard::acquire(&fixed.inflight);
                 dispatch_fixed(
                     scope,
                     Arc::clone(&root_dir),
                     context,
                     sink,
-                    &inflight,
-                    spawn_target,
+                    &fixed,
                 );
             });
         } else {
@@ -1871,15 +1874,108 @@ impl Tally {
     }
 }
 
-/// Cap cached ancestor directory descriptors per worker thread so even a
-/// default macOS soft `RLIMIT_NOFILE` of 256 cannot be exhausted across
-/// concurrent workers; `EMFILE`/`ENFILE` still triggers an immediate drain.
+/// Per-worker cap on cached ancestor directory descriptors on macOS.
+/// Combined with the scan-wide [`FdBudget`] derived from `RLIMIT_NOFILE`,
+/// concurrent workers cannot exhaust the process soft FD limit.
 #[cfg(target_os = "macos")]
 const MAX_OPEN_FDS: usize = 24;
 
 /// Maximum directories batched in one top-level preview bucket before
 /// flushing progress counters and the preview lock.
 const TALLY_DIRS_EVERY: usize = 64;
+
+/// Compute the scan-wide cached ancestor-FD cap from the soft `RLIMIT_NOFILE`.
+/// Leaves headroom for the rest of the process (GPUI/Metal/MCP/spill/stdio)
+/// plus two live descriptors per worker (active `ReadDir` + in-flight `openat`).
+#[cfg(any(target_os = "macos", test))]
+fn scan_fd_budget(soft_limit: Option<u64>, workers: usize) -> usize {
+    const PROCESS_FD_HEADROOM: usize = 96;
+    const MAX_TOTAL_CACHED_FDS: usize = 192;
+    let limit = soft_limit
+        .and_then(|value| usize::try_from(value).ok())
+        .unwrap_or(256);
+    let reserved =
+        PROCESS_FD_HEADROOM.saturating_add(workers.saturating_mul(2));
+    limit.saturating_sub(reserved).min(MAX_TOTAL_CACHED_FDS)
+}
+
+#[cfg(target_os = "macos")]
+struct FdBudget {
+    open: AtomicUsize,
+    limit: usize,
+    exhausted: AtomicBool,
+}
+
+#[cfg(target_os = "macos")]
+impl FdBudget {
+    fn for_workers(workers: usize) -> Self {
+        let soft =
+            rustix::process::getrlimit(rustix::process::Resource::Nofile)
+                .current;
+        Self::with_limit(scan_fd_budget(soft, workers))
+    }
+
+    const fn with_limit(limit: usize) -> Self {
+        Self {
+            open: AtomicUsize::new(0),
+            limit,
+            exhausted: AtomicBool::new(false),
+        }
+    }
+
+    fn try_reserve(&self) -> bool {
+        if self.limit == 0 || self.exhausted.load(Ordering::Relaxed) {
+            return false;
+        }
+        self.open
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < self.limit).then_some(current + 1)
+            })
+            .is_ok()
+    }
+
+    fn trip(&self) {
+        self.exhausted.store(true, Ordering::Relaxed);
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted.load(Ordering::Relaxed)
+    }
+
+    fn open_count(&self) -> usize {
+        self.open.load(Ordering::Acquire)
+    }
+}
+
+/// RAII wrapper for a cached ancestor directory descriptor counted against
+/// [`FdBudget`], guaranteeing release even on early returns or panics.
+#[cfg(target_os = "macos")]
+struct CachedFd<'a> {
+    fd: OwnedFd,
+    budget: &'a FdBudget,
+}
+
+#[cfg(target_os = "macos")]
+impl std::os::fd::AsFd for CachedFd<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for CachedFd<'_> {
+    fn drop(&mut self) {
+        self.budget.open.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Shared coordination state for a fixed-pool scan.
+struct FixedScan {
+    inflight: AtomicUsize,
+    spawn_target: usize,
+    #[cfg(target_os = "macos")]
+    fd_budget: FdBudget,
+}
 
 #[cfg(target_os = "macos")]
 type OpenedDir = Option<Result<OwnedFd, rustix::io::Errno>>;
@@ -1915,7 +2011,8 @@ impl LocalSubdir {
     }
 }
 
-struct LocalFrame<'h> {
+#[cfg(target_os = "macos")]
+struct LocalFrame<'scope, 'h> {
     name: Box<str>,
     depth: usize,
     followed: bool,
@@ -1928,8 +2025,21 @@ struct LocalFrame<'h> {
     /// spawns work onto Rayon. Its `pending` count retains `+1` for this
     /// local worker until the frame is popped.
     pending: Option<Arc<PendingDir<'h>>>,
-    #[cfg(target_os = "macos")]
-    fd: Option<OwnedFd>,
+    fd: Option<CachedFd<'scope>>,
+}
+
+#[cfg(not(target_os = "macos"))]
+struct LocalFrame<'scope, 'h> {
+    name: Box<str>,
+    depth: usize,
+    followed: bool,
+    read_error: bool,
+    child_clone_policy: ClonePolicy,
+    packed_leaves: Option<PackedLeaves<'h>>,
+    children: Vec<Built<'h>>,
+    subdirs: Vec<LocalSubdir>,
+    pending: Option<Arc<PendingDir<'h>>>,
+    _scope: std::marker::PhantomData<&'scope ()>,
 }
 
 struct LocalWalk<'scope, 'h> {
@@ -1938,9 +2048,10 @@ struct LocalWalk<'scope, 'h> {
     tally: Tally,
     batched_dirs: usize,
     found_buf: Vec<Leaf>,
-    stack: Vec<LocalFrame<'h>>,
+    stack: Vec<LocalFrame<'scope, 'h>>,
     #[cfg(target_os = "macos")]
     open_fds: usize,
+    fixed: &'scope FixedScan,
     context: &'scope WalkContext,
     sink: &'scope Sink<'h>,
 }
@@ -1991,15 +2102,22 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                 );
                 match result {
                     Err(err)
-                        if self.open_fds > 0
-                            && err.raw_os_error().is_some_and(|code| {
-                                code == rustix::io::Errno::MFILE.raw_os_error()
-                                    || code
-                                        == rustix::io::Errno::NFILE
-                                            .raw_os_error()
-                            }) =>
+                        if err.raw_os_error().is_some_and(|code| {
+                            code == rustix::io::Errno::MFILE.raw_os_error()
+                                || code
+                                    == rustix::io::Errno::NFILE.raw_os_error()
+                        }) =>
                     {
+                        let had_cached = self.open_fds > 0
+                            || self.fixed.fd_budget.open_count() > 0;
+                        self.fixed.fd_budget.trip();
                         self.close_stack_fds();
+                        if !had_cached {
+                            return Err(err);
+                        }
+                        if self.fixed.fd_budget.open_count() > 0 {
+                            thread::yield_now();
+                        }
                         list(
                             &self.cur_path,
                             self.context.volume.get().copied(),
@@ -2039,7 +2157,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         clone_policy: ClonePolicy,
         pending: Option<Arc<PendingDir<'h>>>,
         opened_fd: OpenedDir,
-    ) -> LocalFrame<'h> {
+    ) -> LocalFrame<'scope, 'h> {
         let mut subdirs = Vec::new();
         let mut leaves = Vec::new();
         let mut read_error = false;
@@ -2128,8 +2246,12 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                 if !self.context.cancelled()
                     && self.open_fds < MAX_OPEN_FDS
                     && subdirs.iter().any(|sub| !sub.followed)
+                    && self.fixed.fd_budget.try_reserve()
                 {
-                    keep_fd = Some(entries.into_fd());
+                    keep_fd = Some(CachedFd {
+                        fd: entries.into_fd(),
+                        budget: &self.fixed.fd_budget,
+                    });
                     self.open_fds += 1;
                 }
             }
@@ -2176,6 +2298,8 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
             pending,
             #[cfg(target_os = "macos")]
             fd: keep_fd,
+            #[cfg(not(target_os = "macos"))]
+            _scope: std::marker::PhantomData,
         }
     }
 
@@ -2205,15 +2329,11 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         }
     }
 
-    fn spawn_surplus(
-        &mut self,
-        scope: &Scope<'scope>,
-        inflight: &'scope AtomicUsize,
-        spawn_target: usize,
-    ) {
+    fn spawn_surplus(&mut self, scope: &Scope<'scope>) {
         let top_idx = self.stack.len() - 1;
+        let fixed = self.fixed;
         if self.stack[top_idx].subdirs.len() <= 1
-            || inflight.load(Ordering::Relaxed) >= spawn_target
+            || fixed.inflight.load(Ordering::Relaxed) >= fixed.spawn_target
         {
             return;
         }
@@ -2229,7 +2349,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         let context = self.context;
         let sink = self.sink;
         while self.stack[top_idx].subdirs.len() > 1
-            && inflight.load(Ordering::Relaxed) < spawn_target
+            && fixed.inflight.load(Ordering::Relaxed) < fixed.spawn_target
         {
             if context.cancelled() {
                 break;
@@ -2247,17 +2367,10 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
             child_pd.followed = subdir.followed;
             child_pd.clone_policy = child_clone_policy;
             let child_pd = Arc::new(child_pd);
-            let guard = InflightGuard::acquire(inflight);
+            let guard = InflightGuard::acquire(&fixed.inflight);
             scope.spawn(move |scope| {
                 let _guard = guard;
-                dispatch_fixed(
-                    scope,
-                    child_pd,
-                    context,
-                    sink,
-                    inflight,
-                    spawn_target,
-                );
+                dispatch_fixed(scope, child_pd, context, sink, fixed);
             });
         }
     }
@@ -2360,6 +2473,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                 Some(Err(
                     rustix::io::Errno::MFILE | rustix::io::Errno::NFILE,
                 )) => {
+                    self.fixed.fd_budget.trip();
                     self.close_stack_fds();
                     None
                 }
@@ -2405,8 +2519,7 @@ fn dispatch_fixed<'scope, 'h: 'scope>(
     task_root: Arc<PendingDir<'h>>,
     context: &'scope WalkContext,
     sink: &'scope Sink<'h>,
-    inflight: &'scope AtomicUsize,
-    spawn_target: usize,
+    fixed: &'scope FixedScan,
 ) {
     if context.cancelled() {
         signal_done(&task_root, sink);
@@ -2428,6 +2541,7 @@ fn dispatch_fixed<'scope, 'h: 'scope>(
         stack: Vec::with_capacity(16),
         #[cfg(target_os = "macos")]
         open_fds: 0,
+        fixed,
         context,
         sink,
     };
@@ -2453,11 +2567,15 @@ fn dispatch_fixed<'scope, 'h: 'scope>(
     local.stack.push(root_frame);
 
     while let Some(top_idx) = local.stack.len().checked_sub(1) {
+        #[cfg(target_os = "macos")]
+        if local.open_fds > 0 && fixed.fd_budget.is_exhausted() {
+            local.close_stack_fds();
+        }
         if context.cancelled() || local.stack[top_idx].subdirs.is_empty() {
             local.pop_frame(root_depth);
             continue;
         }
-        local.spawn_surplus(scope, inflight, spawn_target);
+        local.spawn_surplus(scope);
         if context.cancelled() {
             continue;
         }
@@ -4254,6 +4372,65 @@ mod tests {
                 "preview mismatch for {threads:?}"
             );
         }
+    }
+
+    #[test]
+    fn scan_fd_budget_preserves_process_and_worker_headroom() {
+        // Default macOS soft RLIMIT_NOFILE = 256: even Aggressive (8) and
+        // DrainMyBattery (18, 24, 64) leave >= 96 process FDs + 2 per worker.
+        for workers in [1_usize, 4, 8, 12, 18, 24, 64, 128] {
+            for soft in [64_u64, 128, 256, 512, 1024, 10_240] {
+                let budget = scan_fd_budget(Some(soft), workers);
+                assert!(budget <= 192);
+                let reserved = 96 + workers * 2;
+                if soft as usize <= reserved {
+                    assert_eq!(budget, 0, "soft={soft} workers={workers}");
+                } else {
+                    assert!(
+                        budget + reserved <= soft as usize,
+                        "soft={soft} workers={workers} budget={budget}"
+                    );
+                }
+            }
+        }
+        // Unknown limit falls back conservatively to 256.
+        assert_eq!(scan_fd_budget(None, 18), scan_fd_budget(Some(256), 18));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fd_budget_enforces_shared_cap_raii_drop_and_trip() {
+        let temp = TempDir::new().expect("tempdir");
+        let budget = FdBudget::with_limit(2);
+        assert!(budget.try_reserve());
+        let fd1 = CachedFd {
+            fd: open_directory(temp.path()).expect("open 1"),
+            budget: &budget,
+        };
+        assert!(budget.try_reserve());
+        let fd2 = CachedFd {
+            fd: open_directory(temp.path()).expect("open 2"),
+            budget: &budget,
+        };
+        assert_eq!(budget.open_count(), 2);
+        assert!(!budget.try_reserve(), "cap must block third reservation");
+
+        drop(fd1);
+        assert_eq!(budget.open_count(), 1);
+        assert!(budget.try_reserve());
+        let fd3 = CachedFd {
+            fd: open_directory(temp.path()).expect("open 3"),
+            budget: &budget,
+        };
+        assert_eq!(budget.open_count(), 2);
+
+        // Tripping disables all future reservations even after FDs drop.
+        budget.trip();
+        assert!(budget.is_exhausted());
+        drop(fd2);
+        drop(fd3);
+        assert_eq!(budget.open_count(), 0);
+        assert!(!budget.try_reserve());
     }
 
     /// A real whole-disk scan, run by hand: `cargo test -p disktree-core

@@ -505,22 +505,42 @@ fn resolve(
     }
     if flags & FULL_SHARE != 0 {
         // When the bulk listing already delivered `EF_SHARES_ALL_BLOCKS`,
-        // `REFCNT >= 2`, and `DATAALLOCSIZE`, every block in the data fork is
-        // shared and zero follow-up syscalls are needed.
+        // `REFCNT`, and `DATAALLOCSIZE`:
+        // - `references >= 2`: every data block is shared with another live
+        //   file -> zero follow-up syscalls and seed `clone_cache`.
+        // - `references == 1`: shared only with an APFS snapshot (uncacheable);
+        //   zero-byte data forks need 0 syscalls, non-zero ones skip the
+        //   redundant `private = false` probe and query only `PRIVATESIZE`.
         if measured.is_none()
             && let (Some(references), Some(data_bytes)) =
                 (references, data_bytes)
-            && references >= 2
         {
-            let info = CloneInfo {
-                device,
-                id,
-                references,
-                private_bytes: Some(0),
-                data_bytes,
-            };
-            let hit = cache.seed(device, id, inode, links, info);
-            return (Some(info), hit);
+            if references >= 2 {
+                let info = CloneInfo {
+                    device,
+                    id,
+                    references,
+                    private_bytes: Some(0),
+                    data_bytes,
+                };
+                let hit = cache.seed(device, id, inode, links, info);
+                return (Some(info), hit);
+            }
+            if references == 1 {
+                if data_bytes == 0 {
+                    return (
+                        Some(CloneInfo {
+                            device,
+                            id,
+                            references: 1,
+                            private_bytes: Some(0),
+                            data_bytes: 0,
+                        }),
+                        false,
+                    );
+                }
+                return (Some(read_private(1, data_bytes)), false);
+            }
         }
         let mut missed = measured.is_some();
         let measure = || {
@@ -1287,25 +1307,30 @@ fn private_info_at(
     if !skip_probe {
         let sampled =
             clone_metadata_at(dir_fd, name, dir, device, inode, id, false);
-        if sampled.0.private_bytes.is_some() {
-            return sampled;
+        if sampled.info.private_bytes.is_some() {
+            return (sampled.info, sampled.flags);
         }
         // A file that vanished or changed identity (`flags == None`) stops.
-        let Some(flags) = sampled.1 else {
-            return sampled;
+        let Some(flags) = sampled.flags else {
+            return (sampled.info, None);
         };
         // In `resolve`, a file with `MAY_SHARE == 0` is discarded immediately
         // and never needs an extent walk (`fs_count_freeable_blocks_in_dstream`).
         if skip_plain && flags & MAY_SHARE == 0 {
-            return sampled;
+            return (sampled.info, Some(flags));
         }
-        // Partial clone whose `references` and `data_bytes` we just fetched:
-        // zero allocated data blocks cannot have positive private bytes, and
-        // non-zero ones only need `ATTR_CMNEXT_PRIVATESIZE` (not a second
-        // `get_dstream_id_refcnt` lookup).
-        if flags & FULL_SHARE == 0 && sampled.0.references > 0 {
-            if sampled.0.data_bytes == 0 {
-                let mut info = sampled.0;
+        // Partial clone whose `references` and `ATTR_FILE_DATAALLOCSIZE` we
+        // both received: zero allocated data blocks cannot have positive
+        // private bytes, and non-zero ones only need `ATTR_CMNEXT_PRIVATESIZE`
+        // (not a second `get_dstream_id_refcnt` lookup). If
+        // `ATTR_FILE_DATAALLOCSIZE` was omitted, fall through to the full
+        // private-size query so an omitted attribute is never mistaken for 0.
+        if flags & FULL_SHARE == 0
+            && sampled.has_data_bytes
+            && sampled.info.references > 0
+        {
+            if sampled.info.data_bytes == 0 {
+                let mut info = sampled.info;
                 info.private_bytes = Some(0);
                 return (info, Some(flags));
             }
@@ -1313,16 +1338,17 @@ fn private_info_at(
                 dir_fd,
                 name,
                 dir,
-                sampled.0.device,
+                sampled.info.device,
                 inode,
                 id,
-                sampled.0.references,
-                sampled.0.data_bytes,
+                sampled.info.references,
+                sampled.info.data_bytes,
             );
             return (info, Some(flags));
         }
     }
-    clone_metadata_at(dir_fd, name, dir, device, inode, id, true)
+    let full = clone_metadata_at(dir_fd, name, dir, device, inode, id, true);
+    (full.info, full.flags)
 }
 
 /// Path-based entry point retained for followed symlinks and unit tests.
@@ -1445,6 +1471,15 @@ fn decode_private_size_only(
     }
 }
 
+struct DecodedClone {
+    info: CloneInfo,
+    flags: Option<u64>,
+    /// True only when `ATTR_FILE_DATAALLOCSIZE` was present in `returned_attrs`
+    /// and decoded cleanly, distinguishing a genuine 0-byte data fork from an
+    /// omitted attribute.
+    has_data_bytes: bool,
+}
+
 fn clone_metadata_at(
     dir_fd: Option<BorrowedFd<'_>>,
     name: &OsStr,
@@ -1453,15 +1488,19 @@ fn clone_metadata_at(
     inode: u64,
     id: u64,
     private: bool,
-) -> (CloneInfo, Option<u64>) {
+) -> DecodedClone {
     #[cfg(test)]
     if private {
         PRIVATE_READS.with(|reads| reads.set(reads.get() + 1));
     }
-    let info = CloneInfo {
-        device,
-        id,
-        ..CloneInfo::default()
+    let fallback = DecodedClone {
+        info: CloneInfo {
+            device,
+            id,
+            ..CloneInfo::default()
+        },
+        flags: None,
+        has_data_bytes: false,
     };
     // Re-read identity alongside private size: a replacement between the
     // listing/stat and this call must not receive the old file's estimate.
@@ -1481,7 +1520,7 @@ fn clone_metadata_at(
         let Some(result) =
             call_getattrlist(dir_fd, name, dir, &mut request, &mut buffer)
         else {
-            return (info, None);
+            return fallback;
         };
         if result == 0 {
             break;
@@ -1492,7 +1531,7 @@ fn clone_metadata_at(
             request.forkattr &= !REFCNT;
             continue;
         }
-        return (info, None);
+        return fallback;
     }
     decode_clone_metadata(&buffer, device, inode, id, private)
 }
@@ -1509,7 +1548,9 @@ fn clone_metadata(
         (Some(parent), Some(name)) => (parent, name),
         _ => (Path::new(""), path.as_os_str()),
     };
-    clone_metadata_at(None, name, dir, device, inode, id, private)
+    let decoded =
+        clone_metadata_at(None, name, dir, device, inode, id, private);
+    (decoded.info, decoded.flags)
 }
 
 fn decode_clone_metadata(
@@ -1518,17 +1559,22 @@ fn decode_clone_metadata(
     inode: u64,
     id: u64,
     private: bool,
-) -> (CloneInfo, Option<u64>) {
+) -> DecodedClone {
     let mut info = CloneInfo {
         device,
         id,
         ..CloneInfo::default()
     };
+    let fallback = |info| DecodedClone {
+        info,
+        flags: None,
+        has_data_bytes: false,
+    };
     let Some(length) = clone_read_u32(buffer, 0) else {
-        return (info, None);
+        return fallback(info);
     };
     let Some(buffer) = buffer.get(..length as usize) else {
-        return (info, None);
+        return fallback(info);
     };
     let common = clone_read_u32(buffer, 4).unwrap_or(0);
     let files = clone_read_u32(buffer, 16).unwrap_or(0);
@@ -1536,7 +1582,7 @@ fn decode_clone_metadata(
     if common & libc::ATTR_CMN_FILEID == 0
         || clone_read_u64(buffer, 24) != Some(inode)
     {
-        return (info, None);
+        return fallback(info);
     }
     // Packed order includes realdevid before cloneid, even when unavailable.
     // PACK_INVAL_ATTRS reserves its slot; ordinary st_dev can alias APFS
@@ -1548,20 +1594,27 @@ fn decode_clone_metadata(
         0
     };
     if device != 0 && device != real_device {
-        return (info, None);
+        return fallback(info);
     }
     info.device = real_device;
     if extended & libc::ATTR_CMNEXT_CLONEID == 0
         || clone_read_u64(buffer, after_private + 4) != Some(id)
     {
-        return (info, None);
+        return fallback(info);
     }
     if extended & libc::ATTR_CMNEXT_PRIVATESIZE != 0 {
         info.private_bytes = clone_read_u64(buffer, 40);
     }
-    if files & libc::ATTR_FILE_DATAALLOCSIZE != 0 {
-        info.data_bytes = clone_read_u64(buffer, 32).unwrap_or(0);
-    }
+    let has_data_bytes = if files & libc::ATTR_FILE_DATAALLOCSIZE != 0 {
+        if let Some(bytes) = clone_read_u64(buffer, 32) {
+            info.data_bytes = bytes;
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if extended & REFCNT != 0 {
         info.references =
             clone_read_u32(buffer, after_private + 20).unwrap_or(0);
@@ -1578,11 +1631,15 @@ fn decode_clone_metadata(
     if !private
         && flags.is_some_and(|flags| flags & FULL_SHARE != 0)
         && info.references >= 2
-        && files & libc::ATTR_FILE_DATAALLOCSIZE != 0
+        && has_data_bytes
     {
         info.private_bytes = Some(0);
     }
-    (info, flags)
+    DecodedClone {
+        info,
+        flags,
+        has_data_bytes,
+    }
 }
 
 fn clone_read_u32(bytes: &[u8], at: usize) -> Option<u32> {
@@ -1688,7 +1745,8 @@ mod clone_tests {
         record[60..64].copy_from_slice(&2_u32.to_ne_bytes());
         let decode =
             |record: &[u8]| decode_clone_metadata(record, 7, 11, 10, false);
-        assert_eq!(decode(&record).0.private_bytes, Some(0));
+        assert_eq!(decode(&record).info.private_bytes, Some(0));
+        assert!(decode(&record).has_data_bytes);
         // PACK_INVAL_ATTRS retains a slot even when its bit is absent.
         // Stale bytes in that slot cannot establish sharing.
         for (at, mask) in [
@@ -1702,15 +1760,31 @@ mod clone_tests {
             let mut missing = record;
             let bits = clone_read_u32(&missing, at).expect("bitmap") & !mask;
             missing[at..at + 4].copy_from_slice(&bits.to_ne_bytes());
-            assert_eq!(decode(&missing).0.private_bytes, None);
+            let decoded = decode(&missing);
+            assert_eq!(decoded.info.private_bytes, None);
+            if mask == libc::ATTR_FILE_DATAALLOCSIZE {
+                assert!(!decoded.has_data_bytes);
+            }
         }
+        // Partial clone with omitted ATTR_FILE_DATAALLOCSIZE must report
+        // `has_data_bytes == false` so `private_info_at` never mistakes the
+        // default 0 for a genuinely 0-byte data fork.
+        let mut partial_missing_data = record;
+        partial_missing_data[16..20].copy_from_slice(&0_u32.to_ne_bytes());
+        partial_missing_data[32..40].copy_from_slice(&0_u64.to_ne_bytes());
+        partial_missing_data[52..60].copy_from_slice(&MAY_SHARE.to_ne_bytes());
+        partial_missing_data[60..64].copy_from_slice(&1_u32.to_ne_bytes());
+        let decoded_partial = decode(&partial_missing_data);
+        assert!(!decoded_partial.has_data_bytes);
+        assert_eq!(decoded_partial.info.private_bytes, None);
+        assert_eq!(decoded_partial.flags, Some(MAY_SHARE));
         for at in [24, 40, 44, 52, 60] {
             let mut changed = record;
             changed[at..at + 4].copy_from_slice(&0_u32.to_ne_bytes());
-            assert_eq!(decode(&changed).0.private_bytes, None);
+            assert_eq!(decode(&changed).info.private_bytes, None);
         }
         for length in 0..record.len() {
-            assert_eq!(decode(&record[..length]).0.private_bytes, None);
+            assert_eq!(decode(&record[..length]).info.private_bytes, None);
         }
     }
 
@@ -2372,8 +2446,14 @@ mod resolve_tests {
         let mut inode = 100;
         for id in 1..=rng.below(12) + 1 {
             let device = u64::from(!rng.percent(10));
-            let data = 4096 * (rng.below(4) + 1);
-            let kind = rng.below(3);
+            let kind = rng.below(4);
+            // Include genuine 0-byte data forks alongside non-zero forks for
+            // partial and snapshot-shared clones.
+            let data = if matches!(kind, 1 | 2) && rng.percent(25) {
+                0
+            } else {
+                4096 * (rng.below(4) + 1)
+            };
             let (references, flags, private, members) = match kind {
                 // A stream shared by files in the scan and maybe outside.
                 0 => {
@@ -2383,9 +2463,19 @@ mod resolve_tests {
                         u32::try_from(members + outside).expect("small");
                     (references.max(2), MAY_SHARE | FULL_SHARE, 0, members)
                 }
+                // Shared only with an APFS snapshot (`FULL_SHARE` + `refcnt == 1`).
+                1 => {
+                    let private =
+                        if data == 0 { 0 } else { rng.below(2) * 4096 };
+                    (1, MAY_SHARE | FULL_SHARE, private, 1)
+                }
                 // Cloned once, now alone: a modified clone or an original
                 // whose clones are gone.
-                1 => (1, 0x1, rng.below(2) * 4096, 1),
+                2 => {
+                    let private =
+                        if data == 0 { 0 } else { rng.below(2) * 4096 };
+                    (1, MAY_SHARE, private, 1)
+                }
                 // Never cloned.
                 _ => (1, 0, data, 1),
             };
@@ -2419,58 +2509,99 @@ mod resolve_tests {
         files
     }
 
-    /// Each file resolved in order with one cache, as a scan's listings
-    /// are: with the listing's flags or without; and the reads made, for
-    /// files that may share and files that never could.
-    fn run(files: &[File], flags: bool) -> (Vec<Option<CloneInfo>>, u64, u64) {
-        let cache = Cache::default();
-        let (mut sharing, mut plain) = (0, 0);
-        let found = files
-            .iter()
-            .map(|file| {
-                let reads = Cell::new(0);
-                let hints = Hints {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Flags,
+        FlagsBulk,
+        Ids,
+    }
+
+    struct RunResult {
+        found: Vec<Option<CloneInfo>>,
+        hits: Vec<bool>,
+        full_reads_sharing: u64,
+        full_reads_plain: u64,
+        private_reads: u64,
+    }
+
+    fn run_with_cache(files: &[File], mode: Mode, cache: &Cache) -> RunResult {
+        let (mut full_reads_sharing, mut full_reads_plain, mut private_reads) =
+            (0, 0, 0);
+        let mut found = Vec::with_capacity(files.len());
+        let mut hits = Vec::with_capacity(files.len());
+        for file in files {
+            let full_calls = Cell::new(0);
+            let priv_calls = Cell::new(0);
+            let hints = match mode {
+                Mode::Flags => Hints {
                     device: file.device,
                     id: file.id,
-                    flags: flags.then_some(file.flags),
+                    flags: Some(file.flags),
                     references: None,
                     data_bytes: None,
-                };
-                let (found, _) = resolve(
-                    hints,
-                    file.inode,
-                    file.links,
-                    file.allocated,
-                    &cache,
-                    || {
-                        reads.set(reads.get() + 1);
-                        file.read
-                    },
-                    |_, _| {
-                        reads.set(reads.get() + 1);
-                        file.read.0
-                    },
-                );
-                if file.flags & MAY_SHARE == 0 {
-                    plain += reads.get();
-                } else {
-                    sharing += reads.get();
-                }
-                found
-            })
-            .collect();
-        (found, sharing, plain)
+                },
+                Mode::FlagsBulk => Hints {
+                    device: file.device,
+                    id: file.id,
+                    flags: Some(file.flags),
+                    references: Some(file.read.0.references),
+                    data_bytes: Some(file.read.0.data_bytes),
+                },
+                Mode::Ids => Hints {
+                    device: file.device,
+                    id: file.id,
+                    flags: None,
+                    references: None,
+                    data_bytes: None,
+                },
+            };
+            let (info, cached) = resolve(
+                hints,
+                file.inode,
+                file.links,
+                file.allocated,
+                cache,
+                || {
+                    full_calls.set(full_calls.get() + 1);
+                    file.read
+                },
+                |references, data_bytes| {
+                    priv_calls.set(priv_calls.get() + 1);
+                    let mut out = file.read.0;
+                    out.references = references;
+                    out.data_bytes = data_bytes;
+                    out
+                },
+            );
+            if file.flags & MAY_SHARE == 0 {
+                full_reads_plain += full_calls.get();
+            } else {
+                full_reads_sharing += full_calls.get();
+            }
+            private_reads += priv_calls.get();
+            found.push(info);
+            hits.push(cached);
+        }
+        RunResult {
+            found,
+            hits,
+            full_reads_sharing,
+            full_reads_plain,
+            private_reads,
+        }
     }
 
     #[test]
     fn a_listing_without_flags_resolves_every_file_as_one_with_them() {
         for seed in 0..2000 {
             let files = world(&mut Rng::new(seed));
-            let (listed, listed_reads, never) = run(&files, true);
-            let (grouped, grouped_reads, plain_reads) = run(&files, false);
-            assert_eq!(never, 0, "seed {seed}");
+            let listed = run_with_cache(&files, Mode::Flags, &Cache::default());
+            let grouped = run_with_cache(&files, Mode::Ids, &Cache::default());
+            assert_eq!(listed.full_reads_plain, 0, "seed {seed}");
+            assert_eq!(listed.private_reads, 0, "seed {seed}");
+            assert_eq!(grouped.private_reads, 0, "seed {seed}");
             for ((file, listed), grouped) in
-                files.iter().zip(&listed).zip(&grouped)
+                files.iter().zip(&listed.found).zip(&grouped.found)
             {
                 if file.flags & MAY_SHARE == 0 && file.read.1.is_none() {
                     // Gone before it was read, and never a clone: without
@@ -2485,9 +2616,105 @@ mod resolve_tests {
             }
             // Files that may share are read no more often; a file never
             // cloned is read once a name, which the listing policy weighs.
-            assert_eq!(grouped_reads, listed_reads, "seed {seed}");
+            assert_eq!(
+                grouped.full_reads_sharing, listed.full_reads_sharing,
+                "seed {seed}"
+            );
             let plain = files.iter().filter(|f| f.flags & MAY_SHARE == 0);
-            assert_eq!(plain_reads, plain.count() as u64, "seed {seed}");
+            assert_eq!(
+                grouped.full_reads_plain,
+                plain.count() as u64,
+                "seed {seed}"
+            );
+
+            // Model-test `FlagsBulk` and `FlagsBulk -> Ids` cache seeding.
+            let shared_cache = Cache::default();
+            let bulk = run_with_cache(&files, Mode::FlagsBulk, &shared_cache);
+            // `FlagsBulk` never invokes `read_full` for any file whose bulk
+            // attributes are present (`FULL_SHARE` >= 2, `FULL_SHARE` == 1,
+            // partial clones, or plain files).
+            assert_eq!(bulk.full_reads_plain, 0, "seed {seed}");
+            assert_eq!(bulk.full_reads_sharing, 0, "seed {seed}");
+            let expected_private_reads = files
+                .iter()
+                .filter(|f| {
+                    f.flags & MAY_SHARE != 0
+                        && f.read.0.references == 1
+                        && f.read.0.data_bytes > 0
+                })
+                .count() as u64;
+            assert_eq!(
+                bulk.private_reads, expected_private_reads,
+                "seed {seed}"
+            );
+            for ((file, oracle), actual) in
+                files.iter().zip(&listed.found).zip(&bulk.found)
+            {
+                let bulk_zero_syscall = file.flags & MAY_SHARE != 0
+                    && ((file.flags & FULL_SHARE != 0
+                        && file.read.0.references >= 2)
+                        || (file.read.0.references == 1
+                            && file.read.0.data_bytes == 0));
+                if file.read.1.is_none() && bulk_zero_syscall {
+                    // Vanished after listing, but `FlagsBulk` resolved it
+                    // atomically from the listing without a follow-up call.
+                    let info = actual.expect("bulk resolved clone");
+                    assert_eq!(info.private_bytes, Some(0), "seed {seed}");
+                    assert_eq!(
+                        info.references, file.read.0.references,
+                        "seed {seed}"
+                    );
+                    assert_eq!(
+                        info.data_bytes, file.read.0.data_bytes,
+                        "seed {seed}"
+                    );
+                } else {
+                    assert_eq!(actual, oracle, "seed {seed}: {file:?}");
+                }
+            }
+
+            // Handoff: a second copy of live full-clone members listed in `Ids`
+            // mode reuses the groups seeded by `FlagsBulk` with zero reads when
+            // within the reference budget and without an unshared resource fork.
+            let second_copy: Vec<File> = files
+                .iter()
+                .filter(|f| {
+                    f.read.1.is_some()
+                        && f.flags & FULL_SHARE != 0
+                        && f.read.0.references >= 2
+                        && f.device != 0
+                        && f.allocated == f.read.0.data_bytes
+                })
+                .enumerate()
+                .map(|(offset, f)| {
+                    let mut copy = *f;
+                    copy.inode = 100_000 + offset as u64;
+                    copy.links = 1;
+                    copy
+                })
+                .collect();
+            let handoff =
+                run_with_cache(&second_copy, Mode::Ids, &shared_cache);
+            let handoff_oracle =
+                run_with_cache(&second_copy, Mode::Flags, &Cache::default());
+            assert_eq!(handoff.found, handoff_oracle.found, "seed {seed}");
+            assert_eq!(handoff.private_reads, 0, "seed {seed}");
+            // At least one seeded full-clone member reuses the cache when any
+            // group has remaining reference budget.
+            if !second_copy.is_empty()
+                && second_copy.iter().any(|f| {
+                    let seen_in_first = files
+                        .iter()
+                        .filter(|g| g.device == f.device && g.id == f.id)
+                        .count() as u32;
+                    f.read.0.references > seen_in_first
+                })
+            {
+                assert!(
+                    handoff.hits.iter().any(|hit| *hit),
+                    "seed {seed}: expected cache hit after FlagsBulk seed"
+                );
+            }
         }
     }
 }
