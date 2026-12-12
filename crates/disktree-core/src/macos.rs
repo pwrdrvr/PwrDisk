@@ -543,13 +543,23 @@ fn resolve(
             }
         }
         let mut missed = measured.is_some();
+        let mut measured_flags = None;
         let measure = || {
             missed = true;
-            measured.unwrap_or_else(|| read_full().0)
+            measured.unwrap_or_else(|| {
+                let (info, flags) = read_full();
+                measured_flags = Some(flags);
+                info
+            })
         };
         // A resource fork can differ even when the data fork is cloned. Reuse
         // only when the listing agrees with the cached data allocation.
         let info = cache.get(device, id, inode, links, allocated, measure);
+        if measured_flags
+            .is_some_and(|flags| flags.is_some_and(|f| f & MAY_SHARE == 0))
+        {
+            return (None, false);
+        }
         return (Some(info), !missed);
     }
     // Partial/modified clone (`MAY_SHARE` set, `FULL_SHARE` unset).
@@ -1288,6 +1298,57 @@ fn call_getattrlist(
 /// true for every original cloned file and every uncloned file). Plain files
 /// (`MAY_SHARE == 0`) and confirmed full clones (`FULL_SHARE` + `refcnt >= 2`)
 /// then skip APFS's expensive `fs_count_freeable_blocks_in_dstream` extent walk.
+fn private_info_with(
+    known_flags: Option<u64>,
+    skip_plain: bool,
+    probe: impl FnOnce() -> DecodedClone,
+    read_private_only: impl FnOnce(u64, u32, u64) -> CloneInfo,
+    read_full: impl FnOnce() -> DecodedClone,
+) -> (CloneInfo, Option<u64>) {
+    let skip_probe =
+        known_flags.is_some_and(|f| f & MAY_SHARE != 0 && f & FULL_SHARE == 0);
+    if !skip_probe {
+        let sampled = probe();
+        if sampled.info.private_bytes.is_some() {
+            return (sampled.info, sampled.flags);
+        }
+        // A file that vanished or changed identity (`flags == None`) stops.
+        let Some(flags) = sampled.flags else {
+            return (sampled.info, None);
+        };
+        // In `resolve`, a file with `MAY_SHARE == 0` is discarded immediately
+        // and never needs an extent walk (`fs_count_freeable_blocks_in_dstream`).
+        if skip_plain && flags & MAY_SHARE == 0 {
+            return (sampled.info, Some(flags));
+        }
+        // Partial or snapshot-shared clone (`FULL_SHARE` + `refcnt == 1`) whose
+        // `references` and `ATTR_FILE_DATAALLOCSIZE` we both received: zero
+        // allocated data blocks cannot have positive private bytes, and
+        // non-zero ones only need `ATTR_CMNEXT_PRIVATESIZE` (not a second
+        // `get_dstream_id_refcnt` lookup). If `ATTR_FILE_DATAALLOCSIZE` was
+        // omitted, fall through to the full private-size query so an omitted
+        // attribute is never mistaken for 0.
+        if flags & MAY_SHARE != 0
+            && sampled.has_data_bytes
+            && sampled.info.references > 0
+        {
+            if sampled.info.data_bytes == 0 {
+                let mut info = sampled.info;
+                info.private_bytes = Some(0);
+                return (info, Some(flags));
+            }
+            let info = read_private_only(
+                sampled.info.device,
+                sampled.info.references,
+                sampled.info.data_bytes,
+            );
+            return (info, Some(flags));
+        }
+    }
+    let full = read_full();
+    (full.info, full.flags)
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "internal syscall wrapper passing verified bulk-listing fields"
@@ -1302,53 +1363,17 @@ fn private_info_at(
     known_flags: Option<u64>,
     skip_plain: bool,
 ) -> (CloneInfo, Option<u64>) {
-    let skip_probe =
-        known_flags.is_some_and(|f| f & MAY_SHARE != 0 && f & FULL_SHARE == 0);
-    if !skip_probe {
-        let sampled =
-            clone_metadata_at(dir_fd, name, dir, device, inode, id, false);
-        if sampled.info.private_bytes.is_some() {
-            return (sampled.info, sampled.flags);
-        }
-        // A file that vanished or changed identity (`flags == None`) stops.
-        let Some(flags) = sampled.flags else {
-            return (sampled.info, None);
-        };
-        // In `resolve`, a file with `MAY_SHARE == 0` is discarded immediately
-        // and never needs an extent walk (`fs_count_freeable_blocks_in_dstream`).
-        if skip_plain && flags & MAY_SHARE == 0 {
-            return (sampled.info, Some(flags));
-        }
-        // Partial clone whose `references` and `ATTR_FILE_DATAALLOCSIZE` we
-        // both received: zero allocated data blocks cannot have positive
-        // private bytes, and non-zero ones only need `ATTR_CMNEXT_PRIVATESIZE`
-        // (not a second `get_dstream_id_refcnt` lookup). If
-        // `ATTR_FILE_DATAALLOCSIZE` was omitted, fall through to the full
-        // private-size query so an omitted attribute is never mistaken for 0.
-        if flags & FULL_SHARE == 0
-            && sampled.has_data_bytes
-            && sampled.info.references > 0
-        {
-            if sampled.info.data_bytes == 0 {
-                let mut info = sampled.info;
-                info.private_bytes = Some(0);
-                return (info, Some(flags));
-            }
-            let info = private_size_only_at(
-                dir_fd,
-                name,
-                dir,
-                sampled.info.device,
-                inode,
-                id,
-                sampled.info.references,
-                sampled.info.data_bytes,
-            );
-            return (info, Some(flags));
-        }
-    }
-    let full = clone_metadata_at(dir_fd, name, dir, device, inode, id, true);
-    (full.info, full.flags)
+    private_info_with(
+        known_flags,
+        skip_plain,
+        || clone_metadata_at(dir_fd, name, dir, device, inode, id, false),
+        |dev, refs, data_bytes| {
+            private_size_only_at(
+                dir_fd, name, dir, dev, inode, id, refs, data_bytes,
+            )
+        },
+        || clone_metadata_at(dir_fd, name, dir, device, inode, id, true),
+    )
 }
 
 /// Path-based entry point retained for followed symlinks and unit tests.
@@ -2716,5 +2741,170 @@ mod resolve_tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stale_cache_entry_with_uncloned_member_returns_none() {
+        let cache = Cache::default();
+        // Member 1 seeds clone group (device=1, id=10) as full-share.
+        let seeded = CloneInfo {
+            device: 1,
+            id: 10,
+            references: 2,
+            private_bytes: Some(0),
+            data_bytes: 8192,
+        };
+        assert!(!cache.seed(1, 10, 101, 1, seeded));
+
+        // Member 2 is listed in `Ids` mode (`flags: None`) with a resource fork
+        // (`allocated != data_bytes`), forcing a cache miss -> `read_full()`.
+        // Concurrently, Member 1 was unlinked so Member 2 is now a plain file
+        // (`flags = Some(0)`), and `private_info_at(..., skip_plain: true)`
+        // returns `(CloneInfo { private_bytes: None, references: 1, .. }, Some(0))`.
+        let plain_read = (
+            CloneInfo {
+                device: 1,
+                id: 10,
+                references: 1,
+                private_bytes: None,
+                data_bytes: 8192,
+            },
+            Some(0_u64),
+        );
+        let (actual, hit) = resolve(
+            Hints {
+                device: 1,
+                id: 10,
+                flags: None,
+                references: None,
+                data_bytes: None,
+            },
+            102,
+            1,
+            12_288,
+            &cache,
+            || plain_read,
+            |_, _| panic!("plain file must not call read_private"),
+        );
+        assert_eq!(
+            actual, None,
+            "plain file after stale cache hit must return None, not unknown clone"
+        );
+        assert!(!hit);
+    }
+
+    #[test]
+    fn private_info_routes_snapshot_shared_and_plain_files_cleanly() {
+        // Snapshot-shared (`FULL_SHARE` + `refcnt == 1`) with non-zero data:
+        // must use minimal `read_private_only` instead of redundant `read_full`.
+        let mut priv_calls = 0;
+        let mut full_calls = 0;
+        let (info, flags) = private_info_with(
+            Some(MAY_SHARE | FULL_SHARE),
+            true,
+            || DecodedClone {
+                info: CloneInfo {
+                    device: 1,
+                    id: 10,
+                    references: 1,
+                    private_bytes: None,
+                    data_bytes: 8192,
+                },
+                flags: Some(MAY_SHARE | FULL_SHARE),
+                has_data_bytes: true,
+            },
+            |device, references, data_bytes| {
+                priv_calls += 1;
+                CloneInfo {
+                    device,
+                    id: 10,
+                    references,
+                    private_bytes: Some(0),
+                    data_bytes,
+                }
+            },
+            || {
+                full_calls += 1;
+                panic!("snapshot-shared file must not pay redundant full read")
+            },
+        );
+        assert_eq!(priv_calls, 1);
+        assert_eq!(full_calls, 0);
+        assert_eq!(info.private_bytes, Some(0));
+        assert_eq!(flags, Some(MAY_SHARE | FULL_SHARE));
+
+        // Snapshot-shared (`FULL_SHARE` + `refcnt == 1`) with 0-byte data fork:
+        // must resolve in 0 follow-up calls.
+        let mut priv_calls = 0;
+        let mut full_calls = 0;
+        let (info, flags) = private_info_with(
+            Some(MAY_SHARE | FULL_SHARE),
+            true,
+            || DecodedClone {
+                info: CloneInfo {
+                    device: 1,
+                    id: 11,
+                    references: 1,
+                    private_bytes: None,
+                    data_bytes: 0,
+                },
+                flags: Some(MAY_SHARE | FULL_SHARE),
+                has_data_bytes: true,
+            },
+            |_, _, _| {
+                priv_calls += 1;
+                unreachable!()
+            },
+            || {
+                full_calls += 1;
+                unreachable!()
+            },
+        );
+        assert_eq!(priv_calls, 0);
+        assert_eq!(full_calls, 0);
+        assert_eq!(info.private_bytes, Some(0));
+        assert_eq!(flags, Some(MAY_SHARE | FULL_SHARE));
+
+        // Plain file (`MAY_SHARE == 0`) with `skip_plain == false` must not
+        // take the partial-clone shortcut.
+        let mut priv_calls = 0;
+        let mut full_calls = 0;
+        let (info, flags) = private_info_with(
+            None,
+            false,
+            || DecodedClone {
+                info: CloneInfo {
+                    device: 1,
+                    id: 12,
+                    references: 1,
+                    private_bytes: None,
+                    data_bytes: 4096,
+                },
+                flags: Some(0),
+                has_data_bytes: true,
+            },
+            |_, _, _| {
+                priv_calls += 1;
+                unreachable!("plain file must not take partial-clone shortcut")
+            },
+            || {
+                full_calls += 1;
+                DecodedClone {
+                    info: CloneInfo {
+                        device: 1,
+                        id: 12,
+                        references: 1,
+                        private_bytes: Some(4096),
+                        data_bytes: 4096,
+                    },
+                    flags: Some(0),
+                    has_data_bytes: true,
+                }
+            },
+        );
+        assert_eq!(priv_calls, 0);
+        assert_eq!(full_calls, 1);
+        assert_eq!(info.private_bytes, Some(4096));
+        assert_eq!(flags, Some(0));
     }
 }

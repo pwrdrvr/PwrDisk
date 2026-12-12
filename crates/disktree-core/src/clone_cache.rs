@@ -115,29 +115,43 @@ impl Cache {
         let key = (device, id);
         let mut shard = self.shard(key).lock().expect("clone cache");
         let alias_room = shard.aliases < self.alias_limit;
-        if let Some(sample) = shard.groups.get_mut(&key) {
-            if sample
-                .aliases
-                .as_deref()
-                .is_some_and(|set| set.contains(&inode))
-            {
-                return true;
-            }
-            if sample.remaining > 0 {
-                sample.remaining -= 1;
-            }
-            if links > 1
-                && alias_room
-                && sample
+        let existed = if let Some(sample) = shard.groups.get_mut(&key) {
+            if sample.data_bytes == info.data_bytes {
+                if sample
                     .aliases
-                    .get_or_insert_with(Box::default)
-                    .insert(inode)
-            {
-                shard.aliases += 1;
+                    .as_deref()
+                    .is_some_and(|set| set.contains(&inode))
+                {
+                    return true;
+                }
+                if sample.remaining > 0 {
+                    sample.remaining -= 1;
+                    if links > 1
+                        && alias_room
+                        && sample
+                            .aliases
+                            .get_or_insert_with(Box::default)
+                            .insert(inode)
+                    {
+                        shard.aliases += 1;
+                    }
+                    return true;
+                }
             }
-            return true;
-        }
-        if shard.groups.len() < self.group_limit && (links == 1 || alias_room) {
+            // Exhausted budget (`remaining == 0`, e.g. clone group grew) or
+            // changed `data_bytes`: refresh the sample like `Cache::get` so
+            // descendant `Clones::Ids` lookups reuse the fresh reference count.
+            if let Some(old) = shard.groups.remove(&key) {
+                shard.aliases -=
+                    old.aliases.as_deref().map_or(0, FxHashSet::len);
+            }
+            true
+        } else {
+            false
+        };
+        if shard.groups.len() < self.group_limit
+            && (links == 1 || shard.aliases < self.alias_limit)
+        {
             let aliases = if links > 1 {
                 let mut set = FxHashSet::default();
                 set.insert(inode);
@@ -156,7 +170,7 @@ impl Cache {
                 },
             );
         }
-        false
+        existed
     }
 
     /// A reference count is a reuse budget, not a permanent fact. A later
@@ -442,5 +456,102 @@ mod tests {
             sample(1, 42, 3)
         });
         assert!(measured, "cleared cache must measure again");
+    }
+
+    #[test]
+    fn seeded_group_growth_refreshes_budget_without_per_member_misses() {
+        for n in [32_u32, 64, 128] {
+            let cache = Cache::default();
+            // Initially 2 clones are seeded, exhausting `remaining` to 0.
+            assert!(!cache.seed(1, 50, 1, 1, sample(1, 50, 2)));
+            assert!(cache.seed(1, 50, 2, 1, sample(1, 50, 2)));
+
+            // Group later grows to `n` clones and a new member is observed in
+            // `FlagsBulk` with `references = n`. Subsequent `Ids` lookups must
+            // reuse the refreshed budget with zero `measure()` calls.
+            assert!(cache.seed(1, 50, 3, 1, sample(1, 50, n)));
+            let calls = Cell::new(0_u32);
+            for inode in 4..=n {
+                let info = cache.get(1, 50, u64::from(inode), 1, 4096, || {
+                    calls.set(calls.get() + 1);
+                    sample(1, 50, n)
+                });
+                assert_eq!(info.references, n);
+            }
+            assert_eq!(
+                calls.get(),
+                0,
+                "n={n}: refreshed seed must avoid per-member misses"
+            );
+        }
+    }
+
+    #[test]
+    fn seed_and_get_sequence_preserves_shard_invariants_under_tight_caps() {
+        let mut rng = crate::test_rng::Rng::new(7);
+        for _ in 0..128 {
+            let group_limit = (rng.below(4) + 1) as usize;
+            let alias_limit = (rng.below(4) + 1) as usize;
+            let cache = Cache {
+                group_limit,
+                alias_limit,
+                ..Cache::default()
+            };
+            for _ in 0..80 {
+                let op = rng.below(4);
+                let device = rng.below(3);
+                let id = rng.below(6);
+                let inode = rng.below(8);
+                let links = if rng.percent(35) { 2 } else { 1 };
+                let data_bytes = (rng.below(3) + 1) * 4096;
+                let refs = u32::try_from(rng.below(5)).expect("small");
+                let info = CloneInfo {
+                    device,
+                    id,
+                    references: refs,
+                    private_bytes: if rng.percent(80) {
+                        Some(0)
+                    } else {
+                        Some(4096)
+                    },
+                    data_bytes,
+                };
+                match op {
+                    0 => {
+                        let _ = cache.seed(device, id, inode, links, info);
+                    }
+                    1 => {
+                        let _ = cache.get(
+                            device,
+                            id,
+                            inode,
+                            links,
+                            data_bytes,
+                            || info,
+                        );
+                    }
+                    2 => {
+                        let _ = cache.shares_all(device, id);
+                    }
+                    _ => {
+                        if rng.percent(10) {
+                            cache.clear();
+                        }
+                    }
+                }
+                for shard in &cache.shards {
+                    let shard = shard.lock().expect("shard");
+                    assert!(shard.groups.len() <= group_limit);
+                    assert!(shard.aliases <= alias_limit);
+                    let actual_aliases: usize = shard
+                        .groups
+                        .values()
+                        .map(|s| s.aliases.as_deref().map_or(0, FxHashSet::len))
+                        .sum();
+                    assert_eq!(shard.aliases, actual_aliases);
+                    drop(shard);
+                }
+            }
+        }
     }
 }

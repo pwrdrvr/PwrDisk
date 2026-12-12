@@ -144,6 +144,8 @@ pub struct ScanProgress {
     pub(crate) thread_tuning_complete: AtomicBool,
     pub(crate) system_cpu_limited: AtomicBool,
     pub(crate) worker_transitions: AtomicU64,
+    #[cfg(test)]
+    promote_scans: AtomicUsize,
 }
 
 /// A point-in-time view of [`ScanProgress`].
@@ -1081,7 +1083,7 @@ fn list(
     _clones: bool,
     _clone_policy: ClonePolicy,
     _listed_dirs: bool,
-) -> io::Result<impl Iterator<Item = io::Result<Named>>> {
+) -> io::Result<impl Iterator<Item = io::Result<Named>> + use<>> {
     let entries = read_directory(path)?;
     Ok(entries.map(|entry| {
         entry.map(|entry| Named {
@@ -1945,6 +1947,31 @@ impl FdBudget {
     fn open_count(&self) -> usize {
         self.open.load(Ordering::Acquire)
     }
+
+    /// Wait briefly for other workers to release cached ancestor descriptors
+    /// after `trip()`, returning `true` once all cached FDs have drained.
+    fn wait_for_drain(&self, max_wait: std::time::Duration) -> bool {
+        if self.open_count() == 0 {
+            return true;
+        }
+        let deadline = std::time::Instant::now() + max_wait;
+        for spin in 0..8_u8 {
+            if self.open_count() == 0 {
+                return true;
+            }
+            if spin < 4 {
+                thread::yield_now();
+            } else if std::time::Instant::now() >= deadline {
+                break;
+            } else {
+                thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        while self.open_count() > 0 && std::time::Instant::now() < deadline {
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        self.open_count() == 0
+    }
 }
 
 /// RAII wrapper for a cached ancestor directory descriptor counted against
@@ -2049,6 +2076,10 @@ struct LocalWalk<'scope, 'h> {
     batched_dirs: usize,
     found_buf: Vec<Leaf>,
     stack: Vec<LocalFrame<'scope, 'h>>,
+    /// Number of bottom stack frames already promoted to `PendingDir`
+    /// (`stack[0]` is always promoted). Keeps `promote_stack` O(1) amortized
+    /// instead of rescanning from index 1 on every spawn.
+    promoted_len: usize,
     #[cfg(target_os = "macos")]
     open_fds: usize,
     fixed: &'scope FixedScan,
@@ -2071,7 +2102,17 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         for frame in &mut self.stack {
             if frame.fd.take().is_some() {
                 self.open_fds -= 1;
+                if self.open_fds == 0 {
+                    break;
+                }
             }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn release_if_exhausted(&mut self) {
+        if self.open_fds > 0 && self.fixed.fd_budget.is_exhausted() {
+            self.close_stack_fds();
         }
     }
 
@@ -2115,9 +2156,9 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                         if !had_cached {
                             return Err(err);
                         }
-                        if self.fixed.fd_budget.open_count() > 0 {
-                            thread::yield_now();
-                        }
+                        self.fixed.fd_budget.wait_for_drain(
+                            std::time::Duration::from_millis(25),
+                        );
                         list(
                             &self.cur_path,
                             self.context.volume.get().copied(),
@@ -2132,14 +2173,31 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         }
     }
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     fn open_listing(
-        &mut self,
+        &self,
         clones: bool,
         clone_policy: ClonePolicy,
         listed_dirs: bool,
         _opened_fd: OpenedDir,
-    ) -> io::Result<impl Iterator<Item = io::Result<impl Listed>>> {
+    ) -> io::Result<crate::windows::ReadDir> {
+        list(
+            &self.cur_path,
+            self.context.volume.get().copied(),
+            clones,
+            clone_policy,
+            listed_dirs,
+        )
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn open_listing(
+        &self,
+        clones: bool,
+        clone_policy: ClonePolicy,
+        listed_dirs: bool,
+        _opened_fd: OpenedDir,
+    ) -> io::Result<impl Iterator<Item = io::Result<Named>> + use<>> {
         list(
             &self.cur_path,
             self.context.volume.get().copied(),
@@ -2172,6 +2230,9 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
             .options
             .max_depth
             .is_none_or(|max_depth| depth < max_depth);
+
+        #[cfg(target_os = "macos")]
+        self.release_if_exhausted();
 
         #[cfg(target_os = "macos")]
         let mut keep_fd = None;
@@ -2232,6 +2293,8 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                             if self.tally.files + self.tally.dirs >= TALLY_EVERY
                             {
                                 self.flush_tally();
+                                #[cfg(target_os = "macos")]
+                                self.release_if_exhausted();
                             }
                         }
                         Err(error) => {
@@ -2304,7 +2367,13 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
     }
 
     fn promote_stack(&mut self) {
-        for idx in 1..self.stack.len() {
+        let start = self.promoted_len.max(1);
+        for idx in start..self.stack.len() {
+            #[cfg(test)]
+            self.context
+                .progress
+                .promote_scans
+                .fetch_add(1, Ordering::Relaxed);
             if self.stack[idx].pending.is_some() {
                 continue;
             }
@@ -2327,6 +2396,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                 .store(self.stack[idx].read_error, Ordering::Relaxed);
             self.stack[idx].pending = Some(Arc::new(pd));
         }
+        self.promoted_len = self.stack.len();
     }
 
     fn spawn_surplus(&mut self, scope: &Scope<'scope>) {
@@ -2380,6 +2450,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
         let mut frame = self.stack.pop().expect("non-empty stack");
         #[cfg(not(target_os = "macos"))]
         let frame = self.stack.pop().expect("non-empty stack");
+        self.promoted_len = self.promoted_len.min(self.stack.len());
         #[cfg(target_os = "macos")]
         if frame.fd.take().is_some() {
             self.open_fds -= 1;
@@ -2539,6 +2610,7 @@ fn dispatch_fixed<'scope, 'h: 'scope>(
         batched_dirs: 0,
         found_buf: Vec::new(),
         stack: Vec::with_capacity(16),
+        promoted_len: 1,
         #[cfg(target_os = "macos")]
         open_fds: 0,
         fixed,
@@ -4431,6 +4503,374 @@ mod tests {
         drop(fd3);
         assert_eq!(budget.open_count(), 0);
         assert!(!budget.try_reserve());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fd_budget_wait_for_drain_waits_for_other_worker_release() {
+        let temp = TempDir::new().expect("tempdir");
+        let budget = Arc::new(FdBudget::with_limit(2));
+        assert!(budget.try_reserve());
+        let fd = open_directory(temp.path()).expect("open");
+        let holder = Arc::clone(&budget);
+        let worker = thread::spawn(move || {
+            let cached = CachedFd {
+                fd,
+                budget: &holder,
+            };
+            while !holder.is_exhausted() {
+                thread::yield_now();
+            }
+            thread::sleep(std::time::Duration::from_millis(3));
+            drop(cached);
+        });
+        budget.trip();
+        assert!(
+            budget.wait_for_drain(std::time::Duration::from_millis(200)),
+            "wait_for_drain must observe concurrent worker FD release"
+        );
+        assert_eq!(budget.open_count(), 0);
+        worker.join().expect("worker");
+    }
+
+    #[test]
+    fn promote_stack_work_scales_linearly_with_depth() {
+        let mut counts = Vec::new();
+        for depth in [48_usize, 96, 192] {
+            let temp = TempDir::new().expect("tempdir");
+            let root = temp.path();
+            let mut cur = root.to_path_buf();
+            let mut expected_files = 0_u64;
+            for _ in 0..depth {
+                let side = cur.join("b");
+                fs::create_dir(&side).expect("mkdir side");
+                fs::write(side.join("f"), b"x").expect("write");
+                expected_files += 1;
+                cur = cur.join("a");
+                fs::create_dir(&cur).expect("mkdir deep");
+            }
+            let oracle = scan(
+                root,
+                ScanOptions {
+                    threads: fixed_threads(1),
+                    ..options()
+                },
+            )
+            .expect("oracle");
+            assert_eq!(oracle.root().files, expected_files);
+            let expected_sig = tree_signature(oracle.root());
+
+            let handle = ScanHandle::spawn(
+                root.to_path_buf(),
+                ScanOptions {
+                    threads: fixed_threads(4),
+                    ..options()
+                },
+            );
+            let actual = loop {
+                if let Some(outcome) = handle.poll() {
+                    break outcome.expect("parallel scan");
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let scans = handle.progress.promote_scans.load(Ordering::SeqCst);
+            assert_eq!(tree_signature(actual.root()), expected_sig);
+            counts.push((depth, scans));
+        }
+        // Every frame on a worker's stack may be promoted at most once, so
+        // total stack-slot inspections across the walk stay O(depth), never
+        // O(depth^2).
+        for &(depth, scans) in &counts {
+            assert!(
+                scans <= depth,
+                "quadratic promote_stack scans: depth={depth} scans={scans} series={counts:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    fn slow_fs_oracle(
+        root: &Path,
+        opts: &ScanOptions,
+    ) -> (u64, u64, u32, bool) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        #[derive(Default)]
+        struct OracleState {
+            seen_inodes: FxHashSet<(u64, u64)>,
+            seen_dirs: FxHashSet<(u64, u64)>,
+            bytes: u64,
+            files: u64,
+            dirs: u32,
+            unread: bool,
+        }
+
+        fn walk_oracle(
+            dir: &Path,
+            depth: usize,
+            opts: &ScanOptions,
+            state: &mut OracleState,
+        ) {
+            state.dirs += 1;
+            let Ok(entries) = fs::read_dir(dir) else {
+                state.unread = true;
+                return;
+            };
+            let descend = opts.max_depth.is_none_or(|m| depth < m);
+            for entry in entries {
+                let Ok(entry) = entry else {
+                    state.unread = true;
+                    continue;
+                };
+                let name = entry.file_name();
+                if !opts.include_hidden
+                    && name.to_string_lossy().starts_with('.')
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(lmeta) = fs::symlink_metadata(&path) else {
+                    state.unread = true;
+                    continue;
+                };
+                let ft = lmeta.file_type();
+                if ft.is_symlink() {
+                    if !opts.follow_links {
+                        let size = measure(&lmeta, opts.apparent_size);
+                        let key = (lmeta.dev(), lmeta.ino());
+                        let charge = !opts.dedup_hardlinks
+                            || lmeta.nlink() <= 1
+                            || state.seen_inodes.insert(key);
+                        if charge {
+                            state.bytes += size;
+                        }
+                        continue;
+                    }
+                    let meta = match fs::metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                            continue;
+                        }
+                        Err(_) => {
+                            state.unread = true;
+                            continue;
+                        }
+                    };
+                    if meta.is_dir() {
+                        if state.seen_dirs.insert((meta.dev(), meta.ino()))
+                            && descend
+                        {
+                            walk_oracle(&path, depth + 1, opts, state);
+                        }
+                        continue;
+                    }
+                    let size = measure(&meta, opts.apparent_size);
+                    state.files += 1;
+                    let key = (meta.dev(), meta.ino());
+                    if !opts.dedup_hardlinks || state.seen_inodes.insert(key) {
+                        state.bytes += size;
+                    }
+                } else if ft.is_dir() {
+                    if descend {
+                        walk_oracle(&path, depth + 1, opts, state);
+                    }
+                } else {
+                    let size = measure(&lmeta, opts.apparent_size);
+                    if ft.is_file() {
+                        state.files += 1;
+                    }
+                    let key = (lmeta.dev(), lmeta.ino());
+                    let track = opts.follow_links || lmeta.nlink() > 1;
+                    let charge = !opts.dedup_hardlinks
+                        || !track
+                        || state.seen_inodes.insert(key);
+                    if charge {
+                        state.bytes += size;
+                    }
+                }
+            }
+        }
+
+        let mut state = OracleState::default();
+        if opts.follow_links
+            && let Ok(meta) = fs::metadata(root)
+        {
+            state.seen_dirs.insert((meta.dev(), meta.ino()));
+        }
+        walk_oracle(root, 0, opts, &mut state);
+        (state.bytes, state.files, state.dirs, state.unread)
+    }
+
+    #[cfg(unix)]
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 32,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn fixed_and_adaptive_scans_match_filesystem_oracle_across_shapes(
+            ops in proptest::collection::vec(
+                (0_u8..7, 0_usize..8, 0_usize..6, 0_usize..4096),
+                1..40,
+            ),
+            include_hidden in proptest::bool::ANY,
+            dedup_hardlinks in proptest::bool::ANY,
+            follow_links in proptest::bool::ANY,
+            apparent_size in proptest::bool::ANY,
+            max_depth in proptest::option::of(0_usize..4),
+            lock_a_dir in proptest::bool::ANY,
+        ) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let temp = TempDir::new().expect("tempdir");
+            let outside = TempDir::new().expect("outside");
+            let outside_file = write(outside.path(), "ext.bin", 1337);
+            let root = temp.path();
+
+            let mut created_dirs = vec![root.to_path_buf()];
+            let mut created_files = Vec::new();
+            let mut locked_dir: Option<PathBuf> = None;
+
+            for (idx, (kind, parent_idx, name_idx, size)) in
+                ops.into_iter().enumerate()
+            {
+                let parent = &created_dirs[parent_idx % created_dirs.len()];
+                let prefix = if name_idx == 0 { ".h" } else { "e" };
+                let path = parent.join(format!("{prefix}{idx}"));
+                match kind {
+                    0 | 1 => {
+                        if fs::create_dir(&path).is_ok() {
+                            created_dirs.push(path);
+                        }
+                    }
+                    2 | 3 => {
+                        if fs::write(&path, vec![(idx % 251) as u8; size])
+                            .is_ok()
+                        {
+                            created_files.push(path);
+                        }
+                    }
+                    4 => {
+                        // Hardlink to an existing in-tree file or outside file.
+                        let target = if created_files.is_empty() || idx % 3 == 0
+                        {
+                            &outside_file
+                        } else {
+                            &created_files[idx % created_files.len()]
+                        };
+                        let _ = fs::hard_link(target, &path);
+                    }
+                    5 => {
+                        // Symlink to file, directory, root (loop), or dangling.
+                        let target: PathBuf = match name_idx % 4 {
+                            0 if !created_files.is_empty() => {
+                                created_files[idx % created_files.len()].clone()
+                            }
+                            1 => created_dirs[idx % created_dirs.len()].clone(),
+                            2 => root.to_path_buf(),
+                            _ => root.join("does-not-exist"),
+                        };
+                        let _ = std::os::unix::fs::symlink(target, &path);
+                    }
+                    _ => {
+                        // Empty directory or zero-byte file.
+                        if idx % 2 == 0 {
+                            let _ = fs::create_dir(&path);
+                        } else {
+                            let _ = fs::File::create(&path);
+                        }
+                    }
+                }
+            }
+
+            if lock_a_dir && created_dirs.len() > 1 {
+                let target = created_dirs[1].clone();
+                if fs::set_permissions(
+                    &target,
+                    fs::Permissions::from_mode(0o000),
+                )
+                .is_ok()
+                {
+                    locked_dir = Some(target);
+                }
+            }
+
+            let base_opts = ScanOptions {
+                apparent_size,
+                apfs_clone_metadata: false,
+                follow_links,
+                include_hidden,
+                one_filesystem: true,
+                max_depth,
+                dedup_hardlinks,
+                ..ScanOptions::default()
+            };
+
+            let (exp_bytes, exp_files, exp_dirs, exp_unread) =
+                slow_fs_oracle(root, &base_opts);
+
+            let mut results = Vec::new();
+            for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)] {
+                let opts = ScanOptions {
+                    threads,
+                    ..base_opts.clone()
+                };
+                let handle = ScanHandle::spawn(root.to_path_buf(), opts);
+                let tree = loop {
+                    if let Some(outcome) = handle.poll() {
+                        break outcome.expect("scan");
+                    }
+                    thread::sleep(std::time::Duration::from_millis(1));
+                };
+                results.push((threads, tree, handle.progress.preview()));
+            }
+
+            if let Some(target) = locked_dir {
+                let _ = fs::set_permissions(
+                    &target,
+                    fs::Permissions::from_mode(0o700),
+                );
+            }
+
+            let first_sig = tree_signature(results[0].1.root());
+            for (threads, tree, preview) in &results {
+                let r = tree.root();
+                proptest::prop_assert_eq!(
+                    (r.bytes, r.files, r.dirs, r.read_error()),
+                    (exp_bytes, exp_files, exp_dirs, exp_unread),
+                    "oracle mismatch for {:?}",
+                    threads
+                );
+                // Without hardlink dedup (or follow_links alias races), every
+                // directory's exact totals and structure must agree across all
+                // worker budgets and dispatchers.
+                if !dedup_hardlinks {
+                    proptest::prop_assert_eq!(
+                        tree_signature(r),
+                        first_sig.clone(),
+                        "tree mismatch for {:?}",
+                        threads
+                    );
+                }
+                let preview_bytes: u64 =
+                    preview.entries.iter().map(|e| e.bytes).sum();
+                if dedup_hardlinks {
+                    proptest::prop_assert!(
+                        preview_bytes >= exp_bytes,
+                        "preview_bytes={preview_bytes} < exp_bytes={exp_bytes}"
+                    );
+                } else {
+                    proptest::prop_assert_eq!(
+                        preview_bytes,
+                        exp_bytes,
+                        "preview bytes mismatch for {:?}",
+                        threads
+                    );
+                }
+            }
+        }
     }
 
     /// A real whole-disk scan, run by hand: `cargo test -p disktree-core

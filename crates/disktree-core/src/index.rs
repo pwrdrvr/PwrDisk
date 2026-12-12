@@ -3000,8 +3000,23 @@ impl Builder {
         let dir_name = lock_mu(&self.names).intern_dir(name, hash_name(name));
         let extra = self.alloc_extra(allocation, &facts);
         let dir_len = Store::index(child_dirs.len());
-        let first_dir = if child_dirs.is_empty() {
-            0
+        let slot = if child_dirs.is_empty() {
+            if let Some(bytes) = CompactBytes::try_inline(facts.bytes) {
+                DirSlot::with_bytes(
+                    dir_name, &facts, bytes, 0, 0, leaf_loc, leaf_len,
+                )
+            } else {
+                let mut d = lock_mu(&self.dirs);
+                DirSlot::new(
+                    dir_name,
+                    &facts,
+                    0,
+                    0,
+                    leaf_loc,
+                    leaf_len,
+                    &mut d.large_bytes,
+                )
+            }
         } else {
             let mut d = lock_mu(&self.dirs);
             let first = Store::index(d.dirs.len());
@@ -3011,19 +3026,16 @@ impl Builder {
                 Self::commit_dir_metadata(&mut d, child_id, &child);
                 d.dirs.push(child.slot);
             }
-            first
+            DirSlot::new(
+                dir_name,
+                &facts,
+                first,
+                dir_len,
+                leaf_loc,
+                leaf_len,
+                &mut d.large_bytes,
+            )
         };
-        let mut d = lock_mu(&self.dirs);
-        let slot = DirSlot::new(
-            dir_name,
-            &facts,
-            first_dir,
-            dir_len,
-            leaf_loc,
-            leaf_len,
-            &mut d.large_bytes,
-        );
-        drop(d);
         Self::built_dir(PendingDirNode {
             slot,
             files_overflow: (facts.files >= u64::from(u16::MAX))
