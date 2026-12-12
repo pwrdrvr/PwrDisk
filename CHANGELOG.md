@@ -7,6 +7,20 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.31.0
+
+- macOS scans - Scan APFS volumes with less CPU time and finish large
+  scans sooner. Headless local MCP scans now follow your saved Power
+  Efficiency setting.
+- Logs - Drag across line numbers to select whole lines, or select and
+  copy text directly. Selecting text pauses Live so it stays in view.
+- Linux updates - Check for Updates and Settings explain how to install
+  updates manually.
+- Debian and Ubuntu - After switching from a per-user install to the
+  Debian package, run `pwrdisk-migrate-local` to back up the old binary
+  and launcher and keep menu entries working. The command preserves
+  customized launchers.
+
 ## v0.30.0
 
 - Review and removal - Cache checks finish faster on large marked selections
