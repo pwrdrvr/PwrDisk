@@ -708,6 +708,7 @@ impl Session {
             include_hidden: !params.skip_hidden,
             one_filesystem: !params.cross_filesystems,
             max_depth: params.max_depth,
+            threads: disktree_core::power::saved_policy(),
             ..ScanOptions::default()
         };
         let request = Request::Scan {
@@ -4069,6 +4070,25 @@ mod tests {
 
     fn unlinked(dir: &Path) -> Session {
         Session::detached(endpoint(dir), None)
+    }
+
+    #[test]
+    fn local_scan_follows_saved_power_efficiency_policy() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut session = unlinked(temp.path());
+        let plan = session
+            .prepare_scan(&ScanParams {
+                path: Some(temp.path().to_path_buf()),
+                ..ScanParams::default()
+            })
+            .expect("prepare");
+        let ScanPlan::Local { options, .. } = plan else {
+            panic!("expected local scan plan: {plan:?}");
+        };
+        let expected = disktree_core::power::saved_policy();
+        assert_eq!(options.threads.max_threads, expected.max_threads);
+        assert_eq!(options.threads.adaptive, expected.adaptive);
+        assert_ne!(options.threads.max_threads, usize::MAX);
     }
 
     fn worktrees(root: &Path) -> Scan {
