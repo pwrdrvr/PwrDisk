@@ -523,6 +523,7 @@ impl WalkContext {
         dir: &mut PathBuf,
         entry: &mut impl Listed,
         dir_fd: DirFd<'_>,
+        descend: bool,
     ) -> Classified {
         let listing = match entry.listing() {
             Ok(listing) => listing,
@@ -568,6 +569,7 @@ impl WalkContext {
                     &path,
                     entry.take_name(),
                     exact_name,
+                    descend,
                 );
             }
             Listing::Directory => {
@@ -680,6 +682,7 @@ impl WalkContext {
         path: &Path,
         name: Box<str>,
         exact_name: Option<Box<OsStr>>,
+        descend: bool,
     ) -> Classified {
         if !self.options.follow_links {
             // Not followed: the link occupies only its target string, which
@@ -719,7 +722,10 @@ impl WalkContext {
             if is_dataless(&meta) {
                 return Classified::Skipped;
             }
-            if let Some(key) = identity_of(path, &meta)
+            // A cutoff link cannot visit the target. Leave its identity
+            // available for a shallower alias that can enter it.
+            if descend
+                && let Some(key) = identity_of(path, &meta)
                 && !lock(&self.visited_dirs).insert(key)
             {
                 return Classified::Skipped;
@@ -1648,7 +1654,7 @@ fn selected_leaf(
     let dir_fd = None;
     #[cfg(not(target_os = "macos"))]
     let dir_fd = ();
-    match context.classify(&mut dir, entry, dir_fd) {
+    match context.classify(&mut dir, entry, dir_fd, false) {
         Classified::Entry(leaf) => Ok(leaf),
         _ => Err(io::Error::other("Cannot measure selected entry")),
     }
@@ -2260,6 +2266,7 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
                                 &mut self.cur_path,
                                 &mut entry,
                                 dir_fd,
+                                descend,
                             ) {
                                 Classified::Subdirectory {
                                     name,
@@ -2717,6 +2724,11 @@ fn walk<'h>(
 
     let clones =
         context.options.apfs_clone_metadata && !context.options.apparent_size;
+    // A depth-limited scan still measures the directory's direct files.
+    let descend = context
+        .options
+        .max_depth
+        .is_none_or(|max_depth| dir.depth < max_depth);
     match list(
         &dir_path,
         context.volume.get().copied(),
@@ -2751,6 +2763,7 @@ fn walk<'h>(
                             &mut dir_path,
                             &mut entry,
                             dir_fd,
+                            descend,
                         ) {
                             Classified::Subdirectory {
                                 name,
@@ -2814,12 +2827,6 @@ fn walk<'h>(
         subdirectory_clone_policy(dir.clone_policy, &found)
     };
 
-    // A depth-limited scan still measures what is directly in the directory,
-    // it just does not descend further.
-    let descend = context
-        .options
-        .max_depth
-        .is_none_or(|max_depth| dir.depth < max_depth);
     // Sort direct leaves in place by `(Metric::Bytes desc, name asc)` and pack
     // them straight into the tree's 4 MiB leaf chunks before publishing child
     // tasks, so pending directories retain only an 8-byte handle and packing
@@ -4045,6 +4052,57 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_symlinks_do_not_hide_reachable_directory_aliases() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("scan");
+        let a = root.join("a");
+        let z = root.join("z");
+        fs::create_dir_all(a.join("inner")).expect("mkdir a/inner");
+        fs::create_dir_all(z.join("inner")).expect("mkdir z/inner");
+
+        // Each branch has a cutoff link to the other branch's shallow
+        // target, so either traversal order exercises the same rule.
+        let outside = temp.path().join("outside");
+        for (branch, other, target, size) in
+            [(&a, &z, "first", 310), (&z, &a, "second", 590)]
+        {
+            let target = outside.join(target);
+            write(&target, "file", size);
+            assert!(link_dir(&target, &branch.join("link")), "shallow link");
+            assert!(
+                link_dir(&target, &other.join("inner/link")),
+                "cutoff link"
+            );
+        }
+
+        let opts = ScanOptions {
+            follow_links: true,
+            max_depth: Some(2),
+            ..options()
+        };
+        let expected = (900, 2, 7, false);
+        for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)]
+        {
+            let tree = scan(
+                &root,
+                ScanOptions {
+                    threads,
+                    ..opts.clone()
+                },
+            )
+            .expect("scan");
+            let r = tree.root();
+            assert_eq!(
+                (r.bytes, r.files, r.dirs, r.read_error()),
+                expected,
+                "both shallow links must be scanned with {threads:?}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(slow_fs_oracle(&root, &opts), expected);
+    }
+
+    #[test]
     fn file_count_metric_ranks_by_entries() {
         let temp = TempDir::new().expect("tempdir");
         let root = temp.path();
@@ -4672,8 +4730,8 @@ mod tests {
                         }
                     };
                     if meta.is_dir() {
-                        if state.seen_dirs.insert((meta.dev(), meta.ino()))
-                            && descend
+                        if descend
+                            && state.seen_dirs.insert((meta.dev(), meta.ino()))
                         {
                             walk_oracle(&path, depth + 1, opts, state);
                         }
