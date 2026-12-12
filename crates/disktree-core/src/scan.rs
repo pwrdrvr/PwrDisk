@@ -2239,6 +2239,13 @@ impl<'scope, 'h: 'scope> LocalWalk<'scope, 'h> {
 
         match self.open_listing(clones, clone_policy, listed_dirs, opened_fd) {
             Ok(mut entries) => {
+                #[cfg_attr(
+                    not(target_os = "macos"),
+                    allow(
+                        clippy::while_let_on_iterator,
+                        reason = "macOS borrows entries.dir_fd() inside the loop and takes entries.into_fd() after"
+                    )
+                )]
                 while let Some(entry) = entries.next() {
                     if self.context.cancelled() {
                         break;
@@ -2721,7 +2728,15 @@ fn walk<'h>(
         context.options.one_filesystem
             && context.foreign_mounts.get().is_some(),
     ) {
-        Ok(mut entries) => {
+        Ok(mut entries) =>
+        {
+            #[cfg_attr(
+                not(target_os = "macos"),
+                allow(
+                    clippy::while_let_on_iterator,
+                    reason = "macOS borrows entries.dir_fd() inside the loop"
+                )
+            )]
             while let Some(entry) = entries.next() {
                 if context.cancelled() {
                     break;
