@@ -1225,8 +1225,7 @@ fn profiles_keys() -> &'static [PathBuf] {
     static PROFILES: std::sync::LazyLock<Vec<PathBuf>> =
         std::sync::LazyLock::new(|| {
             crate::windows::user_profiles_dir()
-                .map(|dir| profiles_folder_keys(&dir))
-                .unwrap_or_default()
+                .map_or_default(|dir| profiles_folder_keys(&dir))
         });
     &PROFILES
 }
