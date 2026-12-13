@@ -505,9 +505,18 @@ impl FixtureWorkspace {
         })?;
 
         let (spill_temp, spill_dir) = create_spill_dir(&base)?;
+        // Construct the guard before populating the fixture so Drop removes
+        // any partially created canonicalized tree (including >MAX_PATH deep
+        // paths on Windows) if generation fails partway through.
+        let workspace = Self {
+            _temp: temp,
+            _spill_temp: spill_temp,
+            fixture_root,
+            spill_dir,
+        };
 
         let started = Instant::now();
-        generate_fixture(shape, &fixture_root)?;
+        generate_fixture(shape, &workspace.fixture_root)?;
         let (expected_dirs, expected_files) = shape.expected_counts();
         eprintln!(
             "[memory-budget] generated {} fixture ({} dirs, {} files) in {:.2}s",
@@ -517,12 +526,7 @@ impl FixtureWorkspace {
             started.elapsed().as_secs_f64()
         );
 
-        Ok(Self {
-            _temp: temp,
-            _spill_temp: spill_temp,
-            fixture_root,
-            spill_dir,
-        })
+        Ok(workspace)
     }
 }
 
@@ -572,33 +576,29 @@ fn create_spill_dir(base: &Path) -> Result<(Option<TempDir>, PathBuf), String> {
     Ok((None, spill_dir))
 }
 
+/// Matches `disktree_core`'s `is_memory_backed_mount`: parses `/proc/self/mounts`
+/// with octal unescaping, breaks equal-length stacked-mount ties in favor of the
+/// last (active) entry via `max_by_key`, and treats `tmpfs`, `ramfs`, and
+/// `devtmpfs` as memory-backed.
+#[cfg(any(target_os = "linux", test))]
+fn is_memory_backed_in_mounts(table: &str, path: &Path) -> bool {
+    let mounts = disktree_core::space::parse_mounts(table);
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.as_os_str().len())
+        .is_some_and(|mount| {
+            matches!(mount.fstype.as_str(), "tmpfs" | "ramfs" | "devtmpfs")
+        })
+}
+
 #[cfg(target_os = "linux")]
 fn is_linux_memory_backed(path: &Path) -> bool {
     let Ok(table) = fs::read_to_string("/proc/self/mounts") else {
         return false;
     };
     let resolved = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let mut best: Option<(usize, &str)> = None;
-    for line in table.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(_device) = fields.next() else {
-            continue;
-        };
-        let Some(mount_point) = fields.next() else {
-            continue;
-        };
-        let Some(fs_type) = fields.next() else {
-            continue;
-        };
-        let mount = Path::new(mount_point);
-        if resolved.starts_with(mount) {
-            let depth = mount_point.len();
-            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
-                best = Some((depth, fs_type));
-            }
-        }
-    }
-    matches!(best.map(|(_, fs_type)| fs_type), Some("tmpfs" | "ramfs"))
+    is_memory_backed_in_mounts(&table, &resolved)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -1097,7 +1097,7 @@ pub fn render_markdown(report: &BudgetReport) -> String {
         out,
         "| Shape | Mode | Nodes (Dirs / Files) | Base MiB | Peak+ MiB | \
          Budget MiB | Delta | Peak+ B/Node | Budget B/Node | \
-         Ret+ MiB (B/Node) | Spilled MiB | Wall | Status |"
+         Ret+ MiB (B/Node / Budget) | Spilled MiB | Wall | Status |"
     );
     let _ = writeln!(
         out,
@@ -1110,8 +1110,8 @@ pub fn render_markdown(report: &BudgetReport) -> String {
         let _ = writeln!(
             out,
             "| `{}` | `{}` | {} ({} / {}) | {:.2} | {:.2} | {:.2} | \
-             {sign}{:.2} MiB ({sign}{:.1}%) | {:.0} | {:.0} | {:.2} ({:.0}) | \
-             {:.2} | {:.2}s | {} |",
+             {sign}{:.2} MiB ({sign}{:.1}%) | {:.0} | {:.0} | \
+             {:.2} ({:.0}/{:.0}) | {:.2} | {:.2}s | {} |",
             row.shape.as_str(),
             row.mode.as_str(),
             format_u64(row.total_nodes),
@@ -1126,6 +1126,7 @@ pub fn render_markdown(report: &BudgetReport) -> String {
             row.budget_peak_bytes_per_node,
             row.retained_delta_mib,
             row.retained_bytes_per_node,
+            row.budget_retained_bytes_per_node,
             row.spilled_mib,
             row.wall_ms as f64 / 1000.0,
             status,
@@ -1296,10 +1297,32 @@ mod tests {
         assert!(!report.passed);
         let md = render_markdown(&report);
         assert!(md.contains("FAIL (1/1 checks exceeded budget)"));
+        assert!(md.contains("Ret+ MiB (B/Node / Budget)"));
         assert!(md.contains(
             "| `wide` | `bounded-spill` | 115,041 (10,041 / 105,000) | 4.00 | 12.00 | 10.00 | +2.00 MiB (+20.0%) |"
         ));
-        assert!(md.contains("| 5.00 | 0.15s | FAIL |"));
+        assert!(md.contains("| 10.00 (91/80) | 5.00 | 0.15s | FAIL |"));
+    }
+
+    #[test]
+    fn linux_memory_backed_matches_stacked_escaped_and_devtmpfs_mounts() {
+        let mounts = "\
+rootfs / rootfs rw 0 0
+tmpfs / tmpfs rw 0 0
+/dev/sda1 /var ext4 rw 0 0
+/dev/sda2 /tmp ext4 rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+tmpfs /mnt/my\\040tmp tmpfs rw 0 0
+devtmpfs /dev devtmpfs rw 0 0
+";
+        assert!(is_memory_backed_in_mounts(mounts, Path::new("/run/work")));
+        assert!(!is_memory_backed_in_mounts(mounts, Path::new("/var/tmp/x")));
+        assert!(is_memory_backed_in_mounts(mounts, Path::new("/tmp/bench")));
+        assert!(is_memory_backed_in_mounts(
+            mounts,
+            Path::new("/mnt/my tmp/scratch")
+        ));
+        assert!(is_memory_backed_in_mounts(mounts, Path::new("/dev/shm")));
     }
 
     #[test]
