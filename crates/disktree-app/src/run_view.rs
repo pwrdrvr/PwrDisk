@@ -813,7 +813,7 @@ fn sidebar(
         let settled = totals.removed + totals.failed;
         let entries = entry_progress(app);
         let fraction = entries.map_or_else(
-            || app.run_list.progress().fraction,
+            || app.run_list.progress(false).fraction,
             |(fraction, _)| fraction,
         );
         let now = app.run_list.current().map(|index| {
@@ -1115,7 +1115,7 @@ fn entry_progress(app: &Disktree) -> Option<(f32, (u64, u64))> {
     if app.removal_mode != RemovalMode::Permanent {
         return None;
     }
-    let progress = app.run_list.progress();
+    let progress = app.run_list.progress(true);
     progress.entries.map(|entries| (progress.fraction, entries))
 }
 

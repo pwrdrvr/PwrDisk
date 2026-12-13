@@ -137,13 +137,17 @@ impl RunList {
     /// in entries rather than items.
     ///
     /// Each settled item counts whole and the one in hand counts what the
-    /// worker reports against what the scan saw in it, never more than all
-    /// of it: a tree that grew since only holds the bar at that item's
-    /// end. Weighed by entries when the scan counted every item's, so a
+    /// worker reports against what the scan saw in it, short of all of it
+    /// until it settles: a tree that grew since holds the bar just before
+    /// that item's end, so a run never reads finished while it is not.
+    /// Weighed by entries when the worker reports them (`entries_reported`,
+    /// a permanent removal) and the scan counted every item's, so a
     /// million-file folder is not one step of two beside a lone file;
-    /// otherwise each item weighs the same.
-    pub fn progress(&self) -> Progress {
-        let by_entries = !self.items.is_empty()
+    /// otherwise each item weighs the same, as a move to the trash or an
+    /// owner's command takes about as long whatever it holds.
+    pub fn progress(&self, entries_reported: bool) -> Progress {
+        let by_entries = entries_reported
+            && !self.items.is_empty()
             && self.items.iter().all(|item| item.entries.is_some());
         let weight = |item: &Item| {
             if by_entries {
@@ -165,7 +169,7 @@ impl RunList {
             } else if Some(index) == current
                 && let Some(expected) = item.entries
             {
-                let part = self.in_hand.min(expected);
+                let part = self.in_hand.min(expected.saturating_sub(1));
                 if by_entries {
                     done += part;
                 } else {
@@ -529,16 +533,18 @@ mod tests {
     #[test]
     fn one_item_moves_with_its_entries() {
         let mut list = RunList::new(vec![counted("/r/a", Some(1_000_000))]);
-        assert!(list.progress().fraction.abs() < 1e-6);
+        assert!(list.progress(true).fraction.abs() < 1e-6);
         list.note_progress(900_000);
-        let progress = list.progress();
+        let progress = list.progress(true);
         assert!((progress.fraction - 0.9).abs() < 1e-6);
         assert_eq!(progress.entries, Some((900_000, 1_000_000)));
-        // More than the scan saw holds the item at its end, not past it.
+        // More than the scan saw holds the item just short of its end, not
+        // at or past it, until it settles.
         list.note_progress(1_005_000);
-        assert!((list.progress().fraction - 1.0).abs() < 1e-6);
+        assert_eq!(list.progress(true).entries, Some((999_999, 1_000_000)));
+        assert!(list.progress(true).fraction < 1.0);
         list.settle(Path::new("/r/a"), &Ok(()));
-        assert_eq!(list.progress().entries, Some((1_000_000, 1_000_000)));
+        assert_eq!(list.progress(true).entries, Some((1_000_000, 1_000_000)));
     }
 
     /// Without every item's count it weighs items equally, the one in
@@ -550,7 +556,7 @@ mod tests {
             counted("/r/b", None),
         ]);
         list.note_progress(50);
-        let progress = list.progress();
+        let progress = list.progress(true);
         assert_eq!(progress.entries, None);
         assert!((progress.fraction - 0.25).abs() < 1e-6);
     }
@@ -561,8 +567,24 @@ mod tests {
     fn an_older_report_never_moves_the_bar_back() {
         let mut list = RunList::new(vec![counted("/r/a", Some(201))]);
         list.note_progress(201);
+        let newer = list.progress(true);
         list.note_progress(0);
-        assert!((list.progress().fraction - 1.0).abs() < 1e-6);
+        assert_eq!(list.progress(true), newer);
+    }
+
+    /// A move to the trash or an owner's command reports no entries, so
+    /// its bar counts items, as its label does, even where the scan
+    /// counted every item's entries.
+    #[test]
+    fn a_run_without_entry_reports_weighs_items() {
+        let mut list = RunList::new(vec![
+            counted("/r/big", Some(1_000_000)),
+            counted("/r/small", Some(1)),
+        ]);
+        list.settle(Path::new("/r/big"), &Ok(()));
+        let progress = list.progress(false);
+        assert_eq!(progress.entries, None);
+        assert!((progress.fraction - 0.5).abs() < 1e-6);
     }
 
     proptest::proptest! {
@@ -591,17 +613,19 @@ mod tests {
                     .map(|(entries, path)| counted(path, *entries))
                     .collect(),
             );
-            let mut last = list.progress().fraction;
+            let mut last = list.progress(true).fraction;
             for (index, path) in paths.iter().enumerate() {
                 // In any order: a report can arrive behind a newer one.
                 for entries in reports[index].iter().copied() {
                     list.note_progress(entries);
-                    let now = list.progress();
+                    let now = list.progress(true);
                     proptest::prop_assert!((0.0..=1.0).contains(&now.fraction));
                     proptest::prop_assert!(now.fraction >= last - 1e-6);
                     if let Some((done, all)) = now.entries {
                         proptest::prop_assert!(done <= all);
                     }
+                    // An item is in hand: the run is not finished.
+                    proptest::prop_assert!(now.fraction < 1.0);
                     last = now.fraction;
                 }
                 let outcome = if failed[index] {
@@ -610,7 +634,7 @@ mod tests {
                     Ok(())
                 };
                 list.settle(Path::new(path), &outcome);
-                let now = list.progress().fraction;
+                let now = list.progress(true).fraction;
                 proptest::prop_assert!(now >= last - 1e-6);
                 last = now;
             }

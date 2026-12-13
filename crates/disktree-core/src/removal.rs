@@ -2166,10 +2166,12 @@ fn handle_budget(threads: usize) -> usize {
     // spill files and stdio, and at most 192 cached handles.
     const PROCESS_HEADROOM: usize = 96;
     const MOST: usize = 192;
+    // `None` is no limit at all, which leaves the cap.
     let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile)
         .current
-        .and_then(|soft| usize::try_from(soft).ok())
-        .unwrap_or(256);
+        .map_or(usize::MAX, |soft| {
+            usize::try_from(soft).unwrap_or(usize::MAX)
+        });
     soft.saturating_sub(PROCESS_HEADROOM + threads.saturating_mul(2))
         .min(MOST)
 }
@@ -2549,6 +2551,10 @@ fn remove_child_directory(
     use std::os::unix::ffi::OsStrExt as _;
 
     let lane = sweep.lane(in_lane);
+    // Another thread may have failed while this one waited for the lane.
+    if lane.is_some() && sweep.stopped() {
+        return Err(Sweep::stop());
+    }
     let in_lane = in_lane || lane.is_some();
     let child = match open_dir(dir, name) {
         Ok(child) => child,
