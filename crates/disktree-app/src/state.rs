@@ -5637,9 +5637,10 @@ impl Disktree {
     }
 
     /// Right-click: open a directory in the file manager, since what is in
-    /// it is what was asked about. A file has nothing to open into, so it
-    /// is shown selected in its directory, as `o` shows either. Only a
-    /// directory is ever opened: opening a file would run it.
+    /// it is what was asked about. A file, symlink, or macOS package (such
+    /// as a `.app` bundle) is shown selected in its directory instead, as
+    /// `o` shows either. Only a plain directory is ever opened: opening a
+    /// file or macOS package would run or launch it.
     pub fn open_target(&mut self, cx: &mut Context<'_, Self>) {
         match self.target_on_disk(cx) {
             Some((path, true)) => {
@@ -5662,9 +5663,12 @@ impl Disktree {
         }
     }
 
-    /// The path a key acts on and whether it is a directory, or a notice
-    /// that it has gone. A link is not followed: it is shown where it is.
-    /// A remote scan's paths are another machine's, so there is none.
+    /// The path a key acts on and whether it is a plain directory safe to
+    /// open directly in the file manager, or a notice that it has gone. A
+    /// link is not followed: it is shown where it is. On macOS, a file
+    /// package (`.app`, `.workflow`, `.xcodeproj`, etc.) returns `false` so
+    /// right-click reveals it in Finder instead of launching it. A remote
+    /// scan's paths are another machine's, so there is none.
     fn target_on_disk(
         &mut self,
         cx: &mut Context<'_, Self>,
@@ -5686,7 +5690,8 @@ impl Disktree {
             cx.notify();
             return None;
         };
-        Some((path, metadata.is_dir()))
+        let openable_dir = is_openable_directory(&path, &metadata);
+        Some((path, openable_dir))
     }
 
     /// Every binding, in reading order of the hint bar, so the keys and the
@@ -6695,6 +6700,40 @@ impl Render for Disktree {
 
 #[cfg(test)]
 mod removal_tests;
+
+/// Whether `path` is a plain directory that can be opened directly in the
+/// file manager without executing a file or launching a macOS package.
+///
+/// `metadata` must come from `std::fs::symlink_metadata` so symlinks are
+/// never followed. On macOS, file packages (`.app`, `.workflow`, `.scptd`,
+/// `.xcodeproj`, `.photoslibrary`, `.rtfd`, etc.) are directories on disk
+/// that `open -- <path>` launches or opens in their registered app instead
+/// of a Finder folder window, so they are treated as non-openable.
+fn is_openable_directory(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !is_macos_file_package(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_file_package(path: &Path) -> bool {
+    // Non-UTF-8 paths cannot be queried via `NSString`; fail closed so an
+    // uncertain directory is revealed in Finder rather than launched.
+    let Some(path_str) = path.to_str() else {
+        return true;
+    };
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .isFilePackageAtPath(&objc2_foundation::NSString::from_str(path_str))
+}
 
 #[cfg(test)]
 mod tests {

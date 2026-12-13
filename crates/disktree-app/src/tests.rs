@@ -2204,12 +2204,13 @@ fn right_click_selects_the_tile_and_opens_it(cx: &mut TestAppContext) {
     );
 }
 
-/// Property oracle: `open_target` opens only a local, still-present real
-/// directory (`symlink_metadata(&path).is_dir()`). Files and every kind of
-/// symlink (including symlinks to directories and dangling symlinks) are
-/// revealed in their parent so a file is never executed and links are never
-/// followed. `reveal_target` always reveals present local paths. Neither acts
-/// on a remote scan or a missing path.
+/// Property oracle: `open_target` opens only a local, still-present plain
+/// directory (`symlink_metadata(&path).is_dir()` and, on macOS, not a file
+/// package such as `.app` or `.rtfd`). Files, every kind of symlink
+/// (including symlinks to directories and dangling symlinks), and macOS
+/// packages are revealed in their parent so nothing is ever executed or
+/// launched and links are never followed. `reveal_target` always reveals
+/// present local paths. Neither acts on a remote scan or a missing path.
 #[gpui_kit::test]
 fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
     use crate::state::FileManagerAction;
@@ -2220,6 +2221,10 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
     enum Kind {
         Dir,
         File,
+        #[cfg(target_os = "macos")]
+        AppBundle,
+        #[cfg(target_os = "macos")]
+        Package,
         #[cfg(unix)]
         SymlinkToDir,
         #[cfg(unix)]
@@ -2240,6 +2245,23 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
 
     let file = root.join("script.sh");
     std::fs::write(&file, b"#!/bin/sh\necho never\n").expect("write");
+
+    #[cfg(target_os = "macos")]
+    let (app_bundle, rtfd_package) = {
+        let app_bundle = root.join("Demo.app");
+        let contents = app_bundle.join("Contents");
+        std::fs::create_dir_all(&contents).expect("mkdir app");
+        std::fs::write(
+            contents.join("Info.plist"),
+            b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>",
+        )
+        .expect("write plist");
+        let rtfd_package = root.join("Notes.rtfd");
+        std::fs::create_dir_all(&rtfd_package).expect("mkdir rtfd");
+        std::fs::write(rtfd_package.join("TXT.rtf"), b"{\\rtf1 hi}")
+            .expect("write rtf");
+        (app_bundle, rtfd_package)
+    };
 
     let removed_dir = root.join("gone_dir");
     std::fs::create_dir_all(&removed_dir).expect("mkdir");
@@ -2270,6 +2292,10 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
         match kind {
             Kind::Dir => dir.clone(),
             Kind::File => file.clone(),
+            #[cfg(target_os = "macos")]
+            Kind::AppBundle => app_bundle.clone(),
+            #[cfg(target_os = "macos")]
+            Kind::Package => rtfd_package.clone(),
             #[cfg(unix)]
             Kind::SymlinkToDir => link_to_dir.clone(),
             #[cfg(unix)]
@@ -2281,7 +2307,19 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
         }
     };
 
-    #[cfg(unix)]
+    #[cfg(target_os = "macos")]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::AppBundle,
+        Kind::Package,
+        Kind::SymlinkToDir,
+        Kind::SymlinkToFile,
+        Kind::DanglingSymlink,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+    #[cfg(all(unix, not(target_os = "macos")))]
     let kinds = prop::sample::select(vec![
         Kind::Dir,
         Kind::File,
@@ -2346,9 +2384,15 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
                     return Ok(());
                 }
 
-                // Filesystem oracle via symlink_metadata (never follows links).
+                // Filesystem oracle via symlink_metadata (never follows links)
+                // and explicit non-package classification on macOS.
                 if let Ok(meta) = std::fs::symlink_metadata(&target) {
-                    let expected = if use_open && meta.is_dir() {
+                    #[cfg(target_os = "macos")]
+                    let is_package =
+                        matches!(kind, Kind::AppBundle | Kind::Package);
+                    #[cfg(not(target_os = "macos"))]
+                    let is_package = false;
+                    let expected = if use_open && meta.is_dir() && !is_package {
                         FileManagerAction::OpenDirectory(target)
                     } else {
                         FileManagerAction::Reveal(target)
@@ -2366,6 +2410,71 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
             },
         )
         .expect("file manager dispatch invariant");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn right_click_reveals_macos_app_bundle_instead_of_launching_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::FileManagerAction;
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+    let app_bundle = root.join("Sample.app");
+    let contents = app_bundle.join("Contents/MacOS");
+    std::fs::create_dir_all(&contents).expect("mkdir app");
+    std::fs::write(contents.join("Sample"), vec![b'x'; 200_000])
+        .expect("write bin");
+
+    let (view, cx) = view_over(root, cx);
+    update(&view, cx, |app, _| {
+        app.recorded_file_manager = Some(Vec::new());
+    });
+    draw(cx);
+
+    let (bundle_crumbs, bundle_point) = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&app_bundle).expect("bundle crumbs");
+        let tile = app
+            .layout()
+            .expect("layout")
+            .iter()
+            .find(|tile| tile.crumbs() == crumbs.as_slice())
+            .expect("bundle tile");
+        let band = tile.header.expect("bundle header");
+        let screen = app.view.project(band);
+        let origin = app.treemap_origin.get();
+        let point = Point::new(
+            origin.x + px(screen.x + screen.w / 2.0),
+            origin.y + px(screen.y + screen.h / 2.0),
+        );
+        (crumbs, point)
+    });
+
+    cx.simulate_mouse_down(
+        bundle_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        bundle_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(bundle_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::Reveal(app_bundle)]);
 }
 
 #[gpui_kit::test]
