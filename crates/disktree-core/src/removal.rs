@@ -1538,22 +1538,50 @@ impl Plan {
 pub const PROGRESS_EVERY: std::time::Duration =
     std::time::Duration::from_millis(100);
 
-/// What [`remove_permanently_counting`] calls with each batch removed:
-/// adds it to the target's count and sends that count, at most every
-/// [`PROGRESS_EVERY`]. Each thread that finds the clock busy skips its
-/// report; the next batch sends the total.
-fn progress_reporter(
-    sender: &mpsc::Sender<RemovalEvent>,
-) -> impl Fn(u64) + Sync + '_ {
-    let removed = std::sync::atomic::AtomicU64::new(0);
-    let last = std::sync::Mutex::new(std::time::Instant::now());
-    move |count| {
-        let entries = removed.fetch_add(count, Ordering::Relaxed) + count;
-        if let Ok(mut last) = last.try_lock()
-            && last.elapsed() >= PROGRESS_EVERY
+/// A target's progress: what [`remove_permanently_counting`] reports
+/// each batch removed to. Sends the target's count at most every
+/// [`PROGRESS_EVERY`]; a thread that finds the clock busy skips its report
+/// and the next batch sends the total.
+struct Progress<'s> {
+    removed: std::sync::atomic::AtomicU64,
+    last: std::sync::Mutex<Option<std::time::Instant>>,
+    sender: &'s mpsc::Sender<RemovalEvent>,
+    every: std::time::Duration,
+}
+
+impl<'s> Progress<'s> {
+    const fn new(
+        sender: &'s mpsc::Sender<RemovalEvent>,
+        every: std::time::Duration,
+    ) -> Self {
+        Self {
+            removed: std::sync::atomic::AtomicU64::new(0),
+            last: std::sync::Mutex::new(None),
+            sender,
+            every,
+        }
+    }
+
+    fn batch(&self, count: u64) {
+        self.add(count);
+        self.report();
+    }
+
+    fn add(&self, count: u64) {
+        self.removed.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Send the total as it is now, read under the lock. Never a total
+    /// counted before it: a thread held up between its batch and the lock
+    /// would send an older total after a newer one, and the bar would go
+    /// back.
+    fn report(&self) {
+        if let Ok(mut last) = self.last.try_lock()
+            && last.is_none_or(|last| last.elapsed() >= self.every)
         {
-            *last = std::time::Instant::now();
-            let _ = sender.send(RemovalEvent::Progress { entries });
+            *last = Some(std::time::Instant::now());
+            let entries = self.removed.load(Ordering::Relaxed);
+            let _ = self.sender.send(RemovalEvent::Progress { entries });
         }
     }
 }
@@ -1845,6 +1873,7 @@ fn run(
     // itself; see [`open_parent`].
     let home = std::env::home_dir().map(|home| Home::of(&home));
     let real_root = fs::canonicalize(&plan.root).ok();
+    let pool = SweepPool::new(plan.sweep_threads());
 
     for (index, target) in plan.targets.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1892,6 +1921,7 @@ fn run(
                 .map(|space| space.available)
         };
         let before = (mode == RemovalMode::OwnerCleanup).then(sample).flatten();
+        let progress = Progress::new(sender, PROGRESS_EVERY);
         let outcome = if let Some(reason) = reason {
             Err(io::Error::other(reason))
         } else {
@@ -1899,8 +1929,8 @@ fn run(
                 RemovalMode::Permanent => remove_permanently_counting(
                     &target.path,
                     &plan.root,
-                    plan.sweep_threads(),
-                    &progress_reporter(sender),
+                    &pool,
+                    &|count| progress.batch(count),
                 ),
                 RemovalMode::Trash => move_to_trash(&target.path, backend),
                 RemovalMode::OwnerCleanup => Ok(()),
@@ -1929,8 +1959,8 @@ fn run(
                             _ => remove_permanently_counting(
                                 &target.path,
                                 &plan.root,
-                                plan.sweep_threads(),
-                                &progress_reporter(sender),
+                                &pool,
+                                &|count| progress.batch(count),
                             ),
                         }
                         .map_err(|error| {
@@ -2018,22 +2048,26 @@ fn mounted(path: &Path, mounts: &[PathBuf]) -> Option<String> {
 /// see [`open_parent`].
 #[cfg(unix)]
 pub fn remove_permanently(path: &Path, root: &Path) -> io::Result<()> {
-    remove_permanently_counting(path, root, DEFAULT_SWEEP_THREADS, &|_| {})
+    remove_permanently_counting(
+        path,
+        root,
+        &SweepPool::new(DEFAULT_SWEEP_THREADS),
+        &|_| {},
+    )
 }
 
 /// [`remove_permanently`], calling `removed` with how many more entries,
 /// files and directories alike, are gone: the removal's progress, against
 /// the files and directories the scan counted.
 ///
-/// Subdirectories are emptied side by side on `threads` threads, the
-/// Power Efficiency preset's workers, each opened and checked exactly as
-/// the one-thread walk did. The first error stops every thread before its
-/// next entry, as it stopped that walk.
+/// Subdirectories are emptied side by side on `pool`'s threads, each
+/// opened and checked exactly as the one-thread walk did. The first error
+/// stops every thread before its next entry, as it stopped that walk.
 #[cfg(unix)]
-pub fn remove_permanently_counting(
+pub(crate) fn remove_permanently_counting(
     path: &Path,
     root: &Path,
-    threads: usize,
+    pool: &SweepPool,
     removed: &(dyn Fn(u64) + Sync),
 ) -> io::Result<()> {
     use rustix::fs::{AtFlags, FileType, statat, unlinkat};
@@ -2046,8 +2080,8 @@ pub fn remove_permanently_counting(
         return Ok(());
     }
     let dir = open_dir(&parent, name)?;
-    let sweep = Sweep::new(Volume::of(&dir)?, removed);
-    sweep.run(threads, || remove_contents(&dir, &sweep, path))?;
+    let sweep = Sweep::new(Volume::of(&dir)?, pool.budget, removed);
+    sweep.run(pool, || remove_contents(&dir, &sweep, path, false))?;
     drop(dir);
     unlinkat(&parent, name, AtFlags::REMOVEDIR)?;
     removed(1);
@@ -2060,6 +2094,85 @@ pub fn remove_permanently_counting(
 /// sixteen: past a few, the volume's own locks cost more than threads gain.
 #[cfg(unix)]
 const DEFAULT_SWEEP_THREADS: usize = 4;
+
+/// The threads a run's permanent removals share: the Power Efficiency
+/// preset's workers, started with the first directory that needs them and
+/// kept for the rest of the run, not started again for every target.
+#[cfg_attr(
+    not(unix),
+    expect(dead_code, reason = "only the Unix sweep removes in parallel")
+)]
+pub(crate) struct SweepPool {
+    threads: usize,
+    /// Directory handles the threads may hold open together; see
+    /// [`handle_budget`].
+    budget: usize,
+    /// `None` once building failed: the global pool walks instead.
+    pool: std::sync::OnceLock<Option<rayon::ThreadPool>>,
+}
+
+impl SweepPool {
+    /// `threads` as a preset gives it, or `usize::MAX` for one thread per
+    /// CPU, as the scan reads it.
+    pub(crate) fn new(threads: usize) -> Self {
+        let threads = threads.clamp(1, crate::power::cpu_threads());
+        #[cfg(unix)]
+        let budget = handle_budget(threads);
+        #[cfg(not(unix))]
+        let budget = 0;
+        Self::with_budget(threads, budget)
+    }
+
+    pub(crate) const fn with_budget(threads: usize, budget: usize) -> Self {
+        Self {
+            threads,
+            budget,
+            pool: std::sync::OnceLock::new(),
+        }
+    }
+
+    #[cfg(unix)]
+    fn install(
+        &self,
+        walk: impl FnOnce() -> io::Result<()> + Send,
+    ) -> io::Result<()> {
+        // Eight MiB, as a main thread has: each level of the tree nests
+        // the walk's frames and the pool's on the same stack.
+        const STACK: usize = 8 << 20;
+        let pool = self.pool.get_or_init(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(self.threads.max(1))
+                .stack_size(STACK)
+                .thread_name(|index| format!("pwrdisk-remove-{index}"))
+                .build()
+                .ok()
+        });
+        match pool {
+            Some(pool) => pool.install(walk),
+            None => walk(),
+        }
+    }
+}
+
+/// Directory handles a sweep's threads may hold open together: what the
+/// soft open-file limit leaves after the rest of the process and two per
+/// thread, and no more than the scan's own cap. A GUI app on macOS starts
+/// at 256. Each thread holds its way down open, so threads times depth can
+/// pass the limit where one thread's depth would not; past the budget the
+/// walk goes one thread at a time (see [`Sweep::lane`]).
+#[cfg(unix)]
+fn handle_budget(threads: usize) -> usize {
+    // As the scan's `scan_fd_budget`: headroom for GPUI, Metal, the link,
+    // spill files and stdio, and at most 192 cached handles.
+    const PROCESS_HEADROOM: usize = 96;
+    const MOST: usize = 192;
+    let soft = rustix::process::getrlimit(rustix::process::Resource::Nofile)
+        .current
+        .and_then(|soft| usize::try_from(soft).ok())
+        .unwrap_or(256);
+    soft.saturating_sub(PROCESS_HEADROOM + threads.saturating_mul(2))
+        .min(MOST)
+}
 
 /// Files unlinked between progress reports: one report per file would make
 /// every thread meet on the counter.
@@ -2075,39 +2188,77 @@ struct Sweep<'a> {
     /// Set with `error`: no thread starts another entry after it.
     stopped: AtomicBool,
     removed: &'a (dyn Fn(u64) + Sync),
+    /// Directories held open below the top, now and at most: each thread
+    /// keeps its way down open, and tests bound the total.
+    open: std::sync::atomic::AtomicUsize,
+    peak_open: std::sync::atomic::AtomicUsize,
+    /// Handles the threads may hold open together before the walk goes
+    /// one thread at a time.
+    budget: usize,
+    /// Taken by the one thread that goes on past the budget, for a whole
+    /// subtree, walked alone: it waits on no other thread, so the others
+    /// waiting on it cannot deadlock. Past the budget the walk holds no
+    /// more than the one-thread walk would.
+    lane: std::sync::Mutex<()>,
+}
+
+/// One directory the sweep holds open; see [`Sweep::hold`].
+#[cfg(unix)]
+struct Held<'s, 'a>(&'s Sweep<'a>);
+
+#[cfg(unix)]
+impl Drop for Held<'_, '_> {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 #[cfg(unix)]
 impl<'a> Sweep<'a> {
-    fn new(top: Volume, removed: &'a (dyn Fn(u64) + Sync)) -> Self {
+    fn new(
+        top: Volume,
+        budget: usize,
+        removed: &'a (dyn Fn(u64) + Sync),
+    ) -> Self {
         Self {
+            budget,
+            lane: std::sync::Mutex::new(()),
             top,
             error: std::sync::Mutex::new(None),
             stopped: AtomicBool::new(false),
             removed,
+            open: std::sync::atomic::AtomicUsize::new(0),
+            peak_open: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
-    /// Run `walk` on the sweep's own threads, not the scan's or the global
+    /// The lane, when this thread is not in it and the threads hold the
+    /// whole budget: then it walks the next subtree alone.
+    fn lane(&self, in_lane: bool) -> Option<std::sync::MutexGuard<'_, ()>> {
+        (!in_lane && self.open.load(Ordering::Relaxed) >= self.budget).then(
+            || {
+                self.lane
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            },
+        )
+    }
+
+    /// Count a directory handle while it lives.
+    fn hold(&self) -> Held<'_, 'a> {
+        let open = self.open.fetch_add(1, Ordering::Relaxed) + 1;
+        self.peak_open.fetch_max(open, Ordering::Relaxed);
+        Held(self)
+    }
+
+    /// Run `walk` on the run's own threads, not the scan's or the global
     /// pool, and report the first error any of them met.
     fn run(
         &self,
-        threads: usize,
+        pool: &SweepPool,
         walk: impl FnOnce() -> io::Result<()> + Send,
     ) -> io::Result<()> {
-        // Eight MiB, as a main thread has: each level of the tree nests
-        // the walk's frames and the pool's on the same stack.
-        const STACK: usize = 8 << 20;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.clamp(1, crate::power::cpu_threads()))
-            .stack_size(STACK)
-            .thread_name(|index| format!("pwrdisk-remove-{index}"))
-            .build();
-        let result = match pool {
-            Ok(pool) => pool.install(walk),
-            // No threads to be had: the global pool walks it instead.
-            Err(_) => walk(),
-        };
+        let result = pool.install(walk);
         let first = self
             .error
             .lock()
@@ -2228,10 +2379,10 @@ fn open_step<P: rustix::path::Arg>(
 
 /// No count here: the standard library removes the tree in one call.
 #[cfg(not(unix))]
-pub fn remove_permanently_counting(
+pub(crate) fn remove_permanently_counting(
     path: &Path,
     root: &Path,
-    _threads: usize,
+    _pool: &SweepPool,
     _removed: &(dyn Fn(u64) + Sync),
 ) -> io::Result<()> {
     remove_permanently(path, root)
@@ -2318,6 +2469,7 @@ fn remove_contents(
     dir: &std::os::fd::OwnedFd,
     sweep: &Sweep<'_>,
     path: &Path,
+    in_lane: bool,
 ) -> io::Result<()> {
     use rustix::fs::Dir;
 
@@ -2332,16 +2484,18 @@ fn remove_contents(
         }
     }
 
-    remove_listed_children(dir, sweep, path, entries)
+    remove_listed_children(dir, sweep, path, entries, in_lane)
 }
 
-/// Files first, on this thread, then each subdirectory as its own task.
+/// Files first, on this thread, then each subdirectory as its own task, or
+/// one after another in the lane.
 #[cfg(unix)]
 fn remove_listed_children(
     dir: &std::os::fd::OwnedFd,
     sweep: &Sweep<'_>,
     path: &Path,
     entries: Vec<(std::ffi::CString, rustix::fs::FileType)>,
+    in_lane: bool,
 ) -> io::Result<()> {
     use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
     use rustix::fs::{AtFlags, FileType};
@@ -2365,13 +2519,18 @@ fn remove_listed_children(
     if unreported > 0 {
         (sweep.removed)(unreported);
     }
-    dirs.into_par_iter().try_for_each(|(name, _)| {
+    let each = |(name, _): (std::ffi::CString, FileType)| {
         if sweep.stopped() {
             return Err(Sweep::stop());
         }
-        remove_child_directory(dir, sweep, path, &name)
+        remove_child_directory(dir, sweep, path, &name, in_lane)
             .map_err(|error| sweep.fail(error))
-    })
+    };
+    if in_lane {
+        dirs.into_iter().try_for_each(each)
+    } else {
+        dirs.into_par_iter().try_for_each(each)
+    }
 }
 
 /// One listed child that may be a directory: emptied and removed, or
@@ -2382,12 +2541,15 @@ fn remove_child_directory(
     sweep: &Sweep<'_>,
     path: &Path,
     name: &std::ffi::CStr,
+    in_lane: bool,
 ) -> io::Result<()> {
     use rustix::fs::AtFlags;
     use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
+    let lane = sweep.lane(in_lane);
+    let in_lane = in_lane || lane.is_some();
     let child = match open_dir(dir, name) {
         Ok(child) => child,
         // Not a directory after all: a symlink, or a file on a
@@ -2400,6 +2562,7 @@ fn remove_child_directory(
         Err(Errno::NOENT) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
+    let held = sweep.hold();
     // Only directories need their path, for the message below.
     let child_path = path.join(OsStr::from_bytes(name.to_bytes()));
     if !sweep.top.contains(&Volume::of(&child)?) {
@@ -2409,8 +2572,10 @@ fn remove_child_directory(
             child_path.display()
         )));
     }
-    remove_contents(&child, sweep, &child_path)?;
+    remove_contents(&child, sweep, &child_path, in_lane)?;
     drop(child);
+    drop(held);
+    drop(lane);
     unlink_child(dir, name, AtFlags::REMOVEDIR)?;
     (sweep.removed)(1);
     Ok(())
@@ -3842,28 +4007,243 @@ mod tests {
                 .sum::<u64>()
     }
 
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(24))]
+    /// What a generated tree holds: links point out of it, to
+    /// `outside/dir` and `outside/file`, which removal must not touch.
+    #[derive(Clone, Debug)]
+    enum Entry {
+        File,
+        Dir(Vec<Self>),
+        LinkToDir,
+        LinkToFile,
+    }
 
-        /// The count the window shows is every entry made, once: the
-        /// parallel sweep neither skips nor double-counts one, however
-        /// the tree is shaped, and leaves the sibling alone.
+    fn entry() -> impl Strategy<Value = Entry> {
+        let leaf = prop_oneof![
+            6 => Just(Entry::File),
+            1 => Just(Entry::LinkToDir),
+            1 => Just(Entry::LinkToFile),
+        ];
+        leaf.prop_recursive(6, 96, 5, |inner| {
+            prop_oneof![
+                inner.clone(),
+                proptest::collection::vec(inner, 0..5).prop_map(Entry::Dir),
+            ]
+        })
+    }
+
+    /// Make `entries` in the existing `at`; returns how many were made.
+    #[cfg(unix)]
+    fn build(at: &Path, entries: &[Entry], outside: &Path) -> u64 {
+        use std::os::unix::fs::symlink;
+        let mut made = 0;
+        for (index, entry) in entries.iter().enumerate() {
+            let path = at.join(format!("e{index}"));
+            made += match entry {
+                Entry::File => {
+                    fs::write(&path, b"x").expect("file");
+                    1
+                }
+                Entry::LinkToDir => {
+                    symlink(outside.join("dir"), &path).expect("link");
+                    1
+                }
+                Entry::LinkToFile => {
+                    symlink(outside.join("file"), &path).expect("link");
+                    1
+                }
+                Entry::Dir(children) => {
+                    fs::create_dir(&path).expect("dir");
+                    1 + build(&path, children, outside)
+                }
+            };
+        }
+        made
+    }
+
+    fn depth(entries: &[Entry]) -> usize {
+        entries
+            .iter()
+            .map(|entry| match entry {
+                Entry::Dir(children) => 1 + depth(children),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Every path below `at` with its bytes, links read, not followed.
+    fn snapshot(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        let mut stack = vec![at.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).expect("listing") {
+                let path = entry.expect("entry").path();
+                let meta = fs::symlink_metadata(&path).expect("metadata");
+                let bytes = if meta.is_dir() {
+                    stack.push(path.clone());
+                    Vec::new()
+                } else {
+                    fs::read(&path).expect("bytes")
+                };
+                found.push((path, bytes));
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// Run the sweep over `doomed`'s contents as a permanent removal
+    /// does, and return what it counted and the most handles it held.
+    #[cfg(unix)]
+    fn sweep_contents(
+        doomed: &Path,
+        root: &Path,
+        threads: usize,
+        budget: usize,
+    ) -> (u64, usize) {
+        let counted = std::sync::atomic::AtomicU64::new(0);
+        let count = |entries| {
+            counted.fetch_add(entries, Ordering::Relaxed);
+        };
+        let pool = SweepPool::with_budget(threads, budget);
+        let (parent, name) = open_parent(doomed, root).expect("parent");
+        let dir = open_dir(&parent, name).expect("target");
+        let sweep =
+            Sweep::new(Volume::of(&dir).expect("volume"), budget, &count);
+        sweep
+            .run(&pool, || remove_contents(&dir, &sweep, doomed, false))
+            .expect("remove contents");
+        let peak = sweep.peak_open.load(Ordering::Relaxed);
+        drop(dir);
+        fs::remove_dir(doomed).expect("empty target");
+        (counted.into_inner() + 1, peak)
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 48,
+            failure_persistence: None,
+            ..ProptestConfig::default()
+        })]
+
+        /// Against the tree as it was made: the sweep takes every entry,
+        /// counts each once, leaves alone what links point to and stays
+        /// within its handle budget, however the tree is shaped, however
+        /// many threads walk it and however small the budget.
         #[test]
-        fn permanent_removal_counts_every_entry_once(
-            shape in proptest::collection::vec((0_u8..40, 0_u8..4), 0..4),
+        fn the_sweep_takes_each_entry_once_and_nothing_else(
+            entries in proptest::collection::vec(entry(), 0..6),
+            threads in 1_usize..6,
+            budget in 0_usize..6,
         ) {
             let temp = tree();
+            let outside = removable_tempdir();
+            fs::create_dir(outside.path().join("dir")).expect("dir");
+            fs::write(outside.path().join("dir/kept"), b"kept").expect("file");
+            fs::write(outside.path().join("file"), b"kept").expect("file");
+            let before = snapshot(outside.path());
             let doomed = temp.path().join("doomed");
-            let made = build_shape(&doomed, &shape);
-            let counted = std::sync::atomic::AtomicU64::new(0);
-            remove_permanently_counting(&doomed, temp.path(), 4, &|count| {
-                counted.fetch_add(count, Ordering::Relaxed);
-            })
-            .expect("remove tree");
+            fs::create_dir(&doomed).expect("target");
+            let made = 1 + build(&doomed, &entries, outside.path());
+
+            let (counted, peak) =
+                sweep_contents(&doomed, temp.path(), threads, budget);
+
             prop_assert!(!doomed.exists());
             prop_assert!(temp.path().join("other").exists());
-            prop_assert_eq!(counted.into_inner(), made);
+            prop_assert_eq!(snapshot(outside.path()), before);
+            prop_assert_eq!(counted, made);
+            // Up to every thread can pass the budget check at once, and
+            // the lane goes on down one subtree alone.
+            prop_assert!(
+                peak <= budget + threads + depth(&entries),
+                "peak {peak} budget {budget} threads {threads}"
+            );
         }
+    }
+
+    /// The broken rule: each thread held its own way down open, so eight
+    /// threads in eight deep chains held eight chains of handles, where a
+    /// GUI app on macOS may open 256 files in all. Past the budget one
+    /// thread goes on at a time.
+    #[cfg(unix)]
+    #[test]
+    fn deep_chains_side_by_side_stay_within_the_handle_budget() {
+        const THREADS: usize = 8;
+        const BUDGET: usize = 4;
+        const DEPTH: usize = 12;
+        let temp = tree();
+        let doomed = temp.path().join("doomed");
+        fs::create_dir(&doomed).expect("target");
+        for chain in 0..THREADS {
+            let mut at = doomed.join(format!("c{chain}"));
+            for _ in 0..DEPTH {
+                fs::create_dir(&at).expect("link of the chain");
+                fs::write(at.join("f"), b"x").expect("file");
+                at.push("d");
+            }
+        }
+        let (counted, peak) =
+            sweep_contents(&doomed, temp.path(), THREADS, BUDGET);
+        assert_eq!(counted, 1 + (THREADS * DEPTH * 2) as u64);
+        assert!(peak <= BUDGET + THREADS + DEPTH, "peak {peak}");
+    }
+
+    /// The losing order, replayed: one thread counts a batch, another
+    /// counts and reports, then the first reports late. What it sends is
+    /// the total now, never the total it saw, so the bar never goes back.
+    #[test]
+    fn a_late_report_sends_the_newest_total() {
+        let (sender, receiver) = mpsc::channel();
+        let progress = Progress::new(&sender, std::time::Duration::ZERO);
+        progress.add(1); // the first thread's batch
+        progress.batch(1); // the second's batch and report
+        progress.report(); // the first thread, late
+        drop(progress);
+        drop(sender);
+        let sent: Vec<u64> = receiver
+            .iter()
+            .map(|event| match event {
+                RemovalEvent::Progress { entries } => entries,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(sent, [2, 2]);
+    }
+
+    /// Many threads, unthrottled: each count sent is at least the one
+    /// before, and the last is everything removed.
+    #[test]
+    fn progress_reports_never_go_back() {
+        const THREADS: u64 = 8;
+        const BATCHES: u64 = 2_000;
+        let (sender, receiver) = mpsc::channel();
+        let progress = Progress::new(&sender, std::time::Duration::ZERO);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    for _ in 0..BATCHES {
+                        progress.batch(1);
+                    }
+                });
+            }
+        });
+        progress.report();
+        drop(progress);
+        drop(sender);
+        let sent: Vec<u64> = receiver
+            .iter()
+            .map(|event| match event {
+                RemovalEvent::Progress { entries } => entries,
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert!(
+            sent.windows(2).all(|pair| pair[0] <= pair[1]),
+            "a count went back"
+        );
+        assert_eq!(sent.last(), Some(&(THREADS * BATCHES)));
     }
 
     /// One directory that cannot be emptied stops the sweep, and the error
@@ -4768,14 +5148,19 @@ mod tests {
             fs::create_dir(&path).expect("target");
             fs::write(path.join("still-here"), b"present").expect("child");
             let dir = open_root(&path).expect("directory handle");
-            let sweep =
-                Sweep::new(Volume::of(&dir).expect("fixture volume"), &|_| {});
+            let sweep = Sweep::new(
+                Volume::of(&dir).expect("fixture volume"),
+                8,
+                &|_| {},
+            );
             let entries = vec![
                 (c"already-gone".to_owned(), kind),
                 (c"still-here".to_owned(), FileType::RegularFile),
             ];
             sweep
-                .run(2, || remove_listed_children(&dir, &sweep, &path, entries))
+                .run(&SweepPool::new(2), || {
+                    remove_listed_children(&dir, &sweep, &path, entries, false)
+                })
                 .expect("missing child has already been removed");
             assert!(fs::read_dir(&path).expect("target").next().is_none());
             fs::remove_dir(path).expect("remove the empty fixture");

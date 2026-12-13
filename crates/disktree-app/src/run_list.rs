@@ -126,9 +126,11 @@ impl RunList {
         }
     }
 
-    /// The worker's count for the item in hand.
-    pub const fn note_progress(&mut self, entries: u64) {
-        self.in_hand = entries;
+    /// The worker's count for the item in hand. It only grows while the
+    /// item is in hand: a report that arrives behind a newer one keeps
+    /// the newer, so the bar never goes back.
+    pub fn note_progress(&mut self, entries: u64) {
+        self.in_hand = self.in_hand.max(entries);
     }
 
     /// How far along the run is, from 0 to 1, and whether that is counted
@@ -553,7 +555,22 @@ mod tests {
         assert!((progress.fraction - 0.25).abs() < 1e-6);
     }
 
+    /// Shrunk from `progress_only_moves_forward`: a report behind a newer
+    /// one, for the same item, kept the bar where the newer one put it.
+    #[test]
+    fn an_older_report_never_moves_the_bar_back() {
+        let mut list = RunList::new(vec![counted("/r/a", Some(201))]);
+        list.note_progress(201);
+        list.note_progress(0);
+        assert!((list.progress().fraction - 1.0).abs() < 1e-6);
+    }
+
     proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
         /// Whatever the worker reports and however items end, progress
         /// stays within 0 and 1, never goes back, and reads 1 once every
         /// item is settled.
@@ -576,10 +593,8 @@ mod tests {
             );
             let mut last = list.progress().fraction;
             for (index, path) in paths.iter().enumerate() {
-                let mut reports = reports[index].clone();
-                // The worker's count for one item only grows.
-                reports.sort_unstable();
-                for entries in reports {
+                // In any order: a report can arrive behind a newer one.
+                for entries in reports[index].iter().copied() {
                     list.note_progress(entries);
                     let now = list.progress();
                     proptest::prop_assert!((0.0..=1.0).contains(&now.fraction));
