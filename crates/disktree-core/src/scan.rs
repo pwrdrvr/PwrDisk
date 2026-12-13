@@ -4103,6 +4103,84 @@ mod tests {
     }
 
     #[test]
+    fn followed_directory_aliases_match_oracle_regardless_of_claiming_branch() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("scan");
+        let branch_a = root.join("branch_a");
+        let branch_b = root.join("branch_b");
+        write(&branch_a, "own.bin", 110);
+        write(&branch_b, "own.bin", 220);
+
+        // Two sibling branches link to the same external directory. Parallel
+        // walks may claim its identity under either branch, while root totals
+        // and preview bytes must still match the oracle.
+        let shared = temp.path().join("outside/shared");
+        write(&shared, "a.bin", 300);
+        write(&shared, "sub/b.bin", 700);
+        assert!(link_dir(&shared, &branch_a.join("alias")), "branch_a alias");
+        assert!(link_dir(&shared, &branch_b.join("alias")), "branch_b alias");
+
+        let opts = ScanOptions {
+            follow_links: true,
+            ..options()
+        };
+        let expected = (1330, 4, 5, false);
+        #[cfg(unix)]
+        assert_eq!(slow_fs_oracle(&root, &opts), expected);
+
+        for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)]
+        {
+            let handle = ScanHandle::spawn(
+                root.clone(),
+                ScanOptions {
+                    threads,
+                    ..opts.clone()
+                },
+            );
+            let tree = loop {
+                if let Some(outcome) = handle.poll() {
+                    break outcome.expect("scan");
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let r = tree.root();
+            assert_eq!(
+                (r.bytes, r.files, r.dirs, r.read_error()),
+                expected,
+                "oracle mismatch for {threads:?}"
+            );
+
+            let a = child(r, "branch_a");
+            let b = child(r, "branch_b");
+            let a_claimed = a.child_named("alias").is_some();
+            let b_claimed = b.child_named("alias").is_some();
+            assert_ne!(
+                a_claimed, b_claimed,
+                "exactly one branch must claim the shared alias for {threads:?}"
+            );
+            if a_claimed {
+                assert_eq!((a.bytes, a.files, a.dirs), (1110, 3, 3));
+                assert_eq!((b.bytes, b.files, b.dirs), (220, 1, 1));
+            } else {
+                assert_eq!((a.bytes, a.files, a.dirs), (110, 1, 1));
+                assert_eq!((b.bytes, b.files, b.dirs), (1220, 3, 3));
+            }
+
+            let preview_bytes: u64 = handle
+                .progress
+                .preview()
+                .entries
+                .iter()
+                .map(|e| e.bytes)
+                .sum();
+            assert_eq!(
+                preview_bytes, expected.0,
+                "preview bytes mismatch for {threads:?}"
+            );
+        }
+    }
+
+    #[test]
     fn file_count_metric_ranks_by_entries() {
         let temp = TempDir::new().expect("tempdir");
         let root = temp.path();
@@ -4916,10 +4994,10 @@ mod tests {
                     "oracle mismatch for {:?}",
                     threads
                 );
-                // Without hardlink dedup (or follow_links alias races), every
+                // Without hardlink dedup or follow_links alias races, every
                 // directory's exact totals and structure must agree across all
                 // worker budgets and dispatchers.
-                if !dedup_hardlinks {
+                if !dedup_hardlinks && !follow_links {
                     proptest::prop_assert_eq!(
                         tree_signature(r),
                         first_sig.clone(),
