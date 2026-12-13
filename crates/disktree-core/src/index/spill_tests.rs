@@ -997,6 +997,7 @@ proptest! {
                 assert_eq!(a.files, e.files);
                 assert_eq!(a.kind, e.kind);
                 let via_get = ac.get(i).expect("get in bounds");
+                assert_eq!(via_get.id(), a.id());
                 assert_eq!(via_get.name(), e.name());
                 assert_eq!(via_get.bytes, e.bytes);
                 assert_eq!(via_get.files, e.files);
@@ -1015,5 +1016,90 @@ proptest! {
         aggregate(&mut by_aggregate, Metric::Files);
 
         check_node(by_reorder.root(), by_aggregate.root());
+    }
+}
+
+#[test]
+fn lazy_reorder_by_files_breaks_duplicate_name_ties_identically_for_get_and_iter()
+ {
+    // Reproduces the Windows aarch64 proptest case where sibling leaves share
+    // the same `(files, name)` key but have distinct byte sizes: `get(i)`
+    // (`select_nth_unstable_by`) and `iter()` (`sort_unstable_by`) must agree
+    // on the exact `NodeId` and match `aggregate(_, Metric::Files)`.
+    let mut entries = vec![
+        GenEntry {
+            name: "dup".into(),
+            bytes: 100,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+        GenEntry {
+            name: "dup".into(),
+            bytes: 99_075,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+        GenEntry {
+            name: "dup".into(),
+            bytes: 86_484,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+        GenEntry {
+            name: "dup".into(),
+            bytes: 42_000,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+        GenEntry {
+            name: "aaa".into(),
+            bytes: 10,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+        GenEntry {
+            name: "zzz".into(),
+            bytes: 99_999,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        },
+    ];
+    for idx in 0..24u64 {
+        entries.push(GenEntry {
+            name: if idx % 3 == 0 {
+                "dup".into()
+            } else {
+                format!("f-{idx:02}")
+            },
+            bytes: ((idx * 17_389) % 95_000) + 1,
+            dir_slot: 0,
+            has_inode: false,
+            clone_kind: 0,
+        });
+    }
+    let mut by_reorder = build_from_gen(SpillPolicy::Off, &entries);
+    let mut by_aggregate = build_from_gen(SpillPolicy::Off, &entries);
+    reorder(&mut by_reorder, Metric::Files);
+    aggregate(&mut by_aggregate, Metric::Files);
+
+    let r_dir = by_reorder.root().children().get(0).expect("bucket dir");
+    let a_dir = by_aggregate.root().children().get(0).expect("bucket dir");
+    let rc = r_dir.children();
+    let ac = a_dir.children();
+    let r_fwd: Vec<_> = rc.iter().collect();
+    let a_fwd: Vec<_> = ac.iter().collect();
+    assert_eq!(r_fwd.len(), a_fwd.len());
+    for (i, (r, a)) in r_fwd.iter().zip(&a_fwd).enumerate() {
+        assert_eq!(r.name(), a.name());
+        assert_eq!(r.bytes, a.bytes);
+        let via_get = rc.get(i).expect("get in bounds");
+        assert_eq!(via_get.id(), r.id());
+        assert_eq!(via_get.bytes, a.bytes);
     }
 }

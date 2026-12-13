@@ -1657,12 +1657,16 @@ impl<'t> Children<'t> {
             leaves.push(self.store.leaf_node(self.dir_idx, idx, rec));
         }
         leaves.sort_unstable_by(|left, right| {
-            compare_metric(
+            compare_leaf_order(
+                metric,
                 left.value(metric),
                 left.name(),
+                left.bytes,
                 right.value(metric),
                 right.name(),
+                right.bytes,
             )
+            .then_with(|| left.id().cmp(&right.id()))
         });
         leaves
     }
@@ -1694,12 +1698,16 @@ impl<'t> Children<'t> {
                 }
                 let (_, item, _) =
                     leaves.select_nth_unstable_by(index, |left, right| {
-                        compare_metric(
+                        compare_leaf_order(
+                            metric,
                             left.value(metric),
                             left.name(),
+                            left.bytes,
                             right.value(metric),
                             right.name(),
+                            right.bytes,
                         )
+                        .then_with(|| left.id().cmp(&right.id()))
                     });
                 return Some(*item);
             }
@@ -2027,6 +2035,25 @@ fn compare_metric(
     right_val
         .cmp(&left_val)
         .then_with(|| left_name.cmp(right_name))
+}
+
+#[inline]
+fn compare_leaf_order(
+    metric: Metric,
+    left_val: u64,
+    left_name: &str,
+    left_bytes: u64,
+    right_val: u64,
+    right_name: &str,
+    right_bytes: u64,
+) -> Ordering {
+    compare_metric(left_val, left_name, right_val, right_name).then_with(|| {
+        if metric == Metric::Files {
+            right_bytes.cmp(&left_bytes)
+        } else {
+            Ordering::Equal
+        }
+    })
 }
 
 impl<'t> Iter<'t> {
@@ -4208,6 +4235,35 @@ impl Tree {
             return (0..dlen).map(ChildPos::Dir).collect();
         }
         if dlen == 0 {
+            if let Some(metric) = self.store.order.metric()
+                && llen > 1
+            {
+                let slot = &self.store.dirs[dir_idx as usize];
+                let flags =
+                    BlockHeader::parse(self.store.leaves.get(slot.leaf_loc))
+                        .flags;
+                if flags & leaves::sorted_flag(metric) == 0 {
+                    let mut order: Vec<u32> = (0..llen).collect();
+                    let names = &self.store.names;
+                    order.sort_unstable_by(|&li, &ri| {
+                        let (ref l_name, l_facts, _) =
+                            decoded_leaves[li as usize];
+                        let (ref r_name, r_facts, _) =
+                            decoded_leaves[ri as usize];
+                        compare_leaf_order(
+                            metric,
+                            l_facts.value(metric),
+                            l_name.as_str(names),
+                            l_facts.bytes,
+                            r_facts.value(metric),
+                            r_name.as_str(names),
+                            r_facts.bytes,
+                        )
+                        .then_with(|| li.cmp(&ri))
+                    });
+                    return order.into_iter().map(ChildPos::Leaf).collect();
+                }
+            }
             return (0..llen).map(ChildPos::Leaf).collect();
         }
         match self.store.order {
@@ -4217,13 +4273,47 @@ impl Tree {
                 .collect(),
             ChildOrder::ByBytes | ChildOrder::ByFiles => {
                 let metric = self.store.order.metric().expect("metric");
-                let first_dir = self.store.dirs[dir_idx as usize].first_dir;
+                let slot = &self.store.dirs[dir_idx as usize];
+                let first_dir = slot.first_dir;
+                let leaf_order: Option<Vec<u32>> = if llen > 1
+                    && BlockHeader::parse(self.store.leaves.get(slot.leaf_loc))
+                        .flags
+                        & leaves::sorted_flag(metric)
+                        == 0
+                {
+                    let mut order: Vec<u32> = (0..llen).collect();
+                    let names = &self.store.names;
+                    order.sort_unstable_by(|&li, &ri| {
+                        let (ref l_name, l_facts, _) =
+                            decoded_leaves[li as usize];
+                        let (ref r_name, r_facts, _) =
+                            decoded_leaves[ri as usize];
+                        compare_leaf_order(
+                            metric,
+                            l_facts.value(metric),
+                            l_name.as_str(names),
+                            l_facts.bytes,
+                            r_facts.value(metric),
+                            r_name.as_str(names),
+                            r_facts.bytes,
+                        )
+                        .then_with(|| li.cmp(&ri))
+                    });
+                    Some(order)
+                } else {
+                    None
+                };
+                let leaf_at = |pos: u32| {
+                    leaf_order.as_ref().map_or(pos, |order| order[pos as usize])
+                };
                 let mut out = Vec::with_capacity((dlen + llen) as usize);
                 let (mut di, mut li) = (0_u32, 0_u32);
                 while di < dlen && li < llen {
                     let d_facts = self.store.dir_facts(first_dir + di);
                     let d_name = self.store.dir_name(first_dir + di);
-                    let (ref l_name, l_facts, _) = decoded_leaves[li as usize];
+                    let leaf_idx = leaf_at(li);
+                    let (ref l_name, l_facts, _) =
+                        decoded_leaves[leaf_idx as usize];
                     if compare_metric(
                         d_facts.value(metric),
                         d_name,
@@ -4231,7 +4321,7 @@ impl Tree {
                         l_name.as_str(&self.store.names),
                     ) == Ordering::Greater
                     {
-                        out.push(ChildPos::Leaf(li));
+                        out.push(ChildPos::Leaf(leaf_idx));
                         li += 1;
                     } else {
                         out.push(ChildPos::Dir(di));
@@ -4243,7 +4333,7 @@ impl Tree {
                     di += 1;
                 }
                 while li < llen {
-                    out.push(ChildPos::Leaf(li));
+                    out.push(ChildPos::Leaf(leaf_at(li)));
                     li += 1;
                 }
                 out
@@ -4701,11 +4791,14 @@ fn agg_dir(
                 let names = ctx.names;
                 let metric = ctx.metric;
                 decoded.sort_unstable_by(|left, right| {
-                    compare_metric(
+                    compare_leaf_order(
+                        metric,
                         left.facts.value(metric),
                         left.name.as_str(names),
+                        left.facts.bytes,
                         right.facts.value(metric),
                         right.name.as_str(names),
+                        right.facts.bytes,
                     )
                 });
                 let mut buf = Vec::with_capacity(raw_block.len());
