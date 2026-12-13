@@ -2311,26 +2311,34 @@ fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
             |(kind, remote, use_open)| {
                 let target = path_for(kind);
                 let mut cx = cx.borrow_mut();
-                let (actions, notice) = update(&view, &mut cx, |app, cx| {
-                    app.remote = remote.then(|| "dev".into());
-                    app.recorded_file_manager = Some(Vec::new());
-                    app.clear_notice(cx);
-                    let crumbs =
-                        app.crumbs_for_path(&target).expect("in scanned tree");
-                    app.select(Some(crumbs), cx);
-                    if use_open {
-                        app.open_target(cx);
-                    } else {
-                        app.reveal_target(cx);
-                    }
-                    let actions = app
-                        .recorded_file_manager
-                        .as_mut()
-                        .map(std::mem::take)
-                        .unwrap_or_default();
-                    let notice = app.notice().map(|(text, _)| text);
-                    (actions, notice)
-                });
+                let (crumbs_found, actions, notice) =
+                    update(&view, &mut cx, |app, cx| {
+                        // Resolve crumbs under the local native path style
+                        // before toggling `remote`: on Windows, a remote scan
+                        // switches `path_style()` to POSIX, which does not
+                        // split `\` separators in local temp paths.
+                        app.remote = None;
+                        let Some(crumbs) = app.crumbs_for_path(&target) else {
+                            return (false, Vec::new(), None);
+                        };
+                        app.remote = remote.then(|| "dev".into());
+                        app.recorded_file_manager = Some(Vec::new());
+                        app.clear_notice(cx);
+                        app.select(Some(crumbs), cx);
+                        if use_open {
+                            app.open_target(cx);
+                        } else {
+                            app.reveal_target(cx);
+                        }
+                        let actions = app
+                            .recorded_file_manager
+                            .as_mut()
+                            .map(std::mem::take)
+                            .unwrap_or_default();
+                        let notice = app.notice().map(|(text, _)| text);
+                        (true, actions, notice)
+                    });
+                prop_assert!(crumbs_found, "target missing from scanned tree");
 
                 if remote {
                     prop_assert!(actions.is_empty());
