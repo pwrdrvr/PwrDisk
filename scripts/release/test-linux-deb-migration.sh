@@ -1,5 +1,5 @@
 #!/bin/sh
-# Use an isolated home while testing the helper installed by the .deb.
+# Use an isolated home while testing the packaged migration helper.
 set -eu
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)

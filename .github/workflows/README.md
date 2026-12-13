@@ -36,12 +36,22 @@ file list runs it. The workflow trigger stays unfiltered so the job always
 reports a result. A stale file fails with instructions to run
 `cargo xtask licenses` and commit `THIRD_PARTY_LICENSES`.
 
+The `linux-packages` matrix runs on packaging changes and `full-ci`.
+Native x64 and ARM64 runners build the portable executable with reduced
+optimization and run the same `scripts/release/linux-ci.sh` as releases.
+It checks each package against the binary, scanner payloads, desktop
+files, licenses and migration helper, then installs in clean containers.
+Ubuntu runs the GUI under Xvfb and checks for a painted chooser. Fedora
+installs the RPM. Arch installs the pacman package on x64. On ARM64,
+Ubuntu supplies the libraries and pacman tests installation without Arch
+dependency resolution. Only the release workflow uploads Linux assets.
+
 The bundle checks (`bundle-macos-26` and the `Bundle` step of the macOS
 job) and the Linux and Windows ARM test legs run only when a packaging
 input changes. Those inputs are `packaging/**`, `assets/**`,
 `scripts/release/**`, `xtask/**`, `crates/disktree-app/build.rs`,
 `Cargo.lock`, any `Cargo.toml`, `rust-toolchain.toml`, `.cargo/**`,
-`ci.yml` and the `setup-rust` action. They are what the bundles and
+`ci.yml`, `release.yml` and the `setup-rust` action. They are what the bundles and
 installers are built from, and where breaks specific to one architecture
 come from: dependencies and the toolchain. Other code builds and tests the
 same way on every architecture, so Linux x64, Apple silicon and Windows x64
@@ -169,7 +179,7 @@ release. The Windows installers are unsigned, so SmartScreen warns.
 | Job | Runner | Environment | Does |
 |---|---|---|---|
 | `check` | ubuntu-24.04 | — | `cargo xtask release-check`, `cargo xtask lint`; hands the changelog section on as the release notes. |
-| `linux` | ubuntu-22.04, ubuntu-22.04-arm | — | Tests, `cargo xtask portable`, tarballs, and install-tested amd64 and arm64 Debian packages with checksums. The oldest runners, for the oldest glibc floor. |
+| `linux` | ubuntu-22.04, ubuntu-22.04-arm | — | Tests, `cargo xtask portable`, tarballs, DEB, RPM and pacman packages, installation checks and SHA256 manifests. The oldest runners, for the oldest glibc floor. |
 | `macos-prepare` | macos-26 | — | Tests; `cargo xtask bundle --universal --app-only`, with the Icon Composer catalog checked; archives `PwrDisk.app`, the entitlements, the DMG background, `macos-dmg.sh`, `dmg-layout.py`, `macos-signing.py`, `install-vpk.sh` and the notes. |
 | `macos-sign` | macos-26 | `apple-signing` | `vpk pack`, signed, notarized and stapled; the DMG from the packed app, the same; verifies both. |
 | `windows-prepare` | windows-2025 (x64), windows-11-arm (ARM64) | — | Tests; `cargo build --release` with the static C runtime; archives `pwrdisk.exe`, README, LICENSE, the Velopack notices, `install-vpk.sh`, `vpk-pack-windows.ps1`, the icon and the notes. |

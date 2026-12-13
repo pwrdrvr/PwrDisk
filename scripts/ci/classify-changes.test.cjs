@@ -191,10 +191,12 @@ test('pushes always lint, test and check notices, without querying PR files', as
 const packagingPaths = [
   'packaging/macos/Info.plist.in', 'packaging/macos/AppIcon.icon/icon.json',
   'packaging/pwrdisk.desktop.in', 'assets/disktree.svg',
+  'packaging/linux-nfpm.yaml', 'scripts/release/linux-packages.sh',
   'scripts/release/install-vpk.sh', 'xtask/src/bundle.rs', 'xtask/Cargo.toml',
   'crates/disktree-app/build.rs', 'Cargo.lock', 'Cargo.toml',
   'crates/disktree-core/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml',
-  '.github/workflows/ci.yml', '.github/actions/setup-rust/action.yml',
+  '.github/workflows/ci.yml', '.github/workflows/release.yml',
+  '.github/actions/setup-rust/action.yml',
 ];
 const ordinaryCode = [
   'crates/disktree-core/src/scan.rs', 'crates/disktree-app/src/views.rs',
@@ -318,8 +320,8 @@ for (const field of ['code_impacting', 'licenses_impacting', 'packaging_impactin
 test('every other job runs on classifier failure and skips only on explicit irrelevant success', () => {
   const jobs = workflow.split('\njobs:\n')[1];
   const ids = [...jobs.matchAll(/^  ([a-z][\w-]*):\n/gm)].map(m => m[1]);
-  assert.deepEqual(ids, ['changes', 'licenses', 'check', 'check-macos', 'bundle-macos-26', 'windows',
-    'other-architectures'],
+  assert.deepEqual(ids, ['changes', 'licenses', 'check', 'linux-packages', 'check-macos',
+    'bundle-macos-26', 'windows', 'other-architectures'],
     'a new job needs a decision here: gate it on the classifier or not');
   for (const id of ids.slice(1)) {
     const job = workflow.match(new RegExp(`^  ${id}:\\n([\\s\\S]*?)(?=^  [a-z].*:|$(?![\\s\\S]))`, 'm'))?.[1];
@@ -334,8 +336,8 @@ test('every other job runs on classifier failure and skips only on explicit irre
       ['skipped', '', true],
     ]) {
       const field = id === 'licenses' ? 'licenses_impacting'
-        : ['bundle-macos-26', 'other-architectures'].includes(id) ? 'packaging_impacting'
-        : 'code_impacting';
+        : ['linux-packages', 'bundle-macos-26', 'other-architectures'].includes(id)
+          ? 'packaging_impacting' : 'code_impacting';
       const outputs = { code_impacting: 'false', licenses_impacting: 'false',
         packaging_impacting: 'false', [field]: output };
       const needs = { changes: { result, outputs } };

@@ -93,6 +93,7 @@ jobs:
               path.startsWith("assets/") || path.startsWith("scripts/release/") ||
               path.startsWith("xtask/") || path === "crates/disktree-app/build.rs" ||
               path === ".github/workflows/ci.yml" ||
+              path === ".github/workflows/release.yml" ||
               path.startsWith(".github/actions/setup-rust/");
             const packagingFile = (files) =>
               files.find((file) => pathsOf(file).some(isPackagingPath));
@@ -343,6 +344,52 @@ jobs:
       - name: Test
         timeout-minutes: 10
         run: cargo xtask test
+
+  # Keep the portable build and container installs outside the test jobs'
+  # deadlines. Use native runners for both the ELF and package metadata.
+  linux-packages:
+    name: Linux packages (${{ matrix.arch }})
+    needs: changes
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.packaging_impacting != 'false')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: x86_64 }
+          - { runner: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARCH: ${{ matrix.arch }}
+      CARGO_TARGET_DIR: target/linux-packages
+      # Exercise the release path without paying for optimization on PRs.
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: System libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+            libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev \
+            libvulkan-dev libasound2-dev libssl-dev libzstd-dev
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+          save-if: false
+
+      - name: Build portable binary
+        run: cargo xtask portable
+
+      - name: Package and test Linux downloads
+        run: scripts/release/linux-ci.sh
 
   check-macos:
     name: Lint and test (macOS)
