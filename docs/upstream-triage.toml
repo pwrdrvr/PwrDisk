@@ -64,17 +64,19 @@ note = "Port the editable breadcrumb path field (Cmd+L / Ctrl+L or click beside 
 commit = "8397c4abb37fdc8b9a70629baa35d6a3d36310a8"
 date = "2026-12-12"
 upstream_pr = 86
-status = "todo"
+status = "ported"
+pwrdisk_pr = "#211"
 title = "Merge pull request #86 from armada45-pixel/open-directory"
-note = "Port right-click opening directories directly in Finder / File Explorer / the file manager via open_with_system while keeping reveal_path for files and symlinks so files are never executed."
+note = "Ported in PwrDisk #211: right-click opens directories directly in Finder / File Explorer / the file manager via open_with_system while keeping reveal_path for files and symlinks so files are never executed."
 
 [[entry]]
 commit = "4ec6116698b9a8d810824df2b34a28611b563ec1"
 date = "2026-12-12"
 upstream_pr = 99
-status = "todo"
+status = "ported"
+pwrdisk_pr = "#211"
 title = "Merge pull request #99 from armada45-pixel/failed-scan-says-so"
-note = "Port to PwrDisk's worth_head: when insights are empty and neither a tree nor an active scan exists (failed or stopped scan), worth_head still shows \"after the scan\" instead of saying nothing was scanned."
+note = "Ported in PwrDisk #211: worth_head now distinguishes active scans (\"after the scan\") from failed or stopped scans with no tree (\"nothing scanned\")."
 
 [[entry]]
 commit = "075edd02ecd35ec94a0725f22a773cb07dcffa4f"
