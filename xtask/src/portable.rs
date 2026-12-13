@@ -37,7 +37,8 @@ pub fn build() -> Result<(), String> {
             "CARGO_TARGET_{}_LINKER",
             triple.to_uppercase().replace('-', "_")
         );
-        let status = Command::new("cargo")
+        let mut build = Command::new("cargo");
+        build
             .args([
                 "build",
                 "--release",
@@ -47,9 +48,9 @@ pub fn build() -> Result<(), String> {
                 "--target",
                 &triple,
             ])
-            .env(key, &linker)
-            .status()
-            .map_err(|e| e.to_string())?;
+            .env(key, &linker);
+        crate::cpu_budget::apply_current(&mut build, root);
+        let status = build.status().map_err(|e| e.to_string())?;
         if !status.success() {
             return Err("static helper build failed; install targets with: \
                  rustup target add x86_64-unknown-linux-musl \

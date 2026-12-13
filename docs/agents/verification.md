@@ -29,8 +29,10 @@ and `cargo build --release` directly; CI runs the gate on both systems.
 
 Before any build, test, lint or benchmark, follow
 [local CPU checkout](local-cpu-checkout.md): reserve CPUs through PwrAgent
-Resources when its tools are available, and cap `CARGO_BUILD_JOBS` and test
-threads to the budget. Benchmarks reserve the whole machine.
+Resources when its tools are available, and cap `CARGO_BUILD_JOBS`,
+`RUST_TEST_THREADS`, `RAYON_NUM_THREADS`, and `TOKIO_WORKER_THREADS` to the
+budget (`cargo xtask` also applies unset caps automatically outside CI).
+Benchmarks reserve the whole machine.
 
 Run headless checks on the matching platform and in CI. For Linux builds
 and tests, use the existing commands in `.github/workflows/ci.yml`. Run

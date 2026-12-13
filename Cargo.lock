@@ -9264,6 +9264,10 @@ name = "xtask"
 version = "0.31.0"
 dependencies = [
  "disktree-core",
+ "proptest",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]

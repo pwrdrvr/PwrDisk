@@ -34,9 +34,14 @@ Run `cargo xtask lint` before calling changes done. It is a check and must
 leave files untouched. Run matching-platform headless tests with
 `cargo xtask test`. See [building and testing](docs/agents/verification.md)
 for platform commands, test harnesses and desktop procedures. Before builds,
-tests, lint or benchmarks, reserve CPUs and cap Cargo parallelism as
-[local CPU checkout](docs/agents/local-cpu-checkout.md) says. Sandboxer is
-dormant. Do not run its provider operations.
+tests, lint or benchmarks, reserve CPUs and cap parallelism as
+[local CPU checkout](docs/agents/local-cpu-checkout.md) says: `4` CPUs for
+focused warm-target runs, `min(8, max(1, capacity - 2))` CPUs (`8` on an
+18-core host) for heavy workspace runs, and full capacity only for benchmarks.
+Set `CARGO_BUILD_JOBS`, `RUST_TEST_THREADS`, `RAYON_NUM_THREADS`,
+`TOKIO_WORKER_THREADS`, and `RUSTC_WRAPPER=$(command -v sccache || true)`
+(outside CI, `cargo xtask` also auto-caps unset vars from PwrAgent grants or a
+`4`-CPU default). Sandboxer is dormant. Do not run its provider operations.
 
 ## Working in the repo
 

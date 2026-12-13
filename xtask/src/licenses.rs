@@ -19,7 +19,8 @@ pub fn licenses(check: bool) -> Result<(), String> {
     // Written to a file, not read from stdout: under PowerShell,
     // cargo-about refuses to write to a pipe.
     let generated = target.join("cargo-about.txt");
-    let out = Command::new("cargo")
+    let mut about = Command::new("cargo");
+    about
         .args([
             "about",
             "generate",
@@ -34,14 +35,14 @@ pub fn licenses(check: bool) -> Result<(), String> {
             "-o",
         ])
         .arg(&generated)
-        .current_dir(&root)
-        .output()
-        .map_err(|err| {
-            format!(
-                "cargo-about is required \
-                 (`cargo install --locked cargo-about`): {err}"
-            )
-        })?;
+        .current_dir(&root);
+    crate::cpu_budget::apply_current(&mut about, &root);
+    let out = about.output().map_err(|err| {
+        format!(
+            "cargo-about is required \
+             (`cargo install --locked cargo-about`): {err}"
+        )
+    })?;
     if !out.status.success() {
         return Err(format!(
             "cargo about generate failed:\n{}",

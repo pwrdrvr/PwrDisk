@@ -249,6 +249,7 @@ fn build(
     if let Some(triple) = triple {
         command.args(["--target", triple]);
     }
+    crate::cpu_budget::apply_current(&mut command, root);
     tool(&mut command)
 }
 

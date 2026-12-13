@@ -8,11 +8,13 @@
 
 mod agents_size;
 mod bundle;
+mod cpu_budget;
 mod licenses;
 mod portable;
 mod release;
 mod upstream;
 
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
 const USAGE: &str = "\
@@ -160,12 +162,19 @@ fn test() -> Result<(), String> {
     Ok(())
 }
 
+pub fn workspace_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+}
+
 fn run(args: &[&str]) -> Result<(), String> {
     let cargo = option_env!("CARGO").unwrap_or("cargo");
     let display = format!("{cargo} {}", args.join(" "));
-    let status = Command::new(cargo)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut command = Command::new(cargo);
+    command.args(args).stdin(Stdio::null());
+    cpu_budget::apply_current(&mut command, &workspace_root());
+    let status = command
         .status()
         .map_err(|err| format!("could not start `{display}`: {err}"))?;
     if status.success() {
