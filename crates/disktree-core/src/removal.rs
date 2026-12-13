@@ -3997,6 +3997,7 @@ mod tests {
     /// Build a tree from `shape`: each level's directory holds `files`
     /// files and `dirs` directories built from the next level. Returns the
     /// entries made, files and directories, the top one included.
+    #[cfg(unix)]
     fn build_shape(at: &Path, shape: &[(u8, u8)]) -> u64 {
         fs::create_dir(at).expect("mkdir");
         let Some(&(files, dirs)) = shape.first() else {
@@ -4015,6 +4016,7 @@ mod tests {
 
     /// What a generated tree holds: links point out of it, to
     /// `outside/dir` and `outside/file`, which removal must not touch.
+    #[cfg(unix)]
     #[derive(Clone, Debug)]
     enum Entry {
         File,
@@ -4023,6 +4025,7 @@ mod tests {
         LinkToFile,
     }
 
+    #[cfg(unix)]
     fn entry() -> impl Strategy<Value = Entry> {
         let leaf = prop_oneof![
             6 => Just(Entry::File),
@@ -4066,6 +4069,7 @@ mod tests {
         made
     }
 
+    #[cfg(unix)]
     fn depth(entries: &[Entry]) -> usize {
         entries
             .iter()
@@ -4078,6 +4082,7 @@ mod tests {
     }
 
     /// Every path below `at` with its bytes, links read, not followed.
+    #[cfg(unix)]
     fn snapshot(at: &Path) -> Vec<(PathBuf, Vec<u8>)> {
         let mut found = Vec::new();
         let mut stack = vec![at.to_path_buf()];
@@ -4202,11 +4207,12 @@ mod tests {
     #[test]
     fn a_late_report_sends_the_newest_total() {
         let (sender, receiver) = mpsc::channel();
-        let progress = Progress::new(&sender, std::time::Duration::ZERO);
-        progress.add(1); // the first thread's batch
-        progress.batch(1); // the second's batch and report
-        progress.report(); // the first thread, late
-        drop(progress);
+        {
+            let progress = Progress::new(&sender, std::time::Duration::ZERO);
+            progress.add(1); // the first thread's batch
+            progress.batch(1); // the second's batch and report
+            progress.report(); // the first thread, late
+        }
         drop(sender);
         let sent: Vec<u64> = receiver
             .iter()
@@ -4225,18 +4231,19 @@ mod tests {
         const THREADS: u64 = 8;
         const BATCHES: u64 = 2_000;
         let (sender, receiver) = mpsc::channel();
-        let progress = Progress::new(&sender, std::time::Duration::ZERO);
-        std::thread::scope(|scope| {
-            for _ in 0..THREADS {
-                scope.spawn(|| {
-                    for _ in 0..BATCHES {
-                        progress.batch(1);
-                    }
-                });
-            }
-        });
-        progress.report();
-        drop(progress);
+        {
+            let progress = Progress::new(&sender, std::time::Duration::ZERO);
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        for _ in 0..BATCHES {
+                            progress.batch(1);
+                        }
+                    });
+                }
+            });
+            progress.report();
+        }
         drop(sender);
         let sent: Vec<u64> = receiver
             .iter()
