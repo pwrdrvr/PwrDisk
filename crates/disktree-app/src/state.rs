@@ -781,7 +781,6 @@ pub struct Disktree {
     /// mark is judged.
     _on_safety: gpui_kit::Subscription,
     _on_snapshot_setting: gpui_kit::Subscription,
-    _on_spill: gpui_kit::Subscription,
     /// Moves focus off a control that stopped being drawn (see
     /// [`Disktree::refocus_lost`]). Registered on the first frame, the
     /// first place a window is at hand.
@@ -1291,11 +1290,6 @@ impl Disktree {
                     this.reload_snapshot_cache_setting();
                     cx.notify();
                 }),
-            _on_spill: cx.observe_global::<crate::spill::Saved>(|this, cx| {
-                this.options.spill =
-                    cx.global::<crate::spill::Saved>().0.clone();
-                cx.notify();
-            }),
             on_focus_lost: None,
         };
         if local && start {
@@ -2136,11 +2130,18 @@ impl Disktree {
                 target: "pwrdisk::scan",
                 "{kind} scan failed after {elapsed:.1} s"
             ),
-            (None, Some(tree)) => log::info!(
-                target: "pwrdisk::scan",
-                "{kind} scan finished: {} files in {elapsed:.1} s",
-                tree.root().files
-            ),
+            (None, Some(tree)) => {
+                let spill = crate::spill::summary(
+                    &self.options.spill,
+                    Some((tree.spill_policy(), tree.spill_stats())),
+                );
+                log::info!(
+                    target: "pwrdisk::scan",
+                    "{kind} scan finished: {} files in {elapsed:.1} s \
+                     (disk spill: {spill})",
+                    tree.root().files
+                );
+            }
             (None, None) => {}
         }
     }
@@ -6478,6 +6479,24 @@ pub fn restart_args(
         disktree_core::tree::SpillPolicy::Off => {
             args.push("--no-disk-spill".into());
         }
+        disktree_core::tree::SpillPolicy::Auto(budget) => {
+            match &budget.dir {
+                Some(dir) if dir.is_dir() => {
+                    args.push("--disk-spill=auto".into());
+                    args.push("--spill-dir".into());
+                    args.push(dir.as_os_str().to_owned());
+                }
+                // If an explicit scratch folder override is unavailable (for
+                // example an unmounted external volume), stay in RAM rather
+                // than failing CLI validation or spilling to boot temp.
+                Some(_) => {
+                    args.push("--no-disk-spill".into());
+                }
+                None => {
+                    args.push("--disk-spill=auto".into());
+                }
+            }
+        }
         disktree_core::tree::SpillPolicy::Bounded(budget) => {
             match &budget.dir {
                 Some(dir) if dir.is_dir() => {
@@ -6485,10 +6504,6 @@ pub fn restart_args(
                     args.push("--spill-dir".into());
                     args.push(dir.as_os_str().to_owned());
                 }
-                // If the user's configured scratch folder is unavailable (for
-                // example an unmounted external drive), keep the restarted process
-                // in RAM rather than failing CLI validation or silently spilling
-                // onto the boot volume's default temp folder.
                 Some(_) => {
                     args.push("--no-disk-spill".into());
                 }

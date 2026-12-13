@@ -165,29 +165,33 @@ then seal and map **read-only (`PROT_READ | MAP_SHARED` on Unix; `PAGE_READONLY`
      `mmap` (`SIGBUS` risk on `ENOSPC`) or external multi-pass sorting with
      3–4× write amplification.
 
-### Explicit write budget & justification
+### Smart, default-on write budget & host-RAM activation
 
-`SpillPolicy::Off` is the default (zero writes, zero behavior change).
-`SpillPolicy::Bounded(SpillBudget)` enforces five explicit guardrails:
+`SpillPolicy::Auto(SpillBudget::default())` is the default: normal scans that
+fit comfortably in RAM write **0 bytes** and never open a scratch file, while
+large scans or scans under OS memory pressure automatically activate Stage 1
+and Stage 2 spilling inside five explicit guardrails:
 
 | Parameter | Default | Justification |
 | --- | --- | --- |
-| `min_spill_bytes` | **32 MiB** | Small/medium scans (~< 2M entries) stay 100% in RAM and write **0 bytes**. |
-| `max_write_bytes` | **2 GiB** | Hard per-scan ceiling across Stage 1 + Stage 2. On PR #190's compact layout (~14–15 MiB per 1M entries), a ~49.1M-entry whole-disk scan writes only **~682–740 MiB** total across Stage 1 + Stage 2 (~35% of the 2 GiB cap). Compared to typical NVMe TBW ratings (300–1,200 TBW), a 2 GiB worst-case cap is < 0.0007% of drive endurance and 5–7× smaller than diskhound's single-scan writes. |
+| `min_spill_bytes` | **64 MiB** | Hard lower floor even under critical OS memory pressure (and deterministic trigger in `SpillPolicy::Bounded`). Under `Normal` pressure, `Auto` uses host-RAM watermarks (`min(total/32, 1 GiB, avail/4)` for Stage 1 leaves; `min(total/16, 2 GiB, avail/3)` for Stage 2 total tree) so normal 1 TB scans stay 100% in RAM (**0 bytes written**). |
+| `max_write_bytes` | **16 GiB** | Hard per-scan ceiling across Stage 1 + Stage 2 — sized for 20 TB-scale drives (~4.6–6 GiB spilled with ~3× headroom) while live free-space guardrails scale the effective cap down on tighter disks. |
 | `min_free_bytes` | **4 GiB** | Hard free-space floor; a full or nearly full disk immediately falls back to RAM without creating a file. |
 | `min_free_percent` | **5%** | Prevents writing onto a large volume that is already >95% full. On macOS, evaluated against Finder's available capacity including purgeable space (`kCFURLVolumeAvailableCapacityForImportantUsageKey`), sharing the per-volume 1-minute CacheDelete refresh budget with a conservative mid-scan carry-forward. |
 | `max_free_divisor` | **10** | Never allocates more than 10% of currently available free space (`available / 10`). |
 
 ### Where it writes and why
 
-- Defaults to `std::env::temp_dir()` (overridable via `SpillBudget::dir` for
-  operators who want to point scratch space at a secondary internal drive).
-- **Linux `tmpfs`/`ramfs` exclusion:** checks `/proc/self/mounts`
-  (`is_memory_backed_mount`) and refuses to "spill" onto a RAM-backed filesystem
-  (which would copy RAM into RAM while paying syscall overhead), falling back
-  with `SpillFallback::MemoryBackedFs`.
-- **Never auto-selects removable or network volumes:** an unplugged USB drive or
-  dropped SMB/NFS mount under an active `mmap` raises `SIGBUS`.
+- Self-configures a local, real-disk ephemeral scratch directory automatically:
+  tries `std::env::temp_dir()`, then platform fallbacks (`/var/tmp` and
+  `XDG_CACHE_HOME` / `~/.cache` on Linux; `/tmp` and `~/Library/Caches` on
+  macOS) when earlier candidates live on RAM-backed or remote filesystems.
+- **RAM-backed & remote mount exclusion:**
+  - Linux checks `/proc/self/mounts` (`tmpfs`, `ramfs`, `devtmpfs`, `zram`,
+    plus `nfs`/`smb`/`cifs`/`sshfs`/etc.) and skips straight to `/var/tmp`.
+  - macOS checks `statfs` (`MNT_LOCAL` and filesystem type).
+  - Windows checks `GetDriveTypeW` (rejecting RAM disks, network drives, and
+    removable/CD-ROM drives).
 - **Immediately unlinked (`tempfile::tempfile_in`):**
   - Unix: `O_CREAT | O_EXCL` + immediate `unlink()`, and the writable fd is
     closed right after `mmap(PROT_READ)`. A crash or `SIGKILL` leaks **zero**
@@ -374,29 +378,58 @@ full-machine 18-CPU checkout (default macOS scan, APFS clone accounting on):
 
 ---
 
-## 4. User-Facing Settings & CLI Wiring
+## 4. 20 TB-Scale Architecture & Benchmarks
 
-Because two-stage bounded spill cuts peak scan and reorder memory by ~40–45%
-(and steady-state memory by ~88–94% under memory pressure) while staying well
-inside the 2 GiB write cap and strictly safe on a zero-bytes-free volume, it is
-exposed as an opt-in preference with `Off` as the default:
+### 20 TB-scale cliffs resolved
 
-- **Settings › General › Memory:**
-  - **Disk spill:** `Off` (default) or `Bounded` (2 GiB write cap, 4 GiB / 5%
-    free-space floor, 1/10 fractional cap). Saved atomically to
-    `disk-spill.json` in PwrDisk's settings directory and applied to open
-    windows for subsequent scans.
-  - **Scratch folder:** defaults to the system temporary folder; optional folder
-    picker override (`Choose…` / `Use default`) for directing scratch files to a
-    secondary internal volume.
+- **16 GiB inline spillable leaf chunks:** 8-byte-aligned `BlockLoc` offsets
+  expand inline `ChunkedBytes` capacity from 512 chunks (2 GiB) to **4,096
+  chunks (16 GiB)** while keeping `DirSlot` at 28 bytes and `BlockLoc` at 4
+  bytes (`CONTAINER_VERSION` bumped 1 → 2).
+- **Lazy leaf sorting on `reorder(Metric::Files)`:** `reorder_compact` no
+  longer eagerly unpacks and repacks every multi-leaf directory into RAM;
+  `Children::get` / `Children::iter` lazily sort only the visited directory's
+  direct leaves on demand when its packed block lacks `BLOCK_SORTED_FILES`.
+- **Expanded Stage 2 & dedup tables:** Stage 2 also spills `Records::links`,
+  `SharingTable::simple`, `SharingTable::compact`, and `DirSharings`;
+  `Records::REUSED` raised to 16M (`1 << 24`) for 20 TB APFS clone group counts;
+  `NameDict::intern_dir` uses `try_push_inline` so overflow never leaks;
+  `visited_dirs`, `clone_cache`, and single-root `Seen` clear early; `relayout`'s
+  permutation buffer uses `Buf::filled` (`AnonVec` on macOS).
+
+### Measured 1 TB real drive + 20 TB-shaped synthetic benchmarks (Apple M2 Max, 32 GiB RAM, 12 CPUs)
+
+- **Real 1 TB APFS drive (`/` — 994.66 GB, 12.14M files, 2.31M dirs) under default `SpillPolicy::Auto`:**
+  `76.20 s`, `416.8 MiB` steady / `428.2 MiB` peak, **`0.00 MiB` spilled / `0.00 MiB` written** (`fallback=None`).
+- **20 TB-shaped synthetic stress benchmark (`46.01M` dirs, `246.53M` files = `292.55M` entries, 20.1M allocations, 6.0M sharings):**
+
+| Mode | Wall time | Peak footprint | Steady footprint | Post-`reorder(Files)` peak / steady | Spilled / written (write amp) | Treemap root / zoom2 | `reorder(Files)` | Drop / leftover files |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `Off` (RAM only) | `132.70 s` | `5,853.8 MiB` | `4,682.7 MiB` | `6,166.3 / 5,325.1 MiB` | `0 / 0 MiB` | `14.8 / 13.9 ms` | `2.01 s` (`0 MiB` I/O) | `0.104 s` / `0` |
+| **`Auto` (default)** | **`137.45 s` (+3.6%)** | **`3,004.4 MiB` (-48.7%)** | **`67.5 MiB` (-98.6%)** | **`3,004.4 / 1,990.5 MiB`** | **`4,593.3 / 4,593.7 MiB` (`1.000×`)** | **`18.2 / 11.3 ms`** | **`2.11 s` (`0 MiB` I/O)** | **`0.150 s` / `0`** |
+
+---
+
+## 5. Observability, CLI & Environment Overrides
+
+Disk spilling is self-configuring and automatic by default with **no manual
+spill-directory or budget controls in `Settings › General`**:
+
+- **Observability:**
+  - `Settings › Diagnostics` reports privacy-safe spill status (`Auto (kept in
+    RAM)`, `Auto (4.5 GiB spilled, 4.5 GiB written)`, `Off`, etc.) — never a
+    scratch directory path.
+  - Scan completion logs in `main.log` include the same privacy-safe summary.
 - **CLI flags (`pwrdisk` and `pwrdisk report`):**
-  - `--disk-spill`: enable bounded spill for this launch (overrides Settings).
-  - `--no-disk-spill`: force all-in-RAM for this launch (overrides Settings).
-  - `--spill-dir DIR`: explicit scratch directory (implies `--disk-spill`).
+  - `--disk-spill` / `--disk-spill=bounded`: force deterministic bounded spill.
+  - `--disk-spill=auto`: select automatic memory-pressure / watermark spill.
+  - `--no-disk-spill` / `--disk-spill=off`: force all-in-RAM for this launch.
+  - `--spill-dir DIR`: explicit local scratch directory override.
   - Preserved across `restart_as_administrator` (`restart_args`).
+- **Environment variables (optional power-user / test overrides):**
+  - `PWRDISK_SPILL=auto|bounded|off`, `PWRDISK_SPILL_DIR`,
+    `PWRDISK_SPILL_MAX_MB`, `PWRDISK_SPILL_MIN_MB`.
 - **Privacy & SSH safety:**
-  - `Settings › Diagnostics` reports spill state and byte counts only — never
-    the scratch directory path.
   - `RemoteScan` strips `ScanOptions::spill` to `Off` on the SSH wire request
     so local scratch paths never leave the client, while applying the client's
     local spill policy when building the received tree.

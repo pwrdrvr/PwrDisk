@@ -561,7 +561,7 @@ fn full_two_stage_spill_supports_clone_reorder_absorb_and_treemap() {
 }
 
 #[test]
-fn scan_options_serde_defaults_spill_to_off() {
+fn scan_options_serde_defaults_spill_to_auto() {
     let legacy = serde_json::json!({
         "apparent_size": false,
         "follow_links": false,
@@ -573,16 +573,22 @@ fn scan_options_serde_defaults_spill_to_off() {
     });
     let parsed: crate::scan::ScanOptions =
         serde_json::from_value(legacy).expect("legacy options deserialize");
-    assert_eq!(parsed.spill, SpillPolicy::Off);
+    assert_eq!(parsed.spill, SpillPolicy::Auto(SpillBudget::default()));
 
-    let bounded = crate::scan::ScanOptions {
-        spill: SpillPolicy::Bounded(SpillBudget::default()),
-        ..crate::scan::ScanOptions::default()
-    };
-    let json = serde_json::to_string(&bounded).expect("serialize");
-    let round_trip: crate::scan::ScanOptions =
-        serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(round_trip.spill, bounded.spill);
+    for policy in [
+        SpillPolicy::Off,
+        SpillPolicy::Auto(SpillBudget::default()),
+        SpillPolicy::Bounded(SpillBudget::default()),
+    ] {
+        let opts = crate::scan::ScanOptions {
+            spill: policy,
+            ..crate::scan::ScanOptions::default()
+        };
+        let json = serde_json::to_string(&opts).expect("serialize");
+        let round_trip: crate::scan::ScanOptions =
+            serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(round_trip.spill, opts.spill);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -843,11 +849,17 @@ fn repeated_reorder_toggles_on_spilled_tree_stay_bounded() {
     let mut tree = fault::with(fault::Plan::space(ample_space()), || {
         build_rich_tree(SpillPolicy::Bounded(budget), 80)
     });
-    assert!(tree.spill_stats().nodes_spilled_bytes > 0);
-    let initial_written = tree.spill_stats().bytes_written;
+    let initial_stats = tree.spill_stats();
+    assert!(initial_stats.nodes_spilled_bytes > 0);
+    assert!(
+        initial_stats.sharings_spilled_bytes > 0,
+        "Stage 2 must also spill sharing tables"
+    );
+    let initial_written = initial_stats.bytes_written;
+    let initial_used = tree.storage_bytes().used;
+    let initial_leaves_spilled = tree.store.leaves.spilled_bytes();
 
     super::spill::BUF_COW_COPIES.set(0);
-    let mut used_after_step = Vec::new();
     for step in 0..8 {
         let metric = if step % 2 == 0 {
             Metric::Files
@@ -861,25 +873,147 @@ fn repeated_reorder_toggles_on_spilled_tree_stay_bounded() {
             initial_written,
             "reorder toggle {step} must never write extra bytes to disk"
         );
+        assert_eq!(
+            tree.storage_bytes().used,
+            initial_used,
+            "lazy reorder toggle {step} must perform zero leaf repacks and zero arena growth"
+        );
+        assert_eq!(
+            tree.store.leaves.spilled_bytes(),
+            initial_leaves_spilled,
+            "spilled leaf chunks must remain untouched across reorder toggle {step}"
+        );
         assert_trees_equal(tree.root(), oracle.root());
-        used_after_step.push(tree.storage_bytes().used);
     }
 
-    assert_eq!(
-        super::spill::BUF_COW_COPIES.get(),
-        1,
-        "dirs must copy back to RAM once across all 8 reorder toggles"
+    // `dirs` and `dir_sharings` each copy back to RAM at most once across all 8 toggles.
+    assert!(
+        super::spill::BUF_COW_COPIES.get() <= 2,
+        "expected at most 2 one-time COW copies (dirs + dir_sharings), got {}",
+        super::spill::BUF_COW_COPIES.get()
     );
-    // After the first full Bytes <-> Files cycle converges leaf slots in RAM,
-    // repeated toggles must stay strictly O(1) in arena memory (exact 2-cycle
-    // parity as `slot_cap` records/clears shrunk slots, zero monotonic growth).
-    for step in 4..used_after_step.len() {
-        assert_eq!(
-            used_after_step[step],
-            used_after_step[step - 2],
-            "spilled tree storage grew on toggle {step}: {} vs {}",
-            used_after_step[step],
-            used_after_step[step - 2]
-        );
+}
+
+#[test]
+fn auto_policy_writes_zero_bytes_below_host_ram_watermark() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let healthy = HostMemory {
+        total_bytes: 32 * gib,
+        available_bytes: 16 * gib,
+        pressure: MemoryPressure::Normal,
+    };
+    let mut plan = fault::Plan::host_memory(healthy);
+    plan.space = Some(ample_space());
+
+    let oracle = build_rich_tree(SpillPolicy::Off, 80);
+    super::spill::SCRATCH_FILE_OPENS.set(0);
+    let tree = fault::with(plan, || {
+        build_rich_tree(SpillPolicy::Auto(SpillBudget::default()), 80)
+    });
+    assert_eq!(
+        super::spill::SCRATCH_FILE_OPENS.get(),
+        0,
+        "healthy Auto scan below watermark must open zero scratch files"
+    );
+    let stats = tree.spill_stats();
+    assert_eq!(stats.bytes_written, 0);
+    assert_eq!(stats.spilled_bytes(), 0);
+    assert_eq!(stats.fallback, None);
+    assert_trees_equal(tree.root(), oracle.root());
+}
+
+#[test]
+fn auto_policy_activates_under_pressure_and_falls_back_cleanly_on_full_disk() {
+    let gib = 1024_u64 * 1024 * 1024;
+    let critical = HostMemory {
+        total_bytes: 32 * gib,
+        available_bytes: 256 * 1024 * 1024,
+        pressure: MemoryPressure::Critical,
+    };
+    let oracle = build_rich_tree(SpillPolicy::Off, 80);
+
+    // Under Critical pressure with ample scratch space, Auto spills cleanly
+    // into a dedicated scratch directory and leaves 0 files behind on drop.
+    let scratch = tempfile::tempdir().expect("scratch");
+    let mut budget = permissive_budget(1024, 64 * 1024 * 1024, true);
+    budget.dir = Some(scratch.path().to_path_buf());
+    let mut plan = fault::Plan::host_memory(critical);
+    plan.space = Some(ample_space());
+
+    let spilled = fault::with(plan, || {
+        build_rich_tree(SpillPolicy::Auto(budget.clone()), 80)
+    });
+    let stats = spilled.spill_stats();
+    assert!(stats.bytes_written > 0);
+    assert!(stats.spilled_bytes() > 0);
+    assert_eq!(stats.fallback, None);
+    assert_trees_equal(spilled.root(), oracle.root());
+    drop(spilled);
+    assert_eq!(
+        std::fs::read_dir(scratch.path()).expect("read_dir").count(),
+        0,
+        "unlinked scratch files must leave zero files behind on drop"
+    );
+
+    // Under Critical pressure on a 0-bytes-free disk, Auto writes 0 bytes and
+    // opens 0 files while staying byte-identical to the RAM oracle.
+    let mut full_plan = fault::Plan::host_memory(critical);
+    full_plan.space = Some(zero_space());
+    super::spill::SCRATCH_FILE_OPENS.set(0);
+    let full_tree = fault::with(full_plan, || {
+        build_rich_tree(SpillPolicy::Auto(budget), 80)
+    });
+    assert_eq!(super::spill::SCRATCH_FILE_OPENS.get(), 0);
+    assert_eq!(full_tree.spill_stats().bytes_written, 0);
+    assert_eq!(full_tree.spill_stats().spilled_bytes(), 0);
+    assert_eq!(
+        full_tree.spill_stats().fallback,
+        Some(SpillFallback::LowFreeSpace)
+    );
+    assert_trees_equal(full_tree.root(), oracle.root());
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 64,
+        failure_persistence: None,
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn lazy_reorder_by_files_matches_aggregate_oracle_for_get_iter_and_rev(
+        entries in prop::collection::vec(gen_entry(), 1..120),
+    ) {
+        fn check_node(actual: Node<'_>, expected: Node<'_>) {
+            let ac = actual.children();
+            let ec = expected.children();
+            assert_eq!(ac.len(), ec.len());
+            let a_fwd: Vec<_> = ac.iter().collect();
+            let e_fwd: Vec<_> = ec.iter().collect();
+            assert_eq!(a_fwd.len(), e_fwd.len());
+            for (i, (a, e)) in a_fwd.iter().zip(&e_fwd).enumerate() {
+                assert_eq!(a.name(), e.name());
+                assert_eq!(a.bytes, e.bytes);
+                assert_eq!(a.files, e.files);
+                assert_eq!(a.kind, e.kind);
+                let via_get = ac.get(i).expect("get in bounds");
+                assert_eq!(via_get.name(), e.name());
+                assert_eq!(via_get.bytes, e.bytes);
+                assert_eq!(via_get.files, e.files);
+                if a.is_dir() {
+                    check_node(*a, *e);
+                }
+            }
+            let a_rev: Vec<_> = ac.iter().rev().map(Node::name).collect();
+            let e_rev: Vec<_> = ec.iter().rev().map(Node::name).collect();
+            assert_eq!(a_rev, e_rev);
+        }
+
+        let mut by_reorder = build_from_gen(SpillPolicy::Off, &entries);
+        let mut by_aggregate = build_from_gen(SpillPolicy::Off, &entries);
+        reorder(&mut by_reorder, Metric::Files);
+        aggregate(&mut by_aggregate, Metric::Files);
+
+        check_node(by_reorder.root(), by_aggregate.root());
     }
 }

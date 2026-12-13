@@ -2,8 +2,10 @@
 //!
 //! Optional environment variables:
 //! - `BENCH_NOCLONE=1`: disable APFS clone metadata on macOS.
-//! - `BENCH_SPILL=1` or `BENCH_SPILL=all`: enable bounded two-stage spill.
-//! - `BENCH_SPILL=stage1` (or `leaves` / `names`): enable Stage 1 leaf-chunk
+//! - `BENCH_SPILL=off` or `0`: disable spilling (default is `auto`).
+//! - `BENCH_SPILL=auto`: smart memory-pressure / RAM-watermark spilling.
+//! - `BENCH_SPILL=1` or `BENCH_SPILL=all` / `bounded`: force bounded two-stage spill.
+//! - `BENCH_SPILL=stage1` (or `leaves` / `names`): force Stage 1 leaf-chunk
 //!   spilling only.
 //! - `BENCH_SPILL_MIN_MB=<N>`: override `SpillBudget::min_spill_bytes` in MiB.
 //! - `BENCH_SPILL_MAX_MB=<N>`: override `SpillBudget::max_write_bytes` in MiB.
@@ -23,7 +25,7 @@ const MIB: f64 = 1024.0 * 1024.0;
 
 fn spill_from_env() -> SpillPolicy {
     let Some(mode) = std::env::var_os("BENCH_SPILL") else {
-        return SpillPolicy::Off;
+        return SpillPolicy::default();
     };
     let mode = mode.to_string_lossy();
     if mode == "0" || mode.eq_ignore_ascii_case("off") {
@@ -46,7 +48,11 @@ fn spill_from_env() -> SpillPolicy {
     {
         budget.max_write_bytes = mb * 1024 * 1024;
     }
-    SpillPolicy::Bounded(budget)
+    if mode.eq_ignore_ascii_case("auto") {
+        SpillPolicy::Auto(budget)
+    } else {
+        SpillPolicy::Bounded(budget)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -103,11 +109,13 @@ fn main() -> std::io::Result<()> {
     {
         println!(
             "spill_written_mib={:.1} spill_names_mib={:.1} \
-             spill_nodes_mib={:.1} spill_alloc_mib={:.1} fallback={:?}",
+             spill_nodes_mib={:.1} spill_alloc_mib={:.1} \
+             spill_sharings_mib={:.1} fallback={:?}",
             spill.bytes_written as f64 / MIB,
             spill.names_spilled_bytes as f64 / MIB,
             spill.nodes_spilled_bytes as f64 / MIB,
             spill.allocations_spilled_bytes as f64 / MIB,
+            spill.sharings_spilled_bytes as f64 / MIB,
             spill.fallback,
         );
     }

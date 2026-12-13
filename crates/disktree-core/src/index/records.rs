@@ -129,10 +129,11 @@ unsafe impl SpillPod for PartialClone {
 }
 
 /// Shared records [`Records::reuse`] remembers while a tree is built:
-/// a group a record, so room for two million groups (a whole APFS disk
-/// holds ~1.3 million distinct clone groups). Past it a record is kept per
-/// file again, which costs memory, not accuracy.
-const REUSED: usize = 1 << 21;
+/// one record per distinct clone group, capped at 16 million groups so even a
+/// 20 TB APFS volume (~10.5M clone groups) keeps deduplicating `SharedClone`
+/// records. The table starts empty (0 bytes) and is dropped on `seal()`. Past
+/// the cap a record is kept per file again, which costs memory, not accuracy.
+const REUSED: usize = 1 << 24;
 
 /// Empty slot sentinel in the open-addressed [`ReuseTable`].
 const REUSE_EMPTY: u32 = u32::MAX;
@@ -242,7 +243,38 @@ const UNKNOWN: u64 = u64::MAX;
 pub(super) struct Linked {
     pub(super) bytes: u64,
     pub(super) links: u32,
-    pub(super) followed: bool,
+    /// `0` or `1` (stored as `u32` so the struct has zero padding bytes for
+    /// `SpillPod` while keeping the same 16-byte size).
+    followed_flag: u32,
+}
+
+const _: () = assert!(size_of::<Linked>() == 16);
+
+impl Linked {
+    pub(super) const fn new(bytes: u64, links: u32, followed: bool) -> Self {
+        Self {
+            bytes,
+            links,
+            followed_flag: followed as u32,
+        }
+    }
+
+    pub(super) const fn followed(self) -> bool {
+        self.followed_flag != 0
+    }
+}
+
+// SAFETY: `Linked` has fields `(u64, u32, u32)` = 16 bytes with zero padding
+// and all bytes initialized.
+#[allow(unsafe_code, reason = "Linked is 16 bytes with zero padding")]
+unsafe impl SpillPod for Linked {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
 }
 
 /// The identity sharing reads: only a file with more than one name is
@@ -314,11 +346,7 @@ impl Packed {
                 }
             }
             None if identity_kept => match u32::try_from(links) {
-                Ok(links) => Self::Linked(Linked {
-                    bytes,
-                    links,
-                    followed,
-                }),
+                Ok(links) => Self::Linked(Linked::new(bytes, links, followed)),
                 Err(_) => Self::Full(allocation),
             },
             _ => Self::Full(allocation),
@@ -356,7 +384,7 @@ const fn clone_of(facts: &Facts, info: CloneInfo) -> Allocation {
 pub(super) struct Records {
     shared: Buf<SharedClone>,
     clones: Buf<PartialClone>,
-    links: Vec<Linked>,
+    links: Buf<Linked>,
     full: Vec<Allocation>,
     /// Where each shared record is, while the tree is built: files of a
     /// group share a record, as no record is ever changed in place. Dropped
@@ -459,14 +487,11 @@ impl Records {
                 )
             }
             LINK => {
-                let Linked {
-                    bytes,
-                    links,
-                    followed,
-                } = self.links[index];
-                let links = u64::from(links);
+                let rec = self.links[index];
+                let links = u64::from(rec.links);
+                let followed = rec.followed();
                 Allocation {
-                    bytes,
+                    bytes: rec.bytes,
                     identity: identity(facts, links, followed),
                     links,
                     followed,
@@ -529,7 +554,7 @@ impl Records {
                     || self.clones.par_clone(),
                 )
             },
-            || rayon::join(|| copied(&self.links), || copied(&self.full)),
+            || rayon::join(|| self.links.par_clone(), || copied(&self.full)),
         );
         Self {
             shared,
@@ -560,7 +585,7 @@ impl Records {
         &self.full
     }
 
-    pub(super) const fn from_parts(
+    pub(super) fn from_parts(
         shared: Buf<SharedClone>,
         clones: Buf<PartialClone>,
         links: Vec<Linked>,
@@ -569,7 +594,7 @@ impl Records {
         Self {
             shared,
             clones,
-            links,
+            links: Buf::from(links),
             full,
             reuse: ReuseTable {
                 slots: Vec::new(),
@@ -581,12 +606,18 @@ impl Records {
 
     pub(super) const fn stage2_parts_mut(
         &mut self,
-    ) -> (&mut Buf<SharedClone>, &mut Buf<PartialClone>) {
-        (&mut self.shared, &mut self.clones)
+    ) -> (
+        &mut Buf<SharedClone>,
+        &mut Buf<PartialClone>,
+        &mut Buf<Linked>,
+    ) {
+        (&mut self.shared, &mut self.clones, &mut self.links)
     }
 
     pub(super) fn spilled_bytes(&self) -> u64 {
-        self.shared.spilled_bytes() + self.clones.spilled_bytes()
+        self.shared.spilled_bytes()
+            + self.clones.spilled_bytes()
+            + self.links.spilled_bytes()
     }
 
     /// Records kept, in all tables.

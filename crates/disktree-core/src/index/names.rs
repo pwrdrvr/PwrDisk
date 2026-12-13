@@ -22,10 +22,11 @@ use super::spill::{Buf, StrChunk};
 
 /// Maximum repeated names kept in the dictionary.
 ///
-/// On a 55.6M-node whole disk, ~1.29M names repeat; capping at 2M captures all
-/// repeated names while keeping dictionary IDs inside 3 bytes (`< 1 << 24`) and
-/// bounding the temporary lookup table (dropped at `seal()`) to 16 MiB.
-const DICT_CAP: usize = 1 << 21;
+/// On a 55.6M-node whole disk, ~1.29M names repeat; at 20 TB (~292M entries),
+/// ~3–4M names repeat. Capping at 4M keeps dictionary IDs inside 3 bytes
+/// (`< 1 << 24`), grows dynamically from 4 KiB so small scans pay nothing, and
+/// drops the temporary lookup table (at most 32 MiB) in `seal()`.
+const DICT_CAP: usize = 1 << 22;
 
 /// Empty slot sentinel in the open-addressed table.
 const EMPTY: u32 = u32::MAX;
@@ -93,12 +94,13 @@ impl InternState {
     /// `false`. Grows the filter cleanly up to 8 MiB (67M bits) before
     /// saturation degrades singleton filtering.
     fn mark_seen(&mut self, hash: u64) -> bool {
-        // Grow up to 8 MiB (1M u64 words = 67M bits) when load exceeds
-        // ~12% (~8 bits per distinct name, < 4% false-positive rate).
-        // Doubling resets the filter once; any repeated name seen again
-        // after a resize simply takes one more hit to enter `dict`, which
-        // costs at most one inline copy of that name.
-        const MAX_WORDS: usize = 1 << 20;
+        // Grow up to 32 MiB (4M u64 words = 268M bits) when load exceeds
+        // ~12% (~8 bits per distinct name, < 4% false-positive rate), covering
+        // 30M+ distinct names on 20 TB drives while staying at 4–8 MiB on 1 TB
+        // scans and 4 KiB on small trees. Doubling resets the filter once; any
+        // repeated name seen again after a resize simply takes one more hit to
+        // enter `dict`, which costs at most one inline copy of that name.
+        const MAX_WORDS: usize = 1 << 22;
         let total_bits = (self.seen_bits.len() as u64) * 64;
         let mask = total_bits - 1;
         let b1 = (hash & mask) as usize;
@@ -200,11 +202,10 @@ impl NameDict {
         if let Some(id) = self.lookup_or_promote(name, hash) {
             return DirNameRef::dict(id);
         }
-        let loc = self.dir_inline.push(name);
-        // `ChunkedStrings::push` uses bit 31 for overflow; if `dir_inline` ever
-        // exceeds 2 GiB (impossible for directory names alone, which are ~20
-        // MiB on a whole disk), fall back to inserting directly into `dict`.
-        if loc & DIR_INLINE_BIT == 0 {
+        // Try the 2 GiB inline directory-name arena first without leaking into
+        // `dir_inline.overflow`; if full, fall back directly to `strings`/`ids`.
+        if let Some(loc) = self.dir_inline.try_push_inline(name) {
+            debug_assert_eq!(loc & DIR_INLINE_BIT, 0);
             DirNameRef::inline(loc)
         } else {
             let loc = self.strings.push(name);
@@ -380,5 +381,30 @@ mod tests {
         assert_eq!(dict.get_dict(id), "package.json");
         assert_eq!(dict.get_dir(d1), "unique-dir");
         assert_eq!(dict.get_dir(d2), "package.json");
+    }
+
+    #[test]
+    fn intern_dir_falls_back_to_dict_without_leaking_dir_inline_overflow() {
+        use super::super::compact::{CHUNK_SIZE, MAX_CHUNKS};
+        use super::super::spill::{ChunkStr, StrChunk};
+
+        // Simulate `dir_inline` having reached `MAX_CHUNKS` (2 GiB) with its
+        // last chunk full so the next singleton directory name cannot fit.
+        let mut chunks: Vec<StrChunk> = (0..MAX_CHUNKS - 1)
+            .map(|_| StrChunk::Ram(ChunkStr::from_string(String::new())))
+            .collect();
+        chunks
+            .push(StrChunk::Ram(ChunkStr::from_string("x".repeat(CHUNK_SIZE))));
+        let mut dict = NameDict {
+            dir_inline: ChunkedStrings::from_parts(chunks, Vec::new()),
+            ..NameDict::default()
+        };
+
+        let r = dict.intern_dir("overflow-dir", hash_name("overflow-dir"));
+        assert_eq!(dict.get_dir(r), "overflow-dir");
+        assert!(
+            dict.dir_inline.overflow().is_empty(),
+            "intern_dir must not leak unreachable copies into dir_inline.overflow"
+        );
     }
 }
