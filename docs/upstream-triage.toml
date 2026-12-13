@@ -26,8 +26,104 @@
 upstream_repo = "tobi/disktree"
 upstream_branch = "main"
 fork_base = "9b18b272ca3c5a145f6ff58eaf89dc4d311eeaea"
-last_triaged = "73bdbb305d86dc7dbea60041c0df7e6963903790"
-last_triaged_date = "2026-12-05"
+last_triaged = "8bc10da969955e42c5196f79d77853237c7fe22d"
+last_triaged_date = "2026-12-13"
+
+[[entry]]
+commit = "8bc10da969955e42c5196f79d77853237c7fe22d"
+date = "2026-12-12"
+status = "todo"
+title = "feat(app): port UX fixes from #95, #96, #98, and #93"
+note = "Port clickable Explore/Review keybar hints (#93), Worth a look Show more toggle up to 30 items (#98; PwrDisk already has sidebar scrollbars and pinned headers in #173), whole-volume root-crumb source picker trigger (#96; disk header already has a Source... button), and alphabetical ordering for non-recent volumes after recent roots/home (#95)."
+
+[[entry]]
+commit = "f7b2188a94b425d52d65f46b165f0c0f509338e0"
+date = "2026-12-12"
+upstream_pr = 73
+status = "ported"
+pwrdisk_pr = "#31"
+title = "fix(core): decode octal escapes on device and source in /proc/self/mounts (#73)"
+note = "Ported in PwrDisk #31."
+
+[[entry]]
+commit = "3ad3b3f837732cbc63870d5b99f84977d10c7a24"
+date = "2026-12-12"
+status = "skipped"
+title = "test(app): apply static theme in pending_cache_open test to stop inotify watcher"
+note = "Specific to upstream's redb pending_cache_open test; PwrDisk already applies a static theme in headless tests (#74, #77)."
+
+[[entry]]
+commit = "375c588ea5e8238b905b69aae22a3569681be44a"
+date = "2026-12-12"
+upstream_pr = 90
+status = "todo"
+title = "Merge pull request #90 from armada45-pixel/path-field"
+note = "Port the editable breadcrumb path field (Cmd+L / Ctrl+L or click beside the trail) to navigate within the scanned tree, widen upward, or switch root, preserving PwrDisk's modal/focus and remote-path invariants."
+
+[[entry]]
+commit = "8397c4abb37fdc8b9a70629baa35d6a3d36310a8"
+date = "2026-12-12"
+upstream_pr = 86
+status = "todo"
+title = "Merge pull request #86 from armada45-pixel/open-directory"
+note = "Port right-click opening directories directly in Finder / File Explorer / the file manager via open_with_system while keeping reveal_path for files and symlinks so files are never executed."
+
+[[entry]]
+commit = "4ec6116698b9a8d810824df2b34a28611b563ec1"
+date = "2026-12-12"
+upstream_pr = 99
+status = "todo"
+title = "Merge pull request #99 from armada45-pixel/failed-scan-says-so"
+note = "Port to PwrDisk's worth_head: when insights are empty and neither a tree nor an active scan exists (failed or stopped scan), worth_head still shows \"after the scan\" instead of saying nothing was scanned."
+
+[[entry]]
+commit = "075edd02ecd35ec94a0725f22a773cb07dcffa4f"
+date = "2026-12-12"
+upstream_pr = 135
+status = "skipped"
+title = "Merge pull request #135 from armada45-pixel/fix/scan-test-races"
+note = "Specific to upstream's synchronous poll_scan_once() drain for instant redb cache hits; PwrDisk always starts polling asynchronously via Self::poll_scan()."
+
+[[entry]]
+commit = "6437ff9f70c02b35b09c806c5132c2e85660e079"
+date = "2026-12-12"
+upstream_pr = 141
+status = "already-covered"
+pwrdisk_pr = "#150, #170, #176, #195"
+title = "Merge pull request #141 from huntharo/fix/macos-apfs-available-capacity"
+note = "Originated in PwrDisk (#150, #170, #176, #195) and contributed upstream as tobi/disktree#141; the disktree-cli TUI and redb cache headroom pieces are upstream-only."
+
+[[entry]]
+commit = "cdef06aa036f7ce126d24b979ddc2b402278d891"
+date = "2026-12-12"
+upstream_pr = 144
+status = "todo"
+title = "Merge pull request #144 from huntharo/ci/memory-budget-gate"
+note = "Adapt the cross-platform CI scan memory-budget gate and xtask harness to PwrDisk's disktree-core scanner (memory and bounded-spill modes, replacing redb-cold/warm budgets)."
+
+[[entry]]
+commit = "cc1745bbcc33dd85dd8da5e9e1fad00cfd1fdc10"
+date = "2026-12-12"
+upstream_pr = 139
+status = "skipped"
+title = "Merge pull request #139 from huntharo/fix/redb-persistence-quadratic-scaling"
+note = "Contributed upstream for disktree-scanner's redb persistence layer; PwrDisk does not use disktree-scanner or redb (it uses compact spill and snapshots in #197)."
+
+[[entry]]
+commit = "a1d24b2bf3b225e26903838e8ca898f7885b5b83"
+date = "2026-12-05"
+status = "skipped"
+title = "release 1.6.0"
+note = "Upstream release bookkeeping; PwrDisk manages its own releases."
+
+[[entry]]
+commit = "dd0fc9a62bc5e6277bac2ddd9028d1f486380154"
+date = "2026-12-05"
+upstream_pr = 145
+status = "already-covered"
+pwrdisk_pr = "#190"
+title = "Merge #142: compact in-memory tree storage (8-12x lower peak RAM), with CI fixes (#145)"
+note = "Compact in-memory tree storage originated in PwrDisk #190 (refined in #197, #200) and was contributed upstream as tobi/disktree#142 (merged via #145). The redb cache, leaf decode, 4096-entry treemap Others, and Windows/macOS CI fixes apply only to upstream disktree-scanner and its synchronous cache-hit poll."
 
 [[entry]]
 commit = "73bdbb305d86dc7dbea60041c0df7e6963903790"
