@@ -159,6 +159,7 @@ pub enum State {
     Chooser,
     ChooserRecent,
     CachedSnapshot,
+    ScanFailed,
 }
 
 impl Scenario {
@@ -319,7 +320,8 @@ impl Scenario {
                     | State::Help
                     | State::Chooser
                     | State::ChooserRecent
-                    | State::CachedSnapshot => {}
+                    | State::CachedSnapshot
+                    | State::ScanFailed => {}
                 },
             }
         }

@@ -1,0 +1,8 @@
+{
+  "size": [1180, 620],
+  "theme": "tokyo_night",
+  "steps": [
+    {"op": "setup", "state": {"type": "scan_failed"}},
+    {"op": "capture", "name": "scan-failed.png"}
+  ]
+}
