@@ -1370,9 +1370,15 @@ impl Session {
         let mut roots =
             std::collections::BTreeMap::<PathBuf, Vec<PathBuf>>::new();
         let mut truncated = false;
-        for (name, kind) in
-            [(".rustc_info.json", "file"), (".fingerprint", "dir")]
-        {
+        // A profile folder is marked by `.fingerprint` up to Cargo 1.99 and
+        // by `.cargo-lock` in every version. Cargo 1.100 moved fingerprints
+        // into one `fingerprint` folder per compiled unit, far too many to
+        // use as a marker; the lock file stays one per profile.
+        for (name, kind) in [
+            (".rustc_info.json", "file"),
+            (".fingerprint", "dir"),
+            (".cargo-lock", "file"),
+        ] {
             let request = FindRequest {
                 path: path.map(Path::to_path_buf),
                 kind: kind.into(),
@@ -1391,7 +1397,7 @@ impl Session {
                 let Some(parent) = item.path.parent() else {
                     continue;
                 };
-                if kind == "file" {
+                if name == ".rustc_info.json" {
                     if parent.starts_with(boundary) {
                         roots.entry(parent.into()).or_default();
                     }
@@ -1400,10 +1406,12 @@ impl Session {
                     // a profile/triple spelling, decides which root is real.
                     for root in parent.ancestors().skip(1).take(2) {
                         if root.starts_with(boundary) {
-                            roots
-                                .entry(root.into())
-                                .or_default()
-                                .push(parent.into());
+                            let profiles =
+                                roots.entry(root.into()).or_default();
+                            // Older Cargo leaves both markers in a profile.
+                            if !profiles.iter().any(|known| known == parent) {
+                                profiles.push(parent.into());
+                            }
                         }
                     }
                 }
@@ -2120,11 +2128,9 @@ impl Session {
                     }
                     None => (String::new(), ""),
                 };
-                let awaiting = state
-                    .awaiting_approval
-                    .as_ref()
-                    .map(|awaiting| format!("{}\n", awaiting.describe()))
-                    .unwrap_or_default();
+                let awaiting = state.awaiting_approval.as_ref().map_or_default(
+                    |awaiting| format!("{}\n", awaiting.describe()),
+                );
                 format!(
                     "Window: open on {}{tree}, {} screen{}{} (PwrDisk {}). Its tree is \
                      what pwrdisk_ls and pwrdisk_find read.\n{cached_notice}{awaiting}{}{}",
@@ -3952,6 +3958,61 @@ mod tests {
         assert_eq!(
             scoped["outputs"][0]["path"],
             new.to_string_lossy().as_ref()
+        );
+        assert!(session.marks().is_empty());
+    }
+
+    /// Cargo 1.100's layout: no `.fingerprint` folder, fingerprints in
+    /// `build/<crate>/<hash>/fingerprint/`, and `.cargo-lock` marking the
+    /// profile. Discovery used to look only for `.fingerprint`.
+    #[test]
+    fn cargo_inventory_finds_the_cargo_1_100_build_dir_layout() {
+        use crate::outputs::{OutputType, Params};
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        let output = root.join("project/target");
+        let unit = output.join("debug/build/demo/0123456789abcdef");
+        std::fs::create_dir_all(unit.join("fingerprint")).expect("unit");
+        std::fs::create_dir_all(unit.join("out")).expect("out");
+        std::fs::write(output.join("debug/.cargo-lock"), "").expect("lock");
+        std::fs::write(
+            output.join(".rustc_info.json"),
+            r#"{"rustc_fingerprint":1,"outputs":{},"successes":{}}"#,
+        )
+        .expect("compiler metadata");
+        std::fs::write(
+            unit.join("fingerprint/lib-demo.json"),
+            r#"{"rustc":1,"features":"[]","target":2,"profile":3,"path":4,"deps":[]}"#,
+        )
+        .expect("fingerprint");
+        // The same skeleton holding user data instead of a fingerprint.
+        let decoy = root.join("decoy/target");
+        let decoy_unit = decoy.join("debug/build/demo/0123456789abcdef");
+        std::fs::create_dir_all(decoy_unit.join("fingerprint")).expect("unit");
+        std::fs::write(decoy.join("debug/.cargo-lock"), "").expect("lock");
+        std::fs::write(
+            decoy.join(".rustc_info.json"),
+            r#"{"rustc_fingerprint":1,"outputs":{},"successes":{}}"#,
+        )
+        .expect("compiler metadata");
+        std::fs::write(
+            decoy_unit.join("fingerprint/notes.json"),
+            r#"{"notes":"user data"}"#,
+        )
+        .expect("decoy");
+        let mut session = unlinked(&root);
+        scanned(&mut session, &root);
+        let text = session
+            .find_outputs(&Params {
+                types: vec![OutputType::Cargo],
+                ..Params::default()
+            })
+            .expect("inventory");
+        let report = cargo_json(&text);
+        assert_eq!(report["metadata_verified_roots"], 1, "{text}");
+        assert_eq!(
+            report["outputs"][0]["path"],
+            output.to_string_lossy().as_ref()
         );
         assert!(session.marks().is_empty());
     }

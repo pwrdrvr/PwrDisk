@@ -54,29 +54,79 @@ fn crate_hash(name: &str) -> bool {
     })
 }
 
+fn crate_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+}
+
+fn hash(name: &str) -> bool {
+    name.len() == 16 && name.bytes().all(|c| c.is_ascii_hexdigit())
+}
+
+fn is_dir(entry: &fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_dir())
+}
+
+/// The first fingerprint JSON in one crate's fingerprint folder. Cargo's
+/// metadata is an implementation detail: unknown formats fail closed, and
+/// bounded sampling can miss a valid directory, never promote one.
+fn fingerprint_file(folder: &Path) -> Option<PathBuf> {
+    for file in fs::read_dir(folder).ok()?.take(16).flatten() {
+        if file.path().extension().is_none_or(|ext| ext != "json") {
+            continue;
+        }
+        let Some(value) = json(&file.path()) else {
+            continue;
+        };
+        if ["rustc", "target", "profile", "path"]
+            .iter()
+            .all(|key| value[*key].is_u64())
+            && value["features"].is_string()
+            && value["deps"].is_array()
+        {
+            return Some(file.path());
+        }
+    }
+    None
+}
+
+/// Cargo before 1.100: `<profile>/.fingerprint/<crate>-<hash>/*.json`.
 fn fingerprint(folder: &Path) -> Option<PathBuf> {
-    // Cargo's metadata is an implementation detail. Unknown formats fail
-    // closed; bounded sampling can miss a valid directory, never promote it.
     for entry in fs::read_dir(folder).ok()?.take(64).flatten() {
-        if !entry.file_type().ok()?.is_dir()
-            || !crate_hash(&entry.file_name().to_string_lossy())
+        if is_dir(&entry)
+            && crate_hash(&entry.file_name().to_string_lossy())
+            && let Some(file) = fingerprint_file(&entry.path())
+        {
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// Cargo 1.100's build-dir layout:
+/// `<profile>/build/<crate>/<hash>/fingerprint/*.json`, with the crate's
+/// outputs in the hash folder's `out/`. Legacy build-script folders in the
+/// same `build/` are `<crate>-<hash>` and hold no `fingerprint/`.
+fn build_dir_fingerprint(build: &Path) -> Option<PathBuf> {
+    for krate in fs::read_dir(build).ok()?.take(64).flatten() {
+        if !is_dir(&krate) || !crate_name(&krate.file_name().to_string_lossy())
         {
             continue;
         }
-        for file in fs::read_dir(entry.path()).ok()?.take(16).flatten() {
-            if file.path().extension().is_none_or(|ext| ext != "json") {
+        let Ok(hashes) = fs::read_dir(krate.path()) else {
+            continue;
+        };
+        for unit in hashes.take(16).flatten() {
+            if !is_dir(&unit) || !hash(&unit.file_name().to_string_lossy()) {
                 continue;
             }
-            let Some(value) = json(&file.path()) else {
-                continue;
-            };
-            if ["rustc", "target", "profile", "path"]
-                .iter()
-                .all(|key| value[*key].is_u64())
-                && value["features"].is_string()
-                && value["deps"].is_array()
+            let folder = unit.path().join("fingerprint");
+            if directory(&folder)
+                && let Some(file) = fingerprint_file(&folder)
             {
-                return Some(file.path());
+                return Some(file);
             }
         }
     }
@@ -111,16 +161,30 @@ pub fn evidence(root: &Path, profiles: &[PathBuf]) -> Option<Evidence> {
         if !(1..=2).contains(&depth)
             || (depth == 2 && !evidence.rustc_info)
             || !real_ancestors(profile)
-            || !directory(&profile.join("deps"))
-            || !directory(&profile.join(".fingerprint"))
         {
             continue;
         }
-        if let Some(file) = fingerprint(&profile.join(".fingerprint")) {
+        // A target directory written by Cargo before and after 1.100 holds
+        // both layouts in the same profile; either one is evidence.
+        let found = if directory(&profile.join("deps"))
+            && directory(&profile.join(".fingerprint"))
+        {
+            fingerprint(&profile.join(".fingerprint"))
+                .map(|file| (file, relative.join("deps")))
+        } else {
+            None
+        }
+        .or_else(|| {
+            directory(&profile.join("build"))
+                .then(|| build_dir_fingerprint(&profile.join("build")))
+                .flatten()
+                .map(|file| (file, relative.join("build")))
+        });
+        if let Some((file, dependencies)) = found {
             evidence
                 .fingerprint_json
                 .push(file.strip_prefix(root).ok()?.into());
-            evidence.dependency_directories.push(relative.join("deps"));
+            evidence.dependency_directories.push(dependencies);
         }
     }
     (!evidence.fingerprint_json.is_empty()).then_some(evidence)
@@ -133,9 +197,35 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
+    /// Cargo's two target-directory layouts: before 1.100 and after.
+    #[derive(Clone, Copy, Debug)]
+    enum Layout {
+        Fingerprint,
+        BuildDir,
+    }
+
     fn fixture(root: &Path, bits: u8) -> PathBuf {
+        layout_fixture(root, bits, Layout::Fingerprint)
+    }
+
+    /// Bit 1 writes compiler metadata, 2 a cache tag, 4 a genuine
+    /// fingerprint rather than a decoy. Bit 8 is the layout's own structural
+    /// signal: the `deps` folder before 1.100, a real 16-hex unit hash after.
+    fn layout_fixture(root: &Path, bits: u8, layout: Layout) -> PathBuf {
         let profile = root.join("audit-profile");
-        let crate_dir = profile.join(".fingerprint/demo-0123456789abcdef");
+        let crate_dir = match layout {
+            Layout::Fingerprint => {
+                profile.join(".fingerprint/demo-0123456789abcdef")
+            }
+            Layout::BuildDir => profile
+                .join("build/demo")
+                .join(if bits & 8 != 0 {
+                    "0123456789abcdef"
+                } else {
+                    "not-a-unit-hash"
+                })
+                .join("fingerprint"),
+        };
         fs::create_dir_all(&crate_dir).expect("fingerprint");
         if bits & 1 != 0 {
             fs::write(
@@ -152,7 +242,7 @@ mod tests {
         } else {
             r#"{"notes":"This is user data, not a Cargo fingerprint"}"#
         }).expect("metadata or decoy");
-        if bits & 8 != 0 {
+        if bits & 8 != 0 && matches!(layout, Layout::Fingerprint) {
             fs::create_dir(profile.join("deps")).expect("deps");
         }
         profile
@@ -164,16 +254,22 @@ mod tests {
         let temp = temp.path().canonicalize().expect("canonical fixture");
         // Exhaust the independent signals across conventional and custom
         // roots. A manifest, name, directory skeleton or tag is insufficient.
-        for name in ["target", "shared-output", "target/source-lookalike"] {
-            for bits in 0..16 {
-                let root = temp.join(name).join(bits.to_string());
-                let profile = fixture(&root, bits);
-                let expected = bits & 3 != 0 && bits & 4 != 0 && bits & 8 != 0;
-                assert_eq!(
-                    evidence(&root, &[profile]).is_some(),
-                    expected,
-                    "name={name}, independent signals={bits:04b}"
-                );
+        for layout in [Layout::Fingerprint, Layout::BuildDir] {
+            for name in ["target", "shared-output", "target/source-lookalike"] {
+                for bits in 0..16 {
+                    let root = temp
+                        .join(format!("{layout:?}"))
+                        .join(name)
+                        .join(bits.to_string());
+                    let profile = layout_fixture(&root, bits, layout);
+                    let expected =
+                        bits & 3 != 0 && bits & 4 != 0 && bits & 8 != 0;
+                    assert_eq!(
+                        evidence(&root, &[profile]).is_some(),
+                        expected,
+                        "{layout:?}, name={name}, signals={bits:04b}"
+                    );
+                }
             }
         }
     }
