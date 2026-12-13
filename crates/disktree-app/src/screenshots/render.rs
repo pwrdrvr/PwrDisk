@@ -659,6 +659,7 @@ fn setup(
                                 category: Category::Code,
                                 reclaim: None,
                                 private: Some(target.bytes),
+                                entries: None,
                                 status: crate::run_list::Status::Waiting,
                             })
                             .collect(),

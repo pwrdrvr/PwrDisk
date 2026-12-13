@@ -130,6 +130,11 @@ pub fn running(
     } else {
         Phase::Checking
     };
+    let share = (phase == Phase::Running)
+        .then(|| entry_progress(app))
+        .flatten()
+        .map(|(fraction, _)| format!(" \u{b7} {}", percent(fraction)))
+        .unwrap_or_default();
     div()
         .flex()
         .flex_col()
@@ -142,7 +147,7 @@ pub fn running(
                 "Removing"
             },
             &format!(
-                "{settled} of {} \u{b7} {}",
+                "{settled} of {}{share} \u{b7} {}",
                 totals.total,
                 if phase == Phase::Checking {
                     "nothing removed yet"
@@ -806,11 +811,11 @@ fn sidebar(
 
     if phase == Phase::Running {
         let settled = totals.removed + totals.failed;
-        let fraction = if totals.total == 0 {
-            0.0
-        } else {
-            settled as f32 / totals.total as f32
-        };
+        let entries = entry_progress(app);
+        let fraction = entries.map_or_else(
+            || app.run_list.progress(false).fraction,
+            |(fraction, _)| fraction,
+        );
         let now = app.run_list.current().map(|index| {
             let item = &app.run_list.items[index];
             let style = app.path_style();
@@ -843,12 +848,26 @@ fn sidebar(
                 .flex_col()
                 .gap(space::XS)
                 .child(widgets::eyebrow("Progress", cx))
-                .child(big_figure(
-                    settled.to_string(),
-                    format!("of {} items", totals.total),
-                    theme.bright,
-                    theme,
-                ))
+                .child(match entries {
+                    // Counted against the scan: the disk can hold a few
+                    // more or fewer by now, hence the "about".
+                    Some((fraction, (done, all))) => big_figure(
+                        percent(fraction),
+                        format!(
+                            "{} of \u{2248} {} files and folders",
+                            widgets::human_count(done),
+                            widgets::human_count(all)
+                        ),
+                        theme.bright,
+                        theme,
+                    ),
+                    None => big_figure(
+                        settled.to_string(),
+                        format!("of {} items", totals.total),
+                        theme.bright,
+                        theme,
+                    ),
+                })
                 .child(widgets::bar(
                     fraction,
                     if app.removal_mode == RemovalMode::Permanent {
@@ -858,6 +877,12 @@ fn sidebar(
                     },
                     cx,
                 ))
+                .children(entries.filter(|_| totals.total > 1).map(|_| {
+                    caption(
+                        format!("{settled} of {} items done", totals.total),
+                        theme,
+                    )
+                }))
                 .children(now),
         );
         panel = panel.child(rule());
@@ -1082,6 +1107,23 @@ fn observed(app: &Disktree, phase: Phase) -> Option<i64> {
     }
 }
 
+/// The run's progress in files and folders, where it is counted that
+/// way: a permanent removal reports each target's, against the scan's
+/// count. A move to the trash is one rename, and an owner's command
+/// reports nothing, so those count items.
+fn entry_progress(app: &Disktree) -> Option<(f32, (u64, u64))> {
+    if app.removal_mode != RemovalMode::Permanent {
+        return None;
+    }
+    let progress = app.run_list.progress(true);
+    progress.entries.map(|entries| (progress.fraction, entries))
+}
+
+/// Whole percents, rounded down so an unfinished run never reads 100%.
+fn percent(fraction: f32) -> String {
+    format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).floor() as u32)
+}
+
 /// A large number with a small unit after it.
 fn big_figure(number: String, unit: String, color: Hsla, theme: &Theme) -> Div {
     div()
@@ -1104,7 +1146,9 @@ fn big_figure(number: String, unit: String, color: Hsla, theme: &Theme) -> Div {
         )
 }
 
-/// A figure: its name, what it means, and its value on the right.
+/// A figure: its name and its value on the right, and under both what it
+/// means, across the whole panel. Beside the value, the meaning would wrap
+/// anew each time the value's width changed.
 fn figure_row(
     label: &'static str,
     meaning: Option<&'static str>,
@@ -1114,27 +1158,33 @@ fn figure_row(
 ) -> Div {
     div()
         .flex()
-        .flex_row()
-        .items_start()
-        .gap(space::SM)
+        .flex_col()
         .text_size(text::CAPTION)
         .child(
             div()
                 .flex()
-                .flex_col()
-                .flex_1()
-                .min_w_0()
-                .child(div().text_color(theme.foreground).child(label))
-                .children(meaning.map(|meaning| {
-                    div().text_color(theme.secondary).child(meaning)
-                })),
+                .flex_row()
+                .items_start()
+                .gap(space::SM)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(theme.foreground)
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_color(color)
+                        .child(value),
+                ),
         )
-        .child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_color(color)
-                .child(value),
+        .children(
+            meaning.map(|meaning| {
+                div().text_color(theme.secondary).child(meaning)
+            }),
         )
 }
 

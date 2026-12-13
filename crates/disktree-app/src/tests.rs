@@ -9139,6 +9139,7 @@ fn the_removal_list_follows_the_item_in_hand_like_the_live_log(
                         disktree_core::classify::Reclaim::BuildOutput,
                     ),
                     private: None,
+                    entries: None,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -10804,6 +10805,7 @@ fn the_follow_pill_hides_the_row_under_it(cx: &mut TestAppContext) {
                     category: disktree_core::classify::Category::Other,
                     reclaim: None,
                     private: None,
+                    entries: None,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -14311,6 +14313,7 @@ fn taking_a_bar_stops_a_list_from_following(cx: &mut TestAppContext) {
                     category: disktree_core::classify::Category::Other,
                     reclaim: None,
                     private: None,
+                    entries: None,
                     status: Status::Waiting,
                 })
                 .collect(),
