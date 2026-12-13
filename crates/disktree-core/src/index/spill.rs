@@ -1352,7 +1352,7 @@ fn classify_scratch_mount(dir: &Path) -> ScratchMountKind {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-fn classify_scratch_mount(_dir: &Path) -> ScratchMountKind {
+const fn classify_scratch_mount(_dir: &Path) -> ScratchMountKind {
     ScratchMountKind::LocalDisk
 }
 

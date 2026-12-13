@@ -51,7 +51,7 @@ fn macos_rusage() -> (u64, u64, u64) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn macos_rusage() -> (u64, u64, u64) {
+const fn macos_rusage() -> (u64, u64, u64) {
     (0, 0, 0)
 }
 
