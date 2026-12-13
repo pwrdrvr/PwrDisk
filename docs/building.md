@@ -35,15 +35,15 @@ standard-library targets (no external C cross-compiler is needed):
 rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
 ```
 
-You need Rust 1.97 or newer and a Wayland or X11 session with a GPU that GPUI
+You need Rust 1.100.1 or newer and a Wayland or X11 session with a GPU that GPUI
 can drive (Vulkan). Distributions often package an older Rust;
-[rustup](https://rustup.rs) installs a current one. The repo pins 1.97 in
+[rustup](https://rustup.rs) installs a current one. The repo pins 1.100.1 in
 `rust-toolchain.toml`, so with rustup the right toolchain is fetched on the
 first build even if `rustup default` points at something older.
 
 ## macOS
 
-Build it with Rust 1.97 or newer and Xcode or its Command Line Tools.
+Build it with Rust 1.100.1 or newer and Xcode or its Command Line Tools.
 macOS does not come with Rust; install it with [rustup](https://rustup.rs).
 
 ```sh
@@ -75,7 +75,7 @@ Security.)
 
 ## Windows
 
-Build it with Rust 1.97 or newer, from
+Build it with Rust 1.100.1 or newer, from
 [rustup](https://rustup.rs), and the MSVC toolchain (Visual Studio Build
 Tools, C++ workload):
 

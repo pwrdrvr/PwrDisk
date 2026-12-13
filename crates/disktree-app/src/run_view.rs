@@ -133,8 +133,9 @@ pub fn running(
     let share = (phase == Phase::Running)
         .then(|| entry_progress(app))
         .flatten()
-        .map(|(fraction, _)| format!(" \u{b7} {}", percent(fraction)))
-        .unwrap_or_default();
+        .map_or_default(|(fraction, _)| {
+            format!(" \u{b7} {}", percent(fraction))
+        });
     div()
         .flex()
         .flex_col()

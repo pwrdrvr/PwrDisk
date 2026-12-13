@@ -35,8 +35,7 @@ fn build_identity() {
             "--git-common-dir",
         ],
     )
-    .map(|out| out.lines().map(str::to_owned).collect::<Vec<_>>())
-    .unwrap_or_default();
+    .map_or_default(|out| out.lines().map(str::to_owned).collect::<Vec<_>>());
     let head = parsed.first().cloned();
     let toplevel = parsed.get(1).cloned();
     // A pull request's CI checkout is GitHub's merge commit, on no branch:
@@ -95,8 +94,7 @@ fn build_identity() {
         std::env::var("SOURCE_DATE_EPOCH").ok().unwrap_or_else(|| {
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .map(|elapsed| elapsed.as_secs().to_string())
-                .unwrap_or_default()
+                .map_or_default(|elapsed| elapsed.as_secs().to_string())
         })
     });
 

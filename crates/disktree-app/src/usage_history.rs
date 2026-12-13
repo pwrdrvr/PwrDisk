@@ -169,7 +169,7 @@ impl UsageHistory {
     /// Reads the folder again; picks stay where their files still are.
     pub fn reload(&mut self) {
         let (mut reports, unreadable) =
-            self.dir.as_deref().map(library::list).unwrap_or_default();
+            self.dir.as_deref().map_or_default(library::list);
         for opened in &self.opened {
             if !reports.iter().any(|report| report.path == opened.path) {
                 reports.push(opened.clone());

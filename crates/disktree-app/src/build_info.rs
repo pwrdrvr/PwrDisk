@@ -140,16 +140,13 @@ impl BuildInfo {
             .built_at
             .or(self.commit_time)
             .and_then(local)
-            .map(|time| format!(" {}", time.format("%Y-%m-%d")))
-            .unwrap_or_default();
+            .map_or_default(|time| format!(" {}", time.format("%Y-%m-%d")));
         let source = match (&self.tag, &self.branch) {
             (Some(tag), _) if self.is_release() => Some(tag.clone()),
             (_, Some(branch)) => Some(branch.clone()),
             _ => self.short_commit().map(str::to_owned),
         };
-        let source = source
-            .map(|source| format!(" from {source}"))
-            .unwrap_or_default();
+        let source = source.map_or_default(|source| format!(" from {source}"));
         // Built outside a checkout there is nothing to say but the
         // channel, and a bare "Built" would read as a fragment.
         if date.is_empty() && source.is_empty() {

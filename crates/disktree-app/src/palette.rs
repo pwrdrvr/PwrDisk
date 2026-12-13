@@ -107,12 +107,12 @@ pub fn age_fill(theme: &Theme, bucket: usize, depth: u32) -> Hsla {
     let (s, l) = if dark(theme) {
         (
             (1.0 - fade).mul_add(0.34, 0.03),
-            step.mul_add(0.028, 0.29 - fade * 0.09),
+            step.mul_add(0.028, fade.mul_add(-0.09, 0.29)),
         )
     } else {
         (
             (1.0 - fade).mul_add(0.36, 0.04),
-            step.mul_add(-0.03, 0.74 + fade * 0.1),
+            step.mul_add(-0.03, fade.mul_add(0.1, 0.74)),
         )
     };
     mix(
@@ -131,9 +131,9 @@ pub fn age_fill(theme: &Theme, bucket: usize, depth: u32) -> Hsla {
 pub fn age_accent(theme: &Theme, bucket: usize) -> Hsla {
     let fade = bucket.min(AGE_BUCKETS.len() - 1) as f32 / 4.0;
     let l = if dark(theme) {
-        0.55 - fade * 0.25
+        fade.mul_add(-0.25, 0.55)
     } else {
-        0.45 + fade * 0.25
+        fade.mul_add(0.25, 0.45)
     };
     Hsla {
         h: theme.accent.h,

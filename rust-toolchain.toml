@@ -4,5 +4,5 @@
 # releases read this channel (.github/actions/setup-rust), so bumping it here
 # bumps them too. `make lint` needs clippy and rustfmt, so they come with it.
 [toolchain]
-channel = "1.97"
+channel = "1.100.1"
 components = ["clippy", "rustfmt"]

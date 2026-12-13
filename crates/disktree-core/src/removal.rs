@@ -1197,12 +1197,11 @@ fn read_mount_points() -> Vec<PathBuf> {
             .output()
             .ok()
             .filter(|output| output.status.success())
-            .map(|output| {
+            .map_or_default(|output| {
                 crate::space::parse_macos_mounts(&String::from_utf8_lossy(
                     &output.stdout,
                 ))
             })
-            .unwrap_or_default()
     } else {
         Vec::new()
     };

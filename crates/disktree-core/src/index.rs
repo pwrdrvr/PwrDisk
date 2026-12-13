@@ -2325,7 +2325,7 @@ impl Block<'_> {
     }
 
     /// The facts of the child at `index`, which must exist.
-    pub fn facts_mut(&mut self, index: usize) -> &mut Facts {
+    pub const fn facts_mut(&mut self, index: usize) -> &mut Facts {
         let item = &mut self.items[index];
         item.dirty = true;
         &mut item.facts
