@@ -97,9 +97,9 @@ note = "Originated in PwrDisk (#150, #170, #176, #195) and contributed upstream 
 commit = "cdef06aa036f7ce126d24b979ddc2b402278d891"
 date = "2026-12-12"
 upstream_pr = 144
-status = "todo"
+status = "adapted"
 title = "Merge pull request #144 from huntharo/ci/memory-budget-gate"
-note = "Adapt the cross-platform CI scan memory-budget gate and xtask harness to PwrDisk's disktree-core scanner (memory and bounded-spill modes, replacing redb-cold/warm budgets)."
+note = "Adapted the cross-platform CI scan memory-budget gate and xtask harness to PwrDisk's disktree-core scanner (memory and bounded-spill modes, replacing redb-cold/warm budgets)."
 
 [[entry]]
 commit = "cc1745bbcc33dd85dd8da5e9e1fad00cfd1fdc10"

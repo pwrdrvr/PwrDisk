@@ -1,0 +1,137 @@
+{
+  "version": 1,
+  "platforms": {
+    "linux": [
+      {
+        "shape": "wide",
+        "mode": "memory",
+        "max_peak_delta_mib": 8.5,
+        "max_peak_bytes_per_node": 78.0,
+        "max_retained_bytes_per_node": 75.0
+      },
+      {
+        "shape": "wide",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 10.5,
+        "max_peak_bytes_per_node": 96.0,
+        "max_retained_bytes_per_node": 85.0
+      },
+      {
+        "shape": "deep",
+        "mode": "memory",
+        "max_peak_delta_mib": 7.5,
+        "max_peak_bytes_per_node": 72.0,
+        "max_retained_bytes_per_node": 70.0
+      },
+      {
+        "shape": "deep",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 9.5,
+        "max_peak_bytes_per_node": 91.0,
+        "max_retained_bytes_per_node": 80.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "memory",
+        "max_peak_delta_mib": 12.0,
+        "max_peak_bytes_per_node": 40.0,
+        "max_retained_bytes_per_node": 39.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 14.0,
+        "max_peak_bytes_per_node": 46.0,
+        "max_retained_bytes_per_node": 38.0
+      }
+    ],
+    "macos": [
+      {
+        "shape": "wide",
+        "mode": "memory",
+        "max_peak_delta_mib": 7.0,
+        "max_peak_bytes_per_node": 64.0,
+        "max_retained_bytes_per_node": 62.0
+      },
+      {
+        "shape": "wide",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 8.5,
+        "max_peak_bytes_per_node": 78.0,
+        "max_retained_bytes_per_node": 76.0
+      },
+      {
+        "shape": "deep",
+        "mode": "memory",
+        "max_peak_delta_mib": 6.5,
+        "max_peak_bytes_per_node": 62.0,
+        "max_retained_bytes_per_node": 60.0
+      },
+      {
+        "shape": "deep",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 7.5,
+        "max_peak_bytes_per_node": 72.0,
+        "max_retained_bytes_per_node": 70.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "memory",
+        "max_peak_delta_mib": 12.0,
+        "max_peak_bytes_per_node": 40.0,
+        "max_retained_bytes_per_node": 39.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 12.0,
+        "max_peak_bytes_per_node": 40.0,
+        "max_retained_bytes_per_node": 30.0
+      }
+    ],
+    "windows": [
+      {
+        "shape": "wide",
+        "mode": "memory",
+        "max_peak_delta_mib": 14.0,
+        "max_peak_bytes_per_node": 128.0,
+        "max_retained_bytes_per_node": 105.0
+      },
+      {
+        "shape": "wide",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 16.0,
+        "max_peak_bytes_per_node": 146.0,
+        "max_retained_bytes_per_node": 110.0
+      },
+      {
+        "shape": "deep",
+        "mode": "memory",
+        "max_peak_delta_mib": 14.0,
+        "max_peak_bytes_per_node": 134.0,
+        "max_retained_bytes_per_node": 115.0
+      },
+      {
+        "shape": "deep",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 16.0,
+        "max_peak_bytes_per_node": 153.0,
+        "max_retained_bytes_per_node": 120.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "memory",
+        "max_peak_delta_mib": 32.0,
+        "max_peak_bytes_per_node": 105.0,
+        "max_retained_bytes_per_node": 80.0
+      },
+      {
+        "shape": "mixed",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 34.0,
+        "max_peak_bytes_per_node": 112.0,
+        "max_retained_bytes_per_node": 80.0
+      }
+    ]
+  }
+}

@@ -10,6 +10,7 @@ mod agents_size;
 mod bundle;
 mod cpu_budget;
 mod licenses;
+mod memory_budget;
 mod portable;
 mod release;
 mod upstream;
@@ -28,6 +29,8 @@ tasks:
   clippy    clippy --workspace --all-targets -- -D warnings
   test      cargo test --workspace, then (Unix) the release scripts' tests
   ci        lint, then test
+  memory-budget
+            run deterministic cross-platform scan memory budget checks
   licenses [--check]
             write THIRD_PARTY_LICENSES with cargo-about, or check it is
             current
@@ -58,6 +61,7 @@ fn main() -> ExitCode {
         "clippy" => clippy(),
         "test" => test(),
         "ci" => lint().and_then(|()| test()),
+        "memory-budget" => memory_budget::run(&args[1..]),
         "bundle" => bundle::bundle(&args[1..]),
         "release-check" => release::check(&args[1..]),
         "portable" => portable::build(),

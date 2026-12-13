@@ -9264,10 +9264,13 @@ name = "xtask"
 version = "0.31.0"
 dependencies = [
  "disktree-core",
+ "libc",
  "proptest",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
