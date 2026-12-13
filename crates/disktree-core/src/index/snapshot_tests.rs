@@ -406,13 +406,15 @@ fn forge_checksums(buf: &mut [u8]) {
     assert!(buf.len() >= FIXED_HEADER_LEN);
     let file_len = buf.len() as u64;
     buf[24..32].copy_from_slice(&file_len.to_le_bytes());
-    let meta_off = u64::from_le_bytes(buf[32..40].try_into().unwrap()) as usize;
-    let meta_len = u64::from_le_bytes(buf[40..48].try_into().unwrap()) as usize;
-    let meta_crc = if meta_off + meta_len <= buf.len() {
-        crc32fast::hash(&buf[meta_off..meta_off + meta_len])
-    } else {
-        0
-    };
+    let meta_off = u64::from_le_bytes(buf[32..40].try_into().unwrap());
+    let meta_len = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+    let meta_crc = usize::try_from(meta_off)
+        .ok()
+        .zip(usize::try_from(meta_len).ok())
+        .and_then(|(off, len)| {
+            off.checked_add(len).and_then(|end| buf.get(off..end))
+        })
+        .map_or(0, crc32fast::hash);
     let payload_crc = crc32fast::hash(&buf[FIXED_HEADER_LEN..]);
     buf[80..84].copy_from_slice(&payload_crc.to_le_bytes());
     buf[84..88].copy_from_slice(&meta_crc.to_le_bytes());
@@ -630,6 +632,51 @@ fn forged_crc_structural_corruption_is_rejected_without_ub_or_panic() {
     }
 }
 
+fn assert_fuzzed_snapshot_bytes_never_panic(
+    mutations: &[(usize, u8)],
+    forge: bool,
+    truncate_pct: usize,
+) {
+    let mut tree = Tree::build(|b| {
+        let f = b.leaf("file.txt", Facts::entry(NodeKind::File, 4096), None);
+        b.directory("root", Facts::directory(), None, vec![f])
+    });
+    aggregate(&mut tree, Metric::Bytes);
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("base.pwrdisk");
+    save_snapshot(&tree, &sample_meta("/root"), &path, None).expect("save");
+    let mut bytes = fs::read(&path).expect("read");
+    let cut = bytes.len() * truncate_pct / 100;
+    bytes.truncate(cut);
+    for &(pos, val) in mutations {
+        if !bytes.is_empty() {
+            let idx = pos % bytes.len();
+            bytes[idx] = val;
+        }
+    }
+    if forge && bytes.len() >= FIXED_HEADER_LEN {
+        forge_checksums(&mut bytes);
+    }
+    let fuzzed = temp.path().join("fuzzed.pwrdisk");
+    fs::write(&fuzzed, &bytes).expect("write");
+    // Must either load a valid traversable tree or return a clean Err.
+    if let Ok(loaded) = load_snapshot(&fuzzed) {
+        let _ = loaded.tree.root().name();
+        for child in loaded.tree.root().children() {
+            let _ = child.name();
+            let _ = child.bytes;
+        }
+    }
+    let _ = read_snapshot_header(&fuzzed);
+}
+
+#[test]
+fn fuzzed_snapshot_overflowing_meta_span_never_panics() {
+    // Regression input from `fuzzed_snapshot_bytes_never_panic`: high bytes of
+    // `meta_offset` (byte 39) and `meta_len` (byte 47) sum past `usize::MAX`.
+    assert_fuzzed_snapshot_bytes_never_panic(&[(39, 55), (47, 201)], true, 1);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 64,
@@ -734,37 +781,7 @@ proptest! {
         forge in prop::bool::ANY,
         truncate_pct in 0_usize..=100,
     ) {
-        let mut tree = Tree::build(|b| {
-            let f = b.leaf("file.txt", Facts::entry(NodeKind::File, 4096), None);
-            b.directory("root", Facts::directory(), None, vec![f])
-        });
-        aggregate(&mut tree, Metric::Bytes);
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("base.pwrdisk");
-        save_snapshot(&tree, &sample_meta("/root"), &path, None).expect("save");
-        let mut bytes = fs::read(&path).expect("read");
-        let cut = bytes.len() * truncate_pct / 100;
-        bytes.truncate(cut);
-        for (pos, val) in mutations {
-            if !bytes.is_empty() {
-                let idx = pos % bytes.len();
-                bytes[idx] = val;
-            }
-        }
-        if forge && bytes.len() >= FIXED_HEADER_LEN {
-            forge_checksums(&mut bytes);
-        }
-        let fuzzed = temp.path().join("fuzzed.pwrdisk");
-        fs::write(&fuzzed, &bytes).expect("write");
-        // Must either load a valid traversable tree or return a clean Err.
-        if let Ok(loaded) = load_snapshot(&fuzzed) {
-            let _ = loaded.tree.root().name();
-            for child in loaded.tree.root().children() {
-                let _ = child.name();
-                let _ = child.bytes;
-            }
-        }
-        let _ = read_snapshot_header(&fuzzed);
+        assert_fuzzed_snapshot_bytes_never_panic(&mutations, forge, truncate_pct);
     }
 }
 
