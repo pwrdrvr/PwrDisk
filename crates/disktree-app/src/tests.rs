@@ -18312,3 +18312,297 @@ fn stateful_snapshot_ui_and_mcp_lifecycle_model(cx: &mut TestAppContext) {
         "switching to Sizes::Allocated must rescan live and clear snapshot_origin"
     );
 }
+
+#[gpui_kit::test]
+fn the_empty_part_of_the_trail_opens_a_path_field(cx: &mut TestAppContext) {
+    use crate::ui::chrome;
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    let space = cx
+        .debug_bounds("path-space")
+        .expect("room beside the trail");
+    cx.simulate_click(space.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.path_open));
+    assert!(
+        cx.debug_bounds("path-field").is_some(),
+        "the field is drawn"
+    );
+    let strip = cx.debug_bounds("title-strip").expect("title strip");
+    assert_eq!(
+        strip.size.height,
+        chrome::STRIP + px(1.),
+        "opening the path field must not grow the title strip"
+    );
+    // It starts on the path on screen, to copy or to type over.
+    let shown = view.read_with(cx, |app, cx| {
+        app.path_input
+            .as_ref()
+            .map(|input| input.read(cx).value().to_string())
+    });
+    assert_eq!(shown, Some(temp.path().display().to_string()));
+
+    // What is typed there is text: `c` must not open the review screen,
+    // nor `?` the key list.
+    update(&view, cx, Disktree::toggle_mark_selected);
+    press(cx, "c");
+    press(cx, "?");
+    read(&view, cx, |app| {
+        assert_eq!(app.screen, Screen::Explore);
+        assert!(!app.show_help);
+        assert!(app.path_open);
+    });
+
+    // Escape puts the trail back and returns focus to the treemap.
+    press(cx, "escape");
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.path_open));
+    assert!(cx.debug_bounds("path-space").is_some());
+    assert!(
+        cx.update(|window, cx| view.read(cx).focus.is_focused(window)),
+        "Escape restores focus to the treemap"
+    );
+
+    // Both ctrl-l and cmd-l open the field, and Escape returns focus to the
+    // file list when that view is active.
+    press(cx, "ctrl-l");
+    assert!(read(&view, cx, |app| app.path_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.path_open));
+
+    update(&view, cx, |app, cx| app.show_file_list(true, cx));
+    draw(cx);
+    press(cx, "cmd-l");
+    assert!(read(&view, cx, |app| app.path_open));
+    press(cx, "escape");
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.path_open));
+    assert!(
+        cx.update(|window, cx| view.read(cx).file_focus.is_focused(window)),
+        "Escape restores focus to the file list when active"
+    );
+}
+
+#[gpui_kit::test]
+fn path_field_respects_modals_menus_filter_and_explicit_scan(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let root = dunce::canonicalize(temp.path()).expect("root");
+    let (view, cx) = view_over(&root, cx);
+    draw(cx);
+
+    // Not under Help.
+    press(cx, "?");
+    assert!(read(&view, cx, |app| app.show_help));
+    press(cx, "ctrl-l");
+    press(cx, "cmd-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.show_help));
+
+    // Not under the filter input.
+    press(cx, "/");
+    assert!(read(&view, cx, |app| app.find_open));
+    press(cx, "ctrl-l");
+    press(cx, "cmd-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.find_open));
+
+    // Not under the source chooser modal.
+    update(&view, cx, Disktree::open_volumes);
+    draw(cx);
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "ctrl-l");
+    press(cx, "cmd-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    update(&view, cx, Disktree::close_volumes);
+    draw(cx);
+
+    // Not under an open menu (sizes, power, crumb, app menu, legend menu).
+    update(&view, cx, Disktree::toggle_sizes_menu);
+    press(cx, "ctrl-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    update(&view, cx, |app, cx| {
+        app.sizes_menu = None;
+        app.legend_menu_open = true;
+        cx.notify();
+    });
+    press(cx, "cmd-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    update(&view, cx, |app, cx| {
+        app.legend_menu_open = false;
+        cx.notify();
+    });
+
+    // Submitting an invalid path via Enter leaves the field open with a
+    // warning toast so the path can be fixed in place.
+    press(cx, "ctrl-l");
+    draw(cx);
+    assert!(read(&view, cx, |app| app.path_open));
+    let input = read(&view, cx, |app| app.path_input.clone()).expect("input");
+    cx.update(|window, cx| {
+        input.update(cx, |state, cx| {
+            state.set_value(
+                root.join("does-not-exist").display().to_string(),
+                window,
+                cx,
+            );
+        });
+    });
+    press(cx, "enter");
+    draw(cx);
+    read(&view, cx, |app| {
+        assert!(app.path_open, "invalid path leaves the field open to fix");
+        assert_eq!(
+            app.notice().map(|(_, status)| status),
+            Some(gpui_omarchy::Status::Warning),
+            "invalid path raises a warning notice"
+        );
+    });
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.path_open));
+
+    // Before a root is chosen (explicit-scan invariant): no path gutter, no
+    // Cmd+L / Ctrl+L, and go_to_path refuses without starting a scan.
+    update(&view, cx, |app, cx| {
+        app.awaiting_root = true;
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("path-space").is_none(),
+        "no path gutter while awaiting a root"
+    );
+    press(cx, "ctrl-l");
+    press(cx, "cmd-l");
+    assert!(!read(&view, cx, |app| app.path_open));
+    let typed = root.display().to_string();
+    assert!(!update(&view, cx, |app, cx| app.go_to_path(&typed, cx)));
+    assert!(read(&view, cx, |app| app.scan.is_none()));
+}
+
+#[gpui_kit::test]
+fn a_typed_path_goes_there_or_says_why_not(test_cx: &mut TestAppContext) {
+    test_cx.update(init);
+    let temp = fixture();
+    // Canonical, as a root from the command line is.
+    let root = dunce::canonicalize(temp.path()).expect("root");
+    {
+        let (view, cx) = view_over(&root, test_cx);
+        draw(cx);
+
+        // Inside the tree: a step within it, and no new scan.
+        let deeper = root.join("junk").join("deeper");
+        let quoted = format!("  \"{}\"  ", deeper.display());
+        assert!(update(&view, cx, |app, cx| app.go_to_path(&quoted, cx)));
+        read(&view, cx, |app| {
+            assert_eq!(app.current_path(), deeper);
+            assert_eq!(app.root_path, root);
+            assert!(app.scan.is_none(), "nothing was scanned again");
+        });
+
+        // A file names the directory it is in.
+        let file = root.join("keep").join("notes.txt");
+        let typed = file.display().to_string();
+        assert!(update(&view, cx, |app, cx| app.go_to_path(&typed, cx)));
+        assert_eq!(read(&view, cx, Disktree::current_path), root.join("keep"));
+
+        // `~` and `~/...` expand against the local home directory.
+        update(&view, cx, |app, _| app.home = Some(root.clone()));
+        assert!(update(&view, cx, |app, cx| app.go_to_path("~/junk", cx)));
+        read(&view, cx, |app| {
+            assert_eq!(app.current_path(), root.join("junk"));
+            assert!(app.scan.is_none(), "tilde inside tree does not rescan");
+        });
+        assert!(update(&view, cx, |app, cx| app.go_to_path("~", cx)));
+        assert_eq!(read(&view, cx, Disktree::current_path), root);
+
+        // Nowhere, empty, and a relative path: said in a warning, not done.
+        for typed in [
+            root.join("no-such").display().to_string(),
+            "junk".into(),
+            "   ".into(),
+        ] {
+            assert!(!update(&view, cx, |app, cx| app.go_to_path(&typed, cx)));
+            read(&view, cx, |app| {
+                assert_eq!(
+                    app.notice().map(|(_, status)| status),
+                    Some(gpui_omarchy::Status::Warning),
+                    "{typed} is explained"
+                );
+                assert_eq!(app.current_path(), root);
+            });
+        }
+
+        // Outside the scanned root: that directory becomes the root.
+        let other = tempfile::TempDir::new().expect("tempdir");
+        let elsewhere = dunce::canonicalize(other.path()).expect("elsewhere");
+        let typed = elsewhere.display().to_string();
+        assert!(update(&view, cx, |app, cx| app.go_to_path(&typed, cx)));
+        assert_eq!(read(&view, cx, |app| app.root_path.clone()), elsewhere);
+        finish_scan(&view, cx);
+    }
+
+    // Above the scanned root: widens the scan upward, reusing what was read.
+    let child_root = root.join("junk");
+    let (child_view, child_cx) = view_over(&child_root, test_cx);
+    draw(child_cx);
+    let above_typed = root.display().to_string();
+    assert!(update(&child_view, child_cx, |app, cx| {
+        app.go_to_path(&above_typed, cx)
+    }));
+    read(&child_view, child_cx, |app| {
+        assert!(app.scan.is_some(), "widening starts a scan");
+        assert_eq!(app.scan_root, root);
+    });
+    finish_scan(&child_view, child_cx);
+    assert_eq!(
+        read(&child_view, child_cx, |app| app.root_path.clone()),
+        root
+    );
+}
+
+#[gpui_kit::test]
+fn a_typed_remote_path_is_read_from_the_tree(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    update(&view, cx, |app, _| app.remote = Some("dev".into()));
+    draw(cx);
+
+    // A file the tree holds names its directory, with no disk asked: on
+    // Windows the path is not even one this machine could read.
+    let notes = PathStyle::Posix.join(&root, "keep/notes.txt");
+    let typed = notes.display().to_string();
+    assert!(update(&view, cx, |app, cx| app.go_to_path(&typed, cx)));
+    read(&view, cx, |app| {
+        assert_eq!(app.current_path(), PathStyle::Posix.join(&root, "keep"));
+        assert!(app.scan.is_none(), "nothing was scanned again");
+    });
+
+    // Trailing slash on a remote directory navigates within the tree.
+    let trailing =
+        format!("{}/", PathStyle::Posix.join(&root, "junk").display());
+    assert!(update(&view, cx, |app, cx| app.go_to_path(&trailing, cx)));
+    read(&view, cx, |app| {
+        assert_eq!(app.current_path(), PathStyle::Posix.join(&root, "junk"));
+        assert!(app.scan.is_none(), "nothing was scanned again");
+    });
+
+    // POSIX is what a full path is on the host, whatever this client is.
+    for bad in ["keep", "~/keep", r"C:\Users", ""] {
+        assert!(!update(&view, cx, |app, cx| app.go_to_path(bad, cx)));
+        assert_eq!(
+            read(&view, cx, |app| app.notice().map(|(_, status)| status)),
+            Some(gpui_omarchy::Status::Warning),
+            "{bad} refused on remote"
+        );
+    }
+}
