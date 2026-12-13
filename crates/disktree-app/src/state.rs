@@ -106,8 +106,14 @@ pub fn panel_width(pointer_x: f32, viewport: f32, rem: f32) -> f32 {
     width.clamp(PANEL_MIN_REMS, max)
 }
 
-/// How many "worth a look" findings the panel lists.
-const INSIGHT_LIMIT: usize = 6;
+/// How many "worth a look" findings the panel lists, and how many once
+/// "Show more" is asked for: the rest of what the scan found plausible.
+pub const INSIGHT_LIMIT: usize = 6;
+pub const INSIGHT_MORE: usize = 30;
+
+/// The most levels drawn at once. The depth hint's click wraps here, so
+/// it has to be the same number the keys stop at.
+const DEPTH_LIMIT: u32 = 6;
 
 /// The menu bar's Undo, as each system spells it; `u` works everywhere.
 pub const UNDO_KEYS: &str = if cfg!(target_os = "macos") {
@@ -793,6 +799,12 @@ pub struct Disktree {
     /// The largest things worth clearing, recomputed when a scan lands,
     /// chosen and ranked as sizes read now.
     pub insights: Vec<Candidate>,
+    /// "Worth a look" lists up to [`INSIGHT_MORE`] findings instead of the
+    /// default [`INSIGHT_LIMIT`].
+    pub insights_all: bool,
+    /// Whether expanding "Worth a look" would reveal at least one more
+    /// surviving finding under the current weighing.
+    pub insights_has_more: bool,
     /// The same, always chosen and ranked by allocated bytes: what a linked
     /// agent is told, whatever Sizes the window shows.
     pub agent_insights: Vec<Candidate>,
@@ -1134,7 +1146,7 @@ impl Disktree {
             confirm_scroll: gpui_kit::ScrollHandle::new(),
             panel_layout: std::rc::Rc::default(),
             layout_options: LayoutOptions {
-                max_depth: depth.clamp(1, 6),
+                max_depth: depth.clamp(1, DEPTH_LIMIT),
                 ..LayoutOptions::default()
             },
             cache: None,
@@ -1221,6 +1233,8 @@ impl Disktree {
             crumb_menu: None,
             color_mode: ColorMode::Kind,
             insights: Vec::new(),
+            insights_all: false,
+            insights_has_more: false,
             agent_insights: Vec::new(),
             git: GitStore::new(cx.background_executor().now()),
             git_probe: default_git_probe(),
@@ -1583,17 +1597,23 @@ impl Disktree {
             .is_some_and(|input| !input.read(cx).value().is_empty());
         match result {
             Ok((mut volumes, home)) => {
-                if let Some(home) = home
-                    && !volumes.iter().any(|volume| volume.point == home)
-                {
-                    volumes.insert(
-                        0,
-                        disktree_core::space::Volume {
-                            point: home,
-                            device: Some("Home directory".into()),
-                            space: None,
-                        },
-                    );
+                by_name(&mut volumes);
+                if let Some(home) = home {
+                    if let Some(index) =
+                        volumes.iter().position(|volume| volume.point == home)
+                    {
+                        let entry = volumes.remove(index);
+                        volumes.insert(0, entry);
+                    } else {
+                        volumes.insert(
+                            0,
+                            disktree_core::space::Volume {
+                                point: home,
+                                device: Some("Home directory".into()),
+                                space: None,
+                            },
+                        );
+                    }
                 }
                 // Recent roots are this computer's alone.
                 if self.volumes_source.is_none() {
@@ -1899,10 +1919,31 @@ impl Disktree {
         }
     }
 
+    /// Whether the scanned root is itself a volume: there is nothing above
+    /// it to widen to, so the only way on from its crumb is another volume.
+    pub fn root_is_a_volume(&self) -> bool {
+        if self.root_path.as_os_str().is_empty() {
+            return false;
+        }
+        let style = self.path_style();
+        style.parent(&self.root_path).is_none()
+            || self
+                .disk_root
+                .as_deref()
+                .is_some_and(|disk| style.same(disk, &self.root_path))
+    }
+
     /// Recompute "worth a look" from the tree on screen.
     fn refresh_insights(&mut self) {
         self.scanned_at = now_seconds();
         self.rebuild_insights();
+    }
+
+    /// "Show more" in Worth a look, and "Show less" to put the short list back.
+    pub fn toggle_insights(&mut self, cx: &mut Context<'_, Self>) {
+        self.insights_all = !self.insights_all;
+        self.rebuild_insights();
+        cx.notify();
     }
 
     /// Work "worth a look" out again from the tree as of the scan, chosen
@@ -1911,25 +1952,38 @@ impl Disktree {
     /// holds too little alone gives its place to the next. Chosen and
     /// ranked before what a removal since took is discounted, so a row a
     /// removal shrinks keeps its place. A linked agent's list is chosen
-    /// by allocated bytes alone, so it does not follow the Sizes choice.
+    /// by allocated bytes alone, so it does not follow the Sizes choice or
+    /// the UI's Show more toggle.
     pub fn rebuild_insights(&mut self) {
-        let look = |weighing| {
+        let limit = if self.insights_all {
+            INSIGHT_MORE
+        } else {
+            INSIGHT_LIMIT
+        };
+        let look = |weighing, cap| {
             self.tree.as_deref().map_or_else(Vec::new, |tree| {
-                worth_a_look(
-                    tree.root(),
-                    self.scanned_at,
-                    INSIGHT_LIMIT,
-                    weighing,
-                )
+                worth_a_look(tree.root(), self.scanned_at, cap, weighing)
             })
         };
-        let allocated = self.forget_removed_insights(look(Weighing::Allocated));
-        self.insights = if self.private_weights() {
-            self.forget_removed_insights(look(Weighing::Private))
+        let weighing = if self.private_weights() {
+            Weighing::Private
         } else {
-            allocated.clone()
+            Weighing::Allocated
         };
-        self.agent_insights = allocated;
+        let mut candidates = look(weighing, INSIGHT_MORE);
+        let expanded_len =
+            self.forget_removed_insights(candidates.clone()).len();
+        candidates.truncate(limit);
+        self.insights = self.forget_removed_insights(candidates);
+        self.insights_has_more = expanded_len > self.insights.len();
+        self.agent_insights = if self.private_weights() || self.insights_all {
+            self.forget_removed_insights(look(
+                Weighing::Allocated,
+                INSIGHT_LIMIT,
+            ))
+        } else {
+            self.insights.clone()
+        };
     }
 
     /// What the entries removed strictly below `path` held alone, as the
@@ -2345,6 +2399,7 @@ impl Disktree {
         self.view = View::default();
         self.cache = None;
         self.insights.clear();
+        self.insights_has_more = false;
         self.agent_insights.clear();
         self.git.clear();
         // Every new tree arrives through here, removal's rescan included.
@@ -4424,7 +4479,7 @@ impl Disktree {
     /// a treemap: seeing further in without changing what is on screen.
     pub fn adjust_depth(&mut self, step: i32, cx: &mut Context<'_, Self>) {
         let depth = (self.layout_options.max_depth.cast_signed() + step)
-            .clamp(1, 6) as u32;
+            .clamp(1, DEPTH_LIMIT.cast_signed()) as u32;
         self.layout_options.max_depth = depth;
         self.cache = None;
         cx.notify();
@@ -5772,6 +5827,43 @@ impl Disktree {
         }
     }
 
+    /// A click on a key hint does what the key would.
+    pub fn press(&mut self, key: &str, cx: &mut Context<'_, Self>) {
+        // What owns the keyboard owns it against a click behind it, too.
+        if self.confirm_open || self.volumes_open || self.app_menu_open {
+            return;
+        }
+        if key == "?" {
+            if self.show_help {
+                self.close_help(cx);
+            } else {
+                self.open_help(cx);
+            }
+            return;
+        }
+        if self.show_help {
+            return;
+        }
+        match self.screen {
+            // The hint names both keys and a click can only be one: it
+            // draws one level more, and past the deepest starts over.
+            Screen::Explore if key == "[ ]" => {
+                let step = if self.layout_options.max_depth >= DEPTH_LIMIT {
+                    1 - DEPTH_LIMIT.cast_signed()
+                } else {
+                    1
+                };
+                self.adjust_depth(step, cx);
+            }
+            Screen::Explore => self.on_explore_key(key, false, false, cx),
+            Screen::Review if key == "shift+enter" => {
+                self.on_review_key("enter", true, cx);
+            }
+            Screen::Review => self.on_review_key(key, false, cx),
+            Screen::Running | Screen::Done => {}
+        }
+    }
+
     fn on_explore_key(
         &mut self,
         key: &str,
@@ -6504,6 +6596,19 @@ pub fn restart_args(
     args
 }
 
+/// Order the picker's volumes by name, as a file manager lists drives: a
+/// volume is found where its letter or name says, not in whatever order the
+/// system enumerates them. Without regard to case, so `/Volumes/archive` is
+/// not sent below every capital.
+fn by_name(volumes: &mut [disktree_core::space::Volume]) {
+    volumes.sort_by_cached_key(|volume| {
+        (
+            volume.point.to_string_lossy().to_lowercase(),
+            volume.point.clone(),
+        )
+    });
+}
+
 /// Now, in Unix seconds.
 pub fn now_seconds() -> i64 {
     std::time::SystemTime::now()
@@ -6831,5 +6936,42 @@ mod tests {
                 .offset(&from, &Rect::new(200.0, 160.0, 20.0, 20.0))
                 > 0.0
         );
+    }
+
+    proptest::proptest! {
+        /// Volume sorting is independent of the OS enumeration order and
+        /// compares mount points without regard to case.
+        #[test]
+        fn volume_sorting_is_case_insensitive_and_order_independent(
+            names in proptest::collection::vec("[A-Za-z0-9_/-]{1,12}", 0..16),
+        ) {
+            let make = |items: &[String]| {
+                items
+                    .iter()
+                    .map(|name| disktree_core::space::Volume {
+                        point: PathBuf::from(name),
+                        device: None,
+                        space: None,
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut forward = make(&names);
+            let mut reversed_names = names;
+            reversed_names.reverse();
+            let mut backward = make(&reversed_names);
+            by_name(&mut forward);
+            by_name(&mut backward);
+            let points = |list: &[disktree_core::space::Volume]| {
+                list.iter().map(|v| v.point.clone()).collect::<Vec<_>>()
+            };
+            proptest::prop_assert_eq!(points(&forward), points(&backward));
+            for pair in forward.windows(2) {
+                let left = pair[0].point.to_string_lossy().to_lowercase();
+                let right = pair[1].point.to_string_lossy().to_lowercase();
+                proptest::prop_assert!(
+                    (left, &pair[0].point) <= (right, &pair[1].point)
+                );
+            }
+        }
     }
 }

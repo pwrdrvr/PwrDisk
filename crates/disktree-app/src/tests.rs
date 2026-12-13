@@ -18312,3 +18312,385 @@ fn stateful_snapshot_ui_and_mcp_lifecycle_model(cx: &mut TestAppContext) {
         "switching to Sizes::Allocated must rescan live and clear snapshot_origin"
     );
 }
+
+#[gpui_kit::test]
+fn the_volume_picker_sorts_non_recent_volumes_after_recent_roots_and_home(
+    cx: &mut TestAppContext,
+) {
+    use crate::recent_roots::Recent;
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let volume = |point: &str| Volume {
+        point: PathBuf::from(point),
+        device: None,
+        space: None,
+    };
+
+    // Without recent roots: home stays on top, drives follow by name (case-insensitive).
+    update(&view, cx, |app, cx| {
+        app.volumes_open = true;
+        app.recent_roots.clear();
+        app.finish_volume_listing(
+            Ok((
+                vec![volume("E:\\"), volume("c:\\"), volume("D:\\")],
+                Some(PathBuf::from("Z:\\home")),
+            )),
+            &[],
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(order, ["Z:\\home", "c:\\", "D:\\", "E:\\"]);
+
+    // With recent roots: present recents lead newest-first, then home, then
+    // remaining non-recent volumes sorted alphabetically (case-insensitive).
+    update(&view, cx, |app, cx| {
+        app.recent_roots = vec![
+            Recent {
+                path: PathBuf::from("/Volumes/Zeta"),
+                volume: None,
+                at: 20,
+            },
+            Recent {
+                path: PathBuf::from("/Users/me/Projects"),
+                volume: None,
+                at: 10,
+            },
+        ];
+        app.finish_volume_listing(
+            Ok((
+                vec![
+                    volume("/Volumes/Beta"),
+                    volume("/Volumes/Zeta"),
+                    volume("/Volumes/alpha"),
+                    volume("/"),
+                ],
+                Some(PathBuf::from("/Users/me")),
+            )),
+            &[
+                PathBuf::from("/Volumes/Zeta"),
+                PathBuf::from("/Users/me/Projects"),
+            ],
+            cx,
+        );
+    });
+    draw(cx);
+    read(&view, cx, |app| {
+        let order: Vec<_> = app
+            .volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(app.volumes_recent, 2);
+        assert_eq!(
+            order,
+            [
+                "/Volumes/Zeta",
+                "/Users/me/Projects",
+                "/Users/me",
+                "/",
+                "/Volumes/alpha",
+                "/Volumes/Beta",
+            ]
+        );
+    });
+
+    // When home itself is already in the mounted volumes list, it still sits
+    // first below recent roots while remaining volumes stay sorted by name.
+    update(&view, cx, |app, cx| {
+        app.recent_roots.clear();
+        app.finish_volume_listing(
+            Ok((
+                vec![
+                    volume("/mnt/zeta"),
+                    volume("/home/me"),
+                    volume("/"),
+                    volume("/mnt/Alpha"),
+                ],
+                Some(PathBuf::from("/home/me")),
+            )),
+            &[],
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(order, ["/home/me", "/", "/mnt/Alpha", "/mnt/zeta"]);
+}
+
+#[gpui_kit::test]
+fn the_crumb_of_a_whole_volume_opens_the_source_picker(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    // A folder with a disk above it is not a whole volume: clicking its root
+    // crumb does not open the source picker.
+    assert!(!read(&view, cx, Disktree::root_is_a_volume));
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.volumes_open));
+    // PwrDisk's Disk accounting tooltip label stays intact.
+    assert!(cx.debug_bounds("disk-accounting").is_some());
+
+    // When the scanned root is a whole volume and we are at the root, clicking
+    // its crumb opens the source picker.
+    update(&view, cx, |app, cx| {
+        app.disk_root = Some(app.root_path.clone());
+        cx.notify();
+    });
+    assert!(read(&view, cx, Disktree::root_is_a_volume));
+    draw(cx);
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // Once descended below the volume root, clicking the root crumb navigates
+    // back to the volume root instead of opening the source picker.
+    let child = read(&view, cx, |app| {
+        app.crumbs_for_path(&temp.path().join("junk"))
+            .expect("junk child")
+    });
+    update(&view, cx, |app, cx| app.go_to(child, cx));
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.crumbs.is_empty()));
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.crumbs.is_empty()));
+    assert!(!read(&view, cx, |app| app.volumes_open));
+}
+
+#[gpui_kit::test]
+fn worth_a_look_show_more_expands_and_stays_pinned_while_scrolling(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::{INSIGHT_LIMIT, INSIGHT_MORE};
+    use crate::toolbar::Sizes;
+    use disktree_core::sharing::{Allocation, CloneInfo};
+    use disktree_core::tree::{Draft, Metric, NodeKind, Tree, aggregate};
+
+    const MIB: u64 = 1024 * 1024;
+    let build_tree = |count: usize, clone_only: usize| {
+        let mut root = Draft::directory("fixture");
+        for index in 0..count {
+            let mut project = Draft::directory(format!("proj-{index:02}"));
+            let mut cache = Draft::directory("node_modules");
+            let bytes = (100 + (count - index) as u64) * MIB;
+            let mut file = Draft::entry("bundle.bin", NodeKind::File, bytes);
+            if index < clone_only {
+                file.allocation = Some(Box::new(Allocation {
+                    bytes,
+                    identity: None,
+                    links: 1,
+                    followed: false,
+                    clone: Some(CloneInfo {
+                        device: 1,
+                        id: (index + 1) as u64,
+                        references: 2,
+                        private_bytes: Some(0),
+                        data_bytes: bytes,
+                    }),
+                }));
+            }
+            cache.children.push(file);
+            project.children.push(cache);
+            root.children.push(project);
+        }
+        let mut tree = Tree::from(root);
+        aggregate(&mut tree, Metric::Bytes);
+        disktree_core::classify::classify(&mut tree);
+        tree
+    };
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(640.)));
+
+    // With at most INSIGHT_LIMIT findings, Show more is not offered.
+    update(&view, cx, |app, cx| {
+        app.tree = Some(std::sync::Arc::new(build_tree(INSIGHT_LIMIT, 0)));
+        app.crumbs.clear();
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+    assert!(!read(&view, cx, |app| app.insights_has_more));
+    assert!(cx.debug_bounds("insights-more").is_none());
+
+    // With 35 findings: default lists INSIGHT_LIMIT (6) and offers Show more;
+    // clicking expands to INSIGHT_MORE (30) while keeping agent_insights at 6.
+    update(&view, cx, |app, cx| {
+        app.tree = Some(std::sync::Arc::new(build_tree(35, 0)));
+        app.crumbs.clear();
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+    assert!(read(&view, cx, |app| app.insights_has_more));
+    assert_eq!(
+        read(&view, cx, |app| app.agent_insights.len()),
+        INSIGHT_LIMIT
+    );
+    let toggle = cx
+        .debug_bounds("insights-more")
+        .expect("Show more toggle drawn");
+    cx.simulate_click(toggle.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    draw(cx);
+    assert!(read(&view, cx, |app| app.insights_all));
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_MORE);
+    assert_eq!(
+        read(&view, cx, |app| app.agent_insights.len()),
+        INSIGHT_LIMIT,
+        "linked agent list must stay capped at INSIGHT_LIMIT"
+    );
+
+    // Scroll deep into Worth a look so its header pins at the top of the list;
+    // Show less stays clickable in the pinned header.
+    let list = cx.debug_bounds("side-panel-scroll").expect("panel scroll");
+    let worth = cx.debug_bounds("worth-section").expect("worth section");
+    let scroll_y = f32::from(worth.top() - list.top()) + 120.0;
+    update(&view, cx, |app, cx| {
+        app.panel_scroll
+            .set_offset(gpui_kit::point(px(0.), px(-scroll_y)));
+        cx.notify();
+    });
+    draw(cx);
+    let pinned = cx.debug_bounds("pinned-head").expect("worth head pinned");
+    let pinned_toggle = cx
+        .debug_bounds("insights-more-pinned")
+        .expect("Show less pinned");
+    assert!(
+        pinned.contains(&pinned_toggle.center()),
+        "Show less must sit inside the pinned header: {pinned:?} vs {pinned_toggle:?}"
+    );
+    cx.simulate_click(pinned_toggle.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+
+    // Under Private weights, clone-only folders drop out of the ranking so
+    // insights_has_more follows what Private actually shows.
+    update(&view, cx, |app, cx| {
+        app.tree = Some(std::sync::Arc::new(build_tree(8, 3)));
+        app.crumbs.clear();
+        app.options.apparent_size = false;
+        app.set_sizes(Sizes::Private, cx);
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    if read(&view, cx, |app| app.sizes_offered(Sizes::Private)) {
+        assert_eq!(read(&view, cx, |app| app.insights.len()), 5);
+        assert!(!read(&view, cx, |app| app.insights_has_more));
+        assert!(cx.debug_bounds("insights-more").is_none());
+    }
+}
+
+#[gpui_kit::test]
+fn clicking_keybar_hints_runs_explore_and_linux_review_keys(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    // Wide enough that all Explore keybar hints fit in the lane.
+    cx.simulate_resize(gpui_kit::size(px(1440.), px(800.)));
+    draw(cx);
+
+    let click = |cx: &mut Window, selector: &'static str| {
+        let hint = cx.debug_bounds(selector).expect("the hint is drawn");
+        cx.simulate_click(hint.center(), gpui_kit::Modifiers::none());
+        draw(cx);
+    };
+
+    // `[ ]` draws one level deeper; past DEPTH_LIMIT (6) it wraps back to 1.
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 3);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 4);
+    update(&view, cx, |app, cx| app.adjust_depth(2, cx));
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 6);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 1);
+
+    // `?` opens the key list, and Escape still closes it.
+    click(cx, "key-all keys");
+    assert!(read(&view, cx, |app| app.show_help));
+    // While help is open, pressing another keybar key behind it is ignored.
+    update(&view, cx, |app, cx| app.press("c", cx));
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.show_help));
+
+    // `v` opens the source chooser, and Escape closes it.
+    click(cx, "key-volumes");
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // `hjkl` is four keys and stays a plain label, not a button.
+    assert!(cx.debug_bounds("key-select").is_none());
+
+    // `space` marks the selection; `c` opens Review.
+    assert!(read(&view, cx, |app| app.marks.is_empty()));
+    click(cx, "key-mark");
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+
+    // Pin a Linux frame so Linux's Review hint bar renders on every test host.
+    let linux_frame = window_frames()
+        .into_iter()
+        .find(|(_, frame)| frame.platform == crate::chrome::Platform::Linux)
+        .expect("linux test frame")
+        .1;
+    update(&view, cx, |app, cx| {
+        app.chrome_pin = Some(linux_frame);
+        cx.notify();
+    });
+    draw(cx);
+
+    click(cx, "key-review");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    // `s e a y` is four keys and stays a plain label.
+    assert!(cx.debug_bounds("key-export").is_none());
+    click(cx, "key-permanent");
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent
+    );
+    if read(&view, cx, |app| app.trash_backend.is_available()) {
+        click(cx, "key-trash");
+        assert_eq!(read(&view, cx, |app| app.removal_mode), RemovalMode::Trash);
+    }
+    click(cx, "key-unmark all");
+    assert!(read(&view, cx, |app| app.marks.is_empty()));
+    click(cx, "key-undo");
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+    click(cx, "key-back");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
+}

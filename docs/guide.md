@@ -53,7 +53,8 @@ anyway.
 
 On this computer the five roots scanned most recently come first, newest at
 the top, each with when it was last scanned, then a rule and the other
-roots. A root counts when you choose it in the chooser or with **Open
+roots (your home folder first, then mounted volumes sorted alphabetically by
+name). A root counts when you choose it in the chooser or with **Open
 Folder**, and Enter right after opening the chooser rescans the last one. A
 recent root whose disk is not mounted now, such as an unplugged disk, is
 left out until it is back; the chooser tells from the mount table without
@@ -68,7 +69,9 @@ returns to the current scan, or the idle welcome screen at startup; a click
 outside it does not.
 
 During exploration, press `v`, click **Source…** beside the disk name,
-or click the PwrDisk logo to reopen the same chooser. The source being
+or click the PwrDisk logo to reopen the same chooser. When the scan is of
+a whole volume, clicking its root crumb in the trail (`/` or `C:\`) opens
+the chooser too. The source being
 browsed is shown explicitly, and connecting never retargets an existing
 scan. Changing machines on acceptance clears the old machine's marks,
 identity and navigation history; an absolute path is not an identity
@@ -129,7 +132,8 @@ a root. Explicit command-line paths and `--disk` still start directly;
   *Suggested for review*, how it was identified and what to do first, as
   [the classification notes](artifact-classification.md) describe; what
   is marked; *Worth a look*, the largest cleanup suggestions and agent
-  findings to review; then, pinned above the disk, the marks taken together —
+  findings to review (six by default, with a **Show more** / **Show less**
+  toggle in its pinned header to expand up to thirty); then, pinned above the disk, the marks taken together —
   how much is marked, what removing all of it frees, and the way to the
   review screen; and the disk, free now and after the marks. An empty
   list is one line: *Marked* says "Space to mark" and *Worth a look*
@@ -283,6 +287,10 @@ On macOS the menu bar also has ⌘⇧R to show the selection in Finder, ⌘R to
 rescan, ⌘[ and ⌘] for back and forward, and ⌘Q, ⌘H and ⌘W (closing the
 window quits); other ⌘ chords are left to the system. On Linux and Windows
 the same work with ctrl, with F5 to rescan too.
+
+Every single-key hint in the bottom bar is also a clickable button for its
+key (including on Linux's review hint bar); multi-key groups (`hjkl` and
+`s e a y`) stay labels.
 
 On the review screen: `m` trash, `p` permanent, `!` or **Unmark all**
 clears the list, `u` or Edit › Undo (⌘Z, Ctrl+Z) puts it back, `enter`
