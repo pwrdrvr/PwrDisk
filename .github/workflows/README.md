@@ -26,9 +26,9 @@ to `main` and on PRs changing `Cargo.lock`, any `Cargo.toml`, `licenses/**`
 or `THIRD_PARTY_LICENSES`. Changes to `ci.yml`, the `setup-rust` action,
 `xtask/src/main.rs`, `xtask/src/licenses.rs` or the Velopack notice script
 also run it. The job caches the local install root by OS, architecture,
-Rust version and a hash of the generator pin and installer. It checks
-the binary checksum and xtask verifies Cargo's recorded package, registry
-and binary name on every run. See the
+Rust version and a hash of the generator revision and installer. It checks
+the binary checksum and xtask verifies Cargo's recorded Git URL, requested
+revision and resolved commit on every run. See the
 [local instructions](../../docs/agents/verification.md#third-party-notices).
 
 The existing changed-file classifier selects this job, including both

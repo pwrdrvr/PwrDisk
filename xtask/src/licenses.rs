@@ -9,8 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const VERSION: &str = "0.9.2";
-const SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";
+const ORIGIN: &str = "https://github.com/huntharo/cargo-about.git";
 
 pub fn licenses(args: &[String]) -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -23,6 +22,11 @@ pub fn licenses(args: &[String]) -> Result<(), String> {
     {
         return Err("expected --check, --install or --tool-path".into());
     }
+    let pin = read(&root.join("licenses/cargo-about.rev"))?;
+    let rev = pin.trim();
+    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("licenses/cargo-about.rev needs a full Git SHA".into());
+    }
     let tools = root.join(".local/cargo-about");
     if mode == "--install" {
         let mut install = Command::new("cargo");
@@ -32,7 +36,11 @@ pub fn licenses(args: &[String]) -> Result<(), String> {
                 "--locked",
                 "--features",
                 "cli",
-                &format!("cargo-about@{VERSION}"),
+                "--git",
+                ORIGIN,
+                "--rev",
+                rev,
+                "cargo-about",
                 "--force",
                 "--root",
             ])
@@ -43,9 +51,9 @@ pub fn licenses(args: &[String]) -> Result<(), String> {
             return Err("cargo-about installation failed".into());
         }
     }
-    let binary = verified_binary(&tools).ok_or_else(|| {
+    let binary = verified_binary(&tools, rev).ok_or_else(|| {
         format!(
-            "expected cargo-about {VERSION} from {SOURCE}, \
+            "expected cargo-about from {ORIGIN} at {rev}, \
              run `cargo xtask licenses --install`"
         )
     })?;
@@ -56,9 +64,9 @@ pub fn licenses(args: &[String]) -> Result<(), String> {
     generate(&root, &binary, mode == "--check")
 }
 
-fn verified_binary(tools: &Path) -> Option<PathBuf> {
-    // The install root belongs to this tool alone. Check the full package
-    // ID and binary owner, including on a CI cache hit.
+fn verified_binary(tools: &Path, rev: &str) -> Option<PathBuf> {
+    // Cargo records both the requested revision and the resolved commit.
+    // The fork and the registry release can have identical version strings.
     let metadata = fs::read(tools.join(".crates2.json")).ok()?;
     let data: serde_json::Value = serde_json::from_slice(&metadata).ok()?;
     let installs = data["installs"].as_object()?;
@@ -68,7 +76,11 @@ fn verified_binary(tools: &Path) -> Option<PathBuf> {
     let (package, install) = installs.iter().next()?;
     let name = format!("cargo-about{}", std::env::consts::EXE_SUFFIX);
     let binary = tools.join("bin").join(&name);
-    (package == &format!("cargo-about {VERSION} ({SOURCE})")
+    let source = format!("(git+{ORIGIN}?rev={rev}#{rev})");
+    let mut fields = package.split_whitespace();
+    (fields.next()? == "cargo-about"
+        && fields.nth(1)? == source
+        && fields.next().is_none()
         && install["bins"] == serde_json::json!([name])
         && binary.is_file())
     .then_some(binary)
@@ -163,22 +175,31 @@ mod tests {
         let name = format!("cargo-about{}", std::env::consts::EXE_SUFFIX);
         fs::create_dir(tools.join("bin")).unwrap();
         let binary = tools.join("bin").join(&name);
-        let receipt = |version: &str, source: &str, bin: &str| {
-            let package = format!("cargo-about {version} ({source})");
+        let rev = "a".repeat(40);
+        let other = "b".repeat(40);
+        let receipt = |source: &str, bin: &str| {
+            let package = format!("cargo-about 0.9.3 ({source})");
             let data = serde_json::json!({
                 "installs": { (package): { "bins": [bin] } }
             });
             fs::write(tools.join(".crates2.json"), data.to_string()).unwrap();
         };
-        receipt(VERSION, SOURCE, &name);
-        assert_eq!(verified_binary(tools), None);
+        let pinned = format!("git+{ORIGIN}?rev={rev}#{rev}");
+        receipt(&pinned, &name);
+        assert_eq!(verified_binary(tools, &rev), None);
         fs::write(&binary, []).unwrap();
-        assert_eq!(verified_binary(tools), Some(binary));
-        receipt(VERSION, SOURCE, "another-tool");
-        assert_eq!(verified_binary(tools), None);
-        receipt("0.0.1", SOURCE, &name);
-        assert_eq!(verified_binary(tools), None);
-        receipt(VERSION, "registry+https://example.org/index", &name);
-        assert_eq!(verified_binary(tools), None);
+        assert_eq!(verified_binary(tools, &rev), Some(binary));
+        receipt(&pinned, "another-tool");
+        assert_eq!(verified_binary(tools, &rev), None);
+        for source in [
+            "registry+https://github.com/rust-lang/crates.io-index".into(),
+            format!("git+https://example.org/cargo-about.git?rev={rev}#{rev}"),
+            format!("git+{ORIGIN}?rev={other}#{rev}"),
+            format!("git+{ORIGIN}?rev={rev}#{other}"),
+            format!("git+{ORIGIN}?rev={rev}#{}", &rev[..8]),
+        ] {
+            receipt(&source, &name);
+            assert_eq!(verified_binary(tools, &rev), None, "{source}");
+        }
     }
 }

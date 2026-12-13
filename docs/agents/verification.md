@@ -51,7 +51,7 @@ provider is evaluated; do not run its provider operations.
 
 Follow the [CPU checkout](local-cpu-checkout.md) for heavy work, including
 installation. From the repository root, run the installer once per checkout
-and again after changing the generator pin or the Rust toolchain.
+and again after changing `licenses/cargo-about.rev` or the Rust toolchain.
 
 ```sh
 cargo xtask licenses --install
@@ -59,10 +59,12 @@ cargo xtask licenses --tool-path
 cargo xtask licenses --check
 ```
 
-The installer uses `cargo install --locked --features cli` with the version
-pinned in `xtask/src/licenses.rs` and a private `.local/cargo-about` root.
-The path command and both notice generators verify Cargo's install record
-and use that executable directly, regardless of what is on PATH.
+The installer runs `cargo install --locked --features cli --git` with
+`https://github.com/huntharo/cargo-about.git`, `--rev` set to the full
+commit in that file, and `cargo-about` in the private `.local/cargo-about`
+root. The path command and both notice generators verify Cargo's install
+record and use that executable directly. A global install can share the
+same version number.
 
 After a workspace version or dependency change, run `cargo xtask licenses`,
 review the diff in `THIRD_PARTY_LICENSES` and commit it with the change.

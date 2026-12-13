@@ -277,13 +277,13 @@ jobs:
           cache-bin: false
 
       # Cache the private install root including Cargo's source receipt.
-      # No prefix fallback. A different pin or installer must miss.
+      # No prefix fallback. A different revision or installer must miss.
       - name: Cache cargo-about
         id: cargo-about
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .local/cargo-about
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-${{ hashFiles('xtask/src/licenses.rs') }}-rust-${{ steps.rust.outputs.toolchain }}
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-${{ hashFiles('licenses/cargo-about.rev', 'xtask/src/licenses.rs') }}-rust-${{ steps.rust.outputs.toolchain }}
 
       - name: Install cargo-about
         if: steps.cargo-about.outputs.cache-hit != 'true'

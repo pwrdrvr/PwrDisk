@@ -119,7 +119,7 @@ cargo xtask test
 ```
 
 The notices check must report `THIRD_PARTY_LICENSES is current`, using the
-same CI-pinned `cargo-about` version as regeneration.
+same CI-pinned `cargo-about` commit as regeneration.
 The metadata gate must report `release metadata agrees for vX.Y.Z`. Also
 inspect workspace package versions in `Cargo.lock`; the gate checks the root
 version, tag and nonempty changelog section. Report unavailable or failed

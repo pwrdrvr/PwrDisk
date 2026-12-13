@@ -275,7 +275,8 @@ for (const [name, input] of [
 test('license inputs and gate changes select the notice check, including renames', async () => {
   for (const path of [
     'Cargo.lock', 'Cargo.toml', 'crates/disktree-app/Cargo.toml',
-    'xtask/Cargo.toml', 'licenses/about.toml', 'licenses/about.hbs',
+    'xtask/Cargo.toml', 'licenses/cargo-about.rev',
+    'licenses/about.toml', 'licenses/about.hbs',
     'licenses/bundled.txt', 'licenses/velopack.txt', 'licenses/nested/NOTES.md',
     'THIRD_PARTY_LICENSES', '.github/workflows/ci.yml',
     '.github/actions/setup-rust/action.yml',
@@ -291,6 +292,14 @@ test('license inputs and gate changes select the notice check, including renames
         .outputs.licenses_impacting, 'true', `rename: ${previous_filename} to ${filename}`);
     }
   }
+});
+
+test('notice cache invalidates on a pin or installer change', () => {
+  const job = workflow.split('\n  licenses:\n')[1].split('\n  check:\n')[0];
+  const key = job.match(/^          key: (.+)$/m)[1];
+  assert.match(key, /hashFiles\('licenses\/cargo-about\.rev', 'xtask\/src\/licenses\.rs'\)/);
+  assert.doesNotMatch(job, /restore-keys:/);
+  assert.match(job, /path: \.local\/cargo-about\s/);
 });
 
 test('unrelated changes skip the notice check even when they run full CI', async () => {
