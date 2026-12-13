@@ -802,8 +802,8 @@ pub struct Disktree {
     /// "Worth a look" lists up to [`INSIGHT_MORE`] findings instead of the
     /// default [`INSIGHT_LIMIT`].
     pub insights_all: bool,
-    /// Whether expanding "Worth a look" would reveal at least one more
-    /// surviving finding under the current weighing.
+    /// Whether expanding "Worth a look" shows more surviving findings than
+    /// the default short list under the current weighing.
     pub insights_has_more: bool,
     /// The same, always chosen and ranked by allocated bytes: what a linked
     /// agent is told, whatever Sizes the window shows.
@@ -1955,11 +1955,6 @@ impl Disktree {
     /// by allocated bytes alone, so it does not follow the Sizes choice or
     /// the UI's Show more toggle.
     pub fn rebuild_insights(&mut self) {
-        let limit = if self.insights_all {
-            INSIGHT_MORE
-        } else {
-            INSIGHT_LIMIT
-        };
         let look = |weighing, cap| {
             self.tree.as_deref().map_or_else(Vec::new, |tree| {
                 worth_a_look(tree.root(), self.scanned_at, cap, weighing)
@@ -1970,19 +1965,28 @@ impl Disktree {
         } else {
             Weighing::Allocated
         };
-        let mut candidates = look(weighing, INSIGHT_MORE);
-        let expanded_len =
-            self.forget_removed_insights(candidates.clone()).len();
-        candidates.truncate(limit);
-        self.insights = self.forget_removed_insights(candidates);
-        self.insights_has_more = expanded_len > self.insights.len();
-        self.agent_insights = if self.private_weights() || self.insights_all {
+        let candidates = look(weighing, INSIGHT_MORE);
+        // `worth_a_look` runs the same walk and stable sort regardless of
+        // `cap` and only truncates at the end, so taking `INSIGHT_LIMIT` here
+        // gives the exact collapsed list and reuses the walk for
+        // `agent_insights` under allocated weights.
+        let collapsed = self.forget_removed_insights(
+            candidates.iter().take(INSIGHT_LIMIT).cloned().collect(),
+        );
+        let expanded = self.forget_removed_insights(candidates);
+        self.insights_has_more = expanded.len() > collapsed.len();
+        self.insights = if self.insights_all {
+            expanded
+        } else {
+            collapsed.clone()
+        };
+        self.agent_insights = if self.private_weights() {
             self.forget_removed_insights(look(
                 Weighing::Allocated,
                 INSIGHT_LIMIT,
             ))
         } else {
-            self.insights.clone()
+            collapsed
         };
     }
 
@@ -2399,6 +2403,7 @@ impl Disktree {
         self.view = View::default();
         self.cache = None;
         self.insights.clear();
+        self.insights_all = false;
         self.insights_has_more = false;
         self.agent_insights.clear();
         self.git.clear();

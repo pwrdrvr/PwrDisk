@@ -18563,11 +18563,12 @@ fn worth_a_look_show_more_expands_and_stays_pinned_while_scrolling(
     draw(cx);
     draw(cx);
     assert!(read(&view, cx, |app| app.insights_all));
+    assert!(read(&view, cx, |app| app.insights_has_more));
     assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_MORE);
     assert_eq!(
-        read(&view, cx, |app| app.agent_insights.len()),
-        INSIGHT_LIMIT,
-        "linked agent list must stay capped at INSIGHT_LIMIT"
+        read(&view, cx, |app| app.agent_insights.clone()),
+        read(&view, cx, |app| app.insights[..INSIGHT_LIMIT].to_vec()),
+        "linked agent list must stay capped at the top INSIGHT_LIMIT"
     );
 
     // Scroll deep into Worth a look so its header pins at the top of the list;
@@ -18594,9 +18595,10 @@ fn worth_a_look_show_more_expands_and_stays_pinned_while_scrolling(
     assert!(!read(&view, cx, |app| app.insights_all));
     assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
 
-    // Under Private weights, clone-only folders drop out of the ranking so
-    // insights_has_more follows what Private actually shows.
+    // Even when expanded, switching to Private weights or a smaller tree that
+    // leaves at most INSIGHT_LIMIT findings must not render a stale Show less.
     update(&view, cx, |app, cx| {
+        app.insights_all = true;
         app.tree = Some(std::sync::Arc::new(build_tree(8, 3)));
         app.crumbs.clear();
         app.options.apparent_size = false;
@@ -18610,6 +18612,17 @@ fn worth_a_look_show_more_expands_and_stays_pinned_while_scrolling(
         assert!(!read(&view, cx, |app| app.insights_has_more));
         assert!(cx.debug_bounds("insights-more").is_none());
     }
+
+    // Starting a rescan while expanded clears insights_all and hides the toggle.
+    update(&view, cx, |app, cx| {
+        app.insights_all = true;
+        app.start_scan(cx);
+    });
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+    assert!(!read(&view, cx, |app| app.insights_has_more));
+    assert!(cx.debug_bounds("insights-more").is_none());
+    finish_scan(&view, cx);
 }
 
 #[gpui_kit::test]

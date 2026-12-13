@@ -4017,8 +4017,7 @@ fn insights_toggle(
     pinned: bool,
     cx: &Context<'_, Disktree>,
 ) -> Option<Stateful<Div>> {
-    let offered = app.insights_all || app.insights_has_more;
-    offered.then(|| {
+    app.insights_has_more.then(|| {
         let label = if app.insights_all {
             "Show less"
         } else {
@@ -4080,37 +4079,25 @@ fn worth_head(
         .iter()
         .map(|candidate| insight_bytes(app, candidate))
         .sum();
-    let title = if app.insights_all && !app.insights.is_empty() {
+    let title = if app.insights_all && app.insights_has_more {
         format!("Worth a look \u{00b7} {}", app.insights.len())
     } else {
         "Worth a look".to_owned()
     };
     let head = section_head(widgets::eyebrow(title, cx));
-    let toggle = insights_toggle(app, theme, pinned, cx);
     if app.insights.is_empty() {
         // Listed rows are suggestions for review, so an empty list says
         // there are none, never that nothing is disposable.
-        let note = head_note(
+        return head.child(head_note(
             if app.tree().is_some() {
                 "none"
             } else {
                 "after the scan"
             },
             theme,
-        );
-        return match toggle {
-            Some(toggle) => head.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(space::SM)
-                    .child(toggle)
-                    .child(note),
-            ),
-            None => head.child(note),
-        };
+        ));
     }
+    let toggle = insights_toggle(app, theme, pinned, cx);
     head.when(toggle.is_some() || total > 0, |head| {
         head.child(
             div()

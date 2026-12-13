@@ -440,6 +440,7 @@ impl Disktree {
         self.legend_epoch += 1;
         self.file_page = 0;
         self.insights.clear();
+        self.insights_all = false;
         self.insights_has_more = false;
         self.agent_insights.clear();
         self.git.clear();
