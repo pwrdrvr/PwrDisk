@@ -4099,7 +4099,167 @@ mod tests {
             );
         }
         #[cfg(unix)]
-        assert_eq!(slow_fs_oracle(&root, &opts), expected);
+        {
+            let report = slow_fs_oracle_report(&root, &opts);
+            assert_eq!(report.totals, expected);
+            assert!(!report.depth_alias_ambiguity);
+        }
+    }
+
+    #[test]
+    fn followed_directory_aliases_match_oracle_regardless_of_claiming_branch() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("scan");
+        let branch_a = root.join("branch_a");
+        let branch_b = root.join("branch_b");
+        write(&branch_a, "own.bin", 110);
+        write(&branch_b, "own.bin", 220);
+
+        // Two sibling branches link to the same external directory. Parallel
+        // walks may claim its identity under either branch, while root totals
+        // and preview bytes must still match the oracle.
+        let shared = temp.path().join("outside/shared");
+        write(&shared, "a.bin", 300);
+        write(&shared, "sub/b.bin", 700);
+        assert!(link_dir(&shared, &branch_a.join("alias")), "branch_a alias");
+        assert!(link_dir(&shared, &branch_b.join("alias")), "branch_b alias");
+
+        let opts = ScanOptions {
+            follow_links: true,
+            ..options()
+        };
+        let expected = (1330, 4, 5, false);
+        #[cfg(unix)]
+        {
+            let report = slow_fs_oracle_report(&root, &opts);
+            assert_eq!(report.totals, expected);
+            assert!(!report.depth_alias_ambiguity);
+        }
+
+        for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)]
+        {
+            let handle = ScanHandle::spawn(
+                root.clone(),
+                ScanOptions {
+                    threads,
+                    ..opts.clone()
+                },
+            );
+            let tree = loop {
+                if let Some(outcome) = handle.poll() {
+                    break outcome.expect("scan");
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let r = tree.root();
+            assert_eq!(
+                (r.bytes, r.files, r.dirs, r.read_error()),
+                expected,
+                "oracle mismatch for {threads:?}"
+            );
+
+            let a = child(r, "branch_a");
+            let b = child(r, "branch_b");
+            let a_claimed = a.child_named("alias").is_some();
+            let b_claimed = b.child_named("alias").is_some();
+            assert_ne!(
+                a_claimed, b_claimed,
+                "exactly one branch must claim the shared alias for {threads:?}"
+            );
+            if a_claimed {
+                assert_eq!((a.bytes, a.files, a.dirs), (1110, 3, 3));
+                assert_eq!((b.bytes, b.files, b.dirs), (220, 1, 1));
+            } else {
+                assert_eq!((a.bytes, a.files, a.dirs), (110, 1, 1));
+                assert_eq!((b.bytes, b.files, b.dirs), (1220, 3, 3));
+            }
+
+            let preview_bytes: u64 = handle
+                .progress
+                .preview()
+                .entries
+                .iter()
+                .map(|e| e.bytes)
+                .sum();
+            assert_eq!(
+                preview_bytes, expected.0,
+                "preview bytes mismatch for {threads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn followed_directory_aliases_at_different_depths_flag_depth_ambiguity() {
+        let temp = TempDir::new().expect("tempdir");
+        let root = temp.path().join("scan");
+        let sub = root.join("sub");
+        write(&sub, "own.bin", 100);
+
+        // With `max_depth = Some(2)`, `root/shallow` (depth 0) enters `shared`
+        // at depth 1 (descending into `nested`), while `root/sub/deep` (depth
+        // 1) enters `shared` at depth 2 (stopping at `direct.bin`).
+        let shared = temp.path().join("outside/shared");
+        write(&shared, "direct.bin", 250);
+        write(&shared, "nested/deep.bin", 400);
+        assert!(link_dir(&shared, &root.join("shallow")), "shallow alias");
+        assert!(link_dir(&shared, &sub.join("deep")), "deep alias");
+
+        let opts = ScanOptions {
+            follow_links: true,
+            max_depth: Some(2),
+            ..options()
+        };
+        let shallow_outcome = (750, 3, 4, false);
+        let deep_outcome = (350, 2, 3, false);
+
+        #[cfg(unix)]
+        {
+            let report = slow_fs_oracle_report(&root, &opts);
+            assert!(
+                report.depth_alias_ambiguity,
+                "multi-depth descendable aliases must be flagged"
+            );
+            assert!(
+                report.totals == shallow_outcome
+                    || report.totals == deep_outcome,
+                "unexpected oracle totals: {:?}",
+                report.totals
+            );
+        }
+
+        for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)]
+        {
+            let handle = ScanHandle::spawn(
+                root.clone(),
+                ScanOptions {
+                    threads,
+                    ..opts.clone()
+                },
+            );
+            let tree = loop {
+                if let Some(outcome) = handle.poll() {
+                    break outcome.expect("scan");
+                }
+                thread::sleep(std::time::Duration::from_millis(1));
+            };
+            let r = tree.root();
+            let actual = (r.bytes, r.files, r.dirs, r.read_error());
+            assert!(
+                actual == shallow_outcome || actual == deep_outcome,
+                "unexpected totals {actual:?} for {threads:?}"
+            );
+            let preview_bytes: u64 = handle
+                .progress
+                .preview()
+                .entries
+                .iter()
+                .map(|e| e.bytes)
+                .sum();
+            assert_eq!(
+                preview_bytes, r.bytes,
+                "preview bytes mismatch for {threads:?}"
+            );
+        }
     }
 
     #[test]
@@ -4662,16 +4822,26 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn slow_fs_oracle(
-        root: &Path,
-        opts: &ScanOptions,
-    ) -> (u64, u64, u32, bool) {
+    struct OracleReport {
+        totals: (u64, u64, u32, bool),
+        /// True when `max_depth` is active and a non-root symlink target was
+        /// encountered at two different descendable depths, so traversal order
+        /// chooses the remaining depth budget under that target.
+        depth_alias_ambiguity: bool,
+    }
+
+    #[cfg(unix)]
+    fn slow_fs_oracle_report(root: &Path, opts: &ScanOptions) -> OracleReport {
+        use std::collections::hash_map::Entry;
         use std::os::unix::fs::MetadataExt as _;
 
         #[derive(Default)]
         struct OracleState {
             seen_inodes: FxHashSet<(u64, u64)>,
-            seen_dirs: FxHashSet<(u64, u64)>,
+            /// `None` for the pre-seeded scan root (never races), `Some(depth)`
+            /// for a directory claimed through a followed symlink at `depth`.
+            seen_dirs: FxHashMap<(u64, u64), Option<usize>>,
+            depth_alias_ambiguity: bool,
             bytes: u64,
             files: u64,
             dirs: u32,
@@ -4730,10 +4900,23 @@ mod tests {
                         }
                     };
                     if meta.is_dir() {
-                        if descend
-                            && state.seen_dirs.insert((meta.dev(), meta.ino()))
-                        {
-                            walk_oracle(&path, depth + 1, opts, state);
+                        if descend {
+                            let key = (meta.dev(), meta.ino());
+                            match state.seen_dirs.entry(key) {
+                                Entry::Vacant(slot) => {
+                                    slot.insert(Some(depth));
+                                    walk_oracle(&path, depth + 1, opts, state);
+                                }
+                                Entry::Occupied(slot) => {
+                                    if opts.max_depth.is_some()
+                                        && slot.get().is_some_and(|claimed| {
+                                            claimed != depth
+                                        })
+                                    {
+                                        state.depth_alias_ambiguity = true;
+                                    }
+                                }
+                            }
                         }
                         continue;
                     }
@@ -4768,10 +4951,13 @@ mod tests {
         if opts.follow_links
             && let Ok(meta) = fs::metadata(root)
         {
-            state.seen_dirs.insert((meta.dev(), meta.ino()));
+            state.seen_dirs.insert((meta.dev(), meta.ino()), None);
         }
         walk_oracle(root, 0, opts, &mut state);
-        (state.bytes, state.files, state.dirs, state.unread)
+        OracleReport {
+            totals: (state.bytes, state.files, state.dirs, state.unread),
+            depth_alias_ambiguity: state.depth_alias_ambiguity,
+        }
     }
 
     #[cfg(unix)]
@@ -4881,8 +5067,8 @@ mod tests {
                 ..ScanOptions::default()
             };
 
-            let (exp_bytes, exp_files, exp_dirs, exp_unread) =
-                slow_fs_oracle(root, &base_opts);
+            let oracle = slow_fs_oracle_report(root, &base_opts);
+            let (exp_bytes, exp_files, exp_dirs, exp_unread) = oracle.totals;
 
             let mut results = Vec::new();
             for threads in [fixed_threads(1), fixed_threads(4), adaptive_threads(4)] {
@@ -4910,16 +5096,22 @@ mod tests {
             let first_sig = tree_signature(results[0].1.root());
             for (threads, tree, preview) in &results {
                 let r = tree.root();
-                proptest::prop_assert_eq!(
-                    (r.bytes, r.files, r.dirs, r.read_error()),
-                    (exp_bytes, exp_files, exp_dirs, exp_unread),
-                    "oracle mismatch for {:?}",
-                    threads
-                );
-                // Without hardlink dedup (or follow_links alias races), every
+                // With `follow_links` and `max_depth`, a directory reachable
+                // through symlinks at two different descendable depths gets a
+                // different remaining depth budget depending on traversal
+                // order, so root totals depend on which alias claims it first.
+                if !oracle.depth_alias_ambiguity {
+                    proptest::prop_assert_eq!(
+                        (r.bytes, r.files, r.dirs, r.read_error()),
+                        (exp_bytes, exp_files, exp_dirs, exp_unread),
+                        "oracle mismatch for {:?}",
+                        threads
+                    );
+                }
+                // Without hardlink dedup or follow_links alias races, every
                 // directory's exact totals and structure must agree across all
                 // worker budgets and dispatchers.
-                if !dedup_hardlinks {
+                if !dedup_hardlinks && !follow_links {
                     proptest::prop_assert_eq!(
                         tree_signature(r),
                         first_sig.clone(),
@@ -4931,13 +5123,14 @@ mod tests {
                     preview.entries.iter().map(|e| e.bytes).sum();
                 if dedup_hardlinks {
                     proptest::prop_assert!(
-                        preview_bytes >= exp_bytes,
-                        "preview_bytes={preview_bytes} < exp_bytes={exp_bytes}"
+                        preview_bytes >= r.bytes,
+                        "preview_bytes={preview_bytes} < root_bytes={}",
+                        r.bytes
                     );
                 } else {
                     proptest::prop_assert_eq!(
                         preview_bytes,
-                        exp_bytes,
+                        r.bytes,
                         "preview bytes mismatch for {:?}",
                         threads
                     );
