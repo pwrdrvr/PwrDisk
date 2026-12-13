@@ -280,6 +280,7 @@ test('license inputs and gate changes select the notice check, including renames
     'THIRD_PARTY_LICENSES', '.github/workflows/ci.yml',
     '.github/actions/setup-rust/action.yml',
     '.github/actions/setup-rust/prune.sh', 'xtask/src/licenses.rs',
+    'xtask/src/main.rs', 'scripts/release/velopack-notices.sh',
   ]) {
     for (const status of ['modified', 'added', 'removed']) {
       assert.equal((await run({ files: [{ filename: path, status }] }))

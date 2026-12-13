@@ -2,6 +2,9 @@
 
 1. Bump `version` in `[workspace.package]` of the root `Cargo.toml`, and move
    `CHANGELOG.md`'s Unreleased entries under a matching `## vX.Y.Z` heading.
+   Follow the [notice instructions](agents/verification.md#third-party-notices)
+   to install the pinned generator, run `cargo xtask licenses`, review the
+   workspace version changes and verify with `cargo xtask licenses --check`.
    `cargo xtask release-check --tag vX.Y.Z` checks the two agree.
 2. Verify all preparation, commit it as one `chore(release): vX.Y.Z`
    commit, and push directly to `main` as a fast-forward update. Do not

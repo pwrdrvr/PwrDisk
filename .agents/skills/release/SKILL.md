@@ -69,12 +69,12 @@ do not replace unrelated version strings or change `com.pwrdrvr.pwrdisk`.
 `THIRD_PARTY_LICENSES` embeds all six workspace crate versions
 (`disktree-app`, `disktree-core`, `disktree-link`, `disktree-mcp`,
 `disktree-scan` and `xtask`), so ordinary version bumps require regeneration
-even when dependencies are unchanged. Use the `cargo-about` version pinned
-in [CI](../../../.github/workflows/ci.yml), currently `0.9.2`, for both
-generation and verification:
+even when dependencies are unchanged. Use the same
+[pinned generator](../../../docs/agents/verification.md#third-party-notices)
+as CI for generation and verification.
 
 ```bash
-cargo install --locked cargo-about@0.9.2 --features cli
+cargo xtask licenses --install
 cargo xtask licenses
 ```
 
