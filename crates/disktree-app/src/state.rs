@@ -6759,7 +6759,7 @@ fn is_bare_windows_drive(typed: &str) -> bool {
         && typed.starts_with(|letter: char| letter.is_ascii_alphabetic())
 }
 
-#[cfg(any(test, not(windows)))]
+#[cfg(not(windows))]
 fn is_windows_absolute(raw: &str) -> bool {
     let bytes = raw.as_bytes();
     let drive_root = bytes.len() >= 3
