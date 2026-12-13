@@ -5,132 +5,132 @@
       {
         "shape": "wide",
         "mode": "memory",
-        "max_peak_delta_mib": 8.5,
-        "max_peak_bytes_per_node": 78.0,
-        "max_retained_bytes_per_node": 75.0
+        "max_peak_delta_mib": 5.3,
+        "max_peak_bytes_per_node": 49.0,
+        "max_retained_bytes_per_node": 49.0
       },
       {
         "shape": "wide",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 10.5,
-        "max_peak_bytes_per_node": 96.0,
-        "max_retained_bytes_per_node": 85.0
+        "max_peak_delta_mib": 4.7,
+        "max_peak_bytes_per_node": 43.0,
+        "max_retained_bytes_per_node": 43.0
       },
       {
         "shape": "deep",
         "mode": "memory",
-        "max_peak_delta_mib": 7.5,
-        "max_peak_bytes_per_node": 72.0,
-        "max_retained_bytes_per_node": 70.0
+        "max_peak_delta_mib": 4.6,
+        "max_peak_bytes_per_node": 44.0,
+        "max_retained_bytes_per_node": 44.0
       },
       {
         "shape": "deep",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 9.5,
-        "max_peak_bytes_per_node": 91.0,
-        "max_retained_bytes_per_node": 80.0
+        "max_peak_delta_mib": 4.3,
+        "max_peak_bytes_per_node": 41.0,
+        "max_retained_bytes_per_node": 41.0
       },
       {
         "shape": "mixed",
         "mode": "memory",
-        "max_peak_delta_mib": 12.0,
-        "max_peak_bytes_per_node": 40.0,
-        "max_retained_bytes_per_node": 39.0
+        "max_peak_delta_mib": 6.7,
+        "max_peak_bytes_per_node": 22.0,
+        "max_retained_bytes_per_node": 22.0
       },
       {
         "shape": "mixed",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 14.0,
-        "max_peak_bytes_per_node": 46.0,
-        "max_retained_bytes_per_node": 38.0
+        "max_peak_delta_mib": 6.5,
+        "max_peak_bytes_per_node": 22.0,
+        "max_retained_bytes_per_node": 20.0
       }
     ],
     "macos": [
       {
         "shape": "wide",
         "mode": "memory",
-        "max_peak_delta_mib": 7.0,
-        "max_peak_bytes_per_node": 64.0,
-        "max_retained_bytes_per_node": 62.0
+        "max_peak_delta_mib": 6.6,
+        "max_peak_bytes_per_node": 60.0,
+        "max_retained_bytes_per_node": 60.0
       },
       {
         "shape": "wide",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 8.5,
-        "max_peak_bytes_per_node": 78.0,
-        "max_retained_bytes_per_node": 76.0
-      },
-      {
-        "shape": "deep",
-        "mode": "memory",
-        "max_peak_delta_mib": 6.5,
-        "max_peak_bytes_per_node": 62.0,
-        "max_retained_bytes_per_node": 60.0
-      },
-      {
-        "shape": "deep",
-        "mode": "bounded-spill",
-        "max_peak_delta_mib": 7.5,
+        "max_peak_delta_mib": 7.9,
         "max_peak_bytes_per_node": 72.0,
-        "max_retained_bytes_per_node": 70.0
+        "max_retained_bytes_per_node": 72.0
+      },
+      {
+        "shape": "deep",
+        "mode": "memory",
+        "max_peak_delta_mib": 5.6,
+        "max_peak_bytes_per_node": 54.0,
+        "max_retained_bytes_per_node": 54.0
+      },
+      {
+        "shape": "deep",
+        "mode": "bounded-spill",
+        "max_peak_delta_mib": 6.9,
+        "max_peak_bytes_per_node": 66.0,
+        "max_retained_bytes_per_node": 64.0
       },
       {
         "shape": "mixed",
         "mode": "memory",
-        "max_peak_delta_mib": 12.0,
-        "max_peak_bytes_per_node": 40.0,
-        "max_retained_bytes_per_node": 39.0
+        "max_peak_delta_mib": 11.2,
+        "max_peak_bytes_per_node": 37.0,
+        "max_retained_bytes_per_node": 37.0
       },
       {
         "shape": "mixed",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 12.0,
-        "max_peak_bytes_per_node": 40.0,
-        "max_retained_bytes_per_node": 30.0
+        "max_peak_delta_mib": 11.8,
+        "max_peak_bytes_per_node": 39.0,
+        "max_retained_bytes_per_node": 29.0
       }
     ],
     "windows": [
       {
         "shape": "wide",
         "mode": "memory",
-        "max_peak_delta_mib": 14.0,
-        "max_peak_bytes_per_node": 128.0,
-        "max_retained_bytes_per_node": 105.0
+        "max_peak_delta_mib": 6.9,
+        "max_peak_bytes_per_node": 63.0,
+        "max_retained_bytes_per_node": 57.0
       },
       {
         "shape": "wide",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 16.0,
-        "max_peak_bytes_per_node": 146.0,
-        "max_retained_bytes_per_node": 110.0
+        "max_peak_delta_mib": 7.0,
+        "max_peak_bytes_per_node": 64.0,
+        "max_retained_bytes_per_node": 52.0
       },
       {
         "shape": "deep",
         "mode": "memory",
-        "max_peak_delta_mib": 14.0,
-        "max_peak_bytes_per_node": 134.0,
-        "max_retained_bytes_per_node": 115.0
+        "max_peak_delta_mib": 7.1,
+        "max_peak_bytes_per_node": 68.0,
+        "max_retained_bytes_per_node": 63.0
       },
       {
         "shape": "deep",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 16.0,
-        "max_peak_bytes_per_node": 153.0,
-        "max_retained_bytes_per_node": 120.0
+        "max_peak_delta_mib": 7.1,
+        "max_peak_bytes_per_node": 68.0,
+        "max_retained_bytes_per_node": 57.0
       },
       {
         "shape": "mixed",
         "mode": "memory",
-        "max_peak_delta_mib": 32.0,
-        "max_peak_bytes_per_node": 105.0,
-        "max_retained_bytes_per_node": 80.0
+        "max_peak_delta_mib": 11.7,
+        "max_peak_bytes_per_node": 39.0,
+        "max_retained_bytes_per_node": 38.0
       },
       {
         "shape": "mixed",
         "mode": "bounded-spill",
-        "max_peak_delta_mib": 34.0,
-        "max_peak_bytes_per_node": 112.0,
-        "max_retained_bytes_per_node": 80.0
+        "max_peak_delta_mib": 11.3,
+        "max_peak_bytes_per_node": 37.0,
+        "max_retained_bytes_per_node": 35.0
       }
     ]
   }
