@@ -128,51 +128,16 @@ jobs:
       # Velopack is not used on Linux: vpk's Linux output is an AppImage
       # only, and its updater runs only from one. Linux packages are not
       # signed.
-      - name: Package
+      - name: Package and test Linux downloads
         env:
           ARCH: ${{ matrix.arch }}
-        run: |
-          version="${RELEASE_TAG#v}"
-          name="pwrdisk-$version-$ARCH-linux"
-          mkdir -p "dist/$name"
-          # portable strips before appending; stripping again loses helpers.
-          cp target/portable/pwrdisk "dist/$name/"
-          cp packaging/install.sh packaging/pwrdisk.desktop.in \
-             assets/disktree.svg README.md LICENSE "dist/$name/"
-          echo "$version" > "dist/$name/VERSION"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
-          # The same tarball under a name without the version, so the
-          # README's .../releases/latest/download/ link never goes stale.
-          cp "dist/$name.tar.gz" "dist/pwrdisk-$ARCH-linux.tar.gz"
-
-      - name: Build and smoke test Debian package
-        run: |
-          version="${RELEASE_TAG#v}"
-          arch=$(dpkg --print-architecture)
-          package="PwrDisk-$version-linux-$arch.deb"
-          scripts/release/linux-deb.sh "$version" target/portable/pwrdisk dist
-          sudo apt-get install -y --no-install-recommends "./dist/$package"
-          test "$(dpkg-query -W -f='${Architecture}' pwrdisk)" = "$arch"
-          cmp target/portable/pwrdisk /usr/bin/pwrdisk
-          desktop-file-validate /usr/share/applications/pwrdisk.desktop
-          scripts/release/test-linux-deb-migration.sh
-          /usr/bin/pwrdisk --help
-          for scanner in x86_64 aarch64; do
-            /usr/bin/pwrdisk extract-scanner "$scanner" "$RUNNER_TEMP/scan-$scanner"
-          done
-          (cd dist && sha256sum "$package" > "$package.sha256")
-          cp "dist/$package" "dist/PwrDisk-linux-$arch.deb"
+        run: scripts/release/linux-ci.sh
 
       - name: Upload Linux release assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-linux-${{ matrix.arch }}
-          path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-            dist/*.deb
-            dist/*.deb.sha256
+          path: dist/*
           if-no-files-found: error
           retention-days: 90
 

@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run as the desktop user after switching from ~/.local to the Debian package.
+# Run as the desktop user after switching from ~/.local to a native package.
 set -eu
 
 if [ "$(id -u)" -eq 0 ]; then
@@ -10,7 +10,7 @@ fi
 package_bin_dir=$(dirname "$(readlink -f -- "$0")")
 package_binary="$package_bin_dir/pwrdisk"
 if [ ! -x "$package_binary" ]; then
-    echo "Install the PwrDisk .deb before migrating." >&2
+    echo "Install the PwrDisk package before migrating." >&2
     exit 1
 fi
 

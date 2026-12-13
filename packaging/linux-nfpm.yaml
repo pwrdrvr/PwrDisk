@@ -1,0 +1,53 @@
+# Reuse the Debian installation tree, including notices and the migration
+# tool. Package files individually so RPM doesn't own shared directories.
+name: pwrdisk
+arch: ${DEB_ARCH}
+platform: linux
+version_schema: none
+version: ${PKG_VERSION}
+release: 1
+maintainer: PwrDrvr LLC <harold@pwrdrvr.com>
+description: Explore disk usage with an interactive treemap
+homepage: https://github.com/pwrdrvr/PwrDisk
+license: MIT
+contents:
+  - src: usr/bin/*
+    dst: /usr/bin/
+  - src: usr/share/applications/pwrdisk.desktop
+    dst: /usr/share/applications/pwrdisk.desktop
+  - src: usr/share/icons/hicolor/scalable/apps/pwrdisk.svg
+    dst: /usr/share/icons/hicolor/scalable/apps/pwrdisk.svg
+  - src: usr/share/doc/pwrdisk/*
+    dst: /usr/share/doc/pwrdisk/
+
+# Include the EGL, Vulkan and Wayland libraries loaded at runtime.
+overrides:
+  rpm:
+    depends:
+      - glibc >= ${GLIBC_MIN}
+      - libgcc
+      - fontconfig
+      - freetype
+      - libwayland-client
+      - libwayland-egl
+      - libglvnd-egl
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - vulkan-loader
+      - openssh-clients
+      - hicolor-icon-theme
+  archlinux:
+    depends:
+      - glibc>=${GLIBC_MIN}
+      - gcc-libs
+      - fontconfig
+      - freetype2
+      - wayland
+      - libglvnd
+      - libxcb
+      - libxkbcommon
+      - libxkbcommon-x11
+      - vulkan-icd-loader
+      - openssh
+      - hicolor-icon-theme

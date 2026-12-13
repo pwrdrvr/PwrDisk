@@ -86,8 +86,8 @@ delete?" moment.
 | Windows 10 / 11, ARM64 | [PwrDisk-win-arm64-Setup.exe](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win-arm64-Setup.exe) | The same, for ARM PCs. |
 | Windows, for deployment tools | [x64 .msi](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win.msi) · [ARM64 .msi](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win-arm64.msi) | Installs the same way as Setup.exe. |
 | Windows, portable | [x64 .zip](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win-Portable.zip) · [ARM64 .zip](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win-arm64-Portable.zip) | Runs from wherever you unpack it. |
-| Linux, x86-64 (Intel and AMD) | [Debian package](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-amd64.deb) · [tarball](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-x86_64-linux.tar.gz) | For Ubuntu and Debian, install the `.deb` with APT. |
-| Linux, ARM64 | [Debian package](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-arm64.deb) · [tarball](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-aarch64-linux.tar.gz) | The same, for ARM. |
+| Linux, x86-64 (Intel and AMD) | [DEB](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-amd64.deb) · [RPM](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-x64.rpm) · [pacman](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-x64.pacman) · [tarball](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-x86_64-linux.tar.gz) | [SHA256 checksums](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-x64-SHA256SUMS) |
+| Linux, ARM64 | [DEB](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-arm64.deb) · [RPM](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-arm64.rpm) · [pacman](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-arm64.pacman) · [tarball](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-aarch64-linux.tar.gz) | [SHA256 checksums](https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-linux-arm64-SHA256SUMS) |
 
 Every release, with checksums, is on the
 [releases page](https://github.com/pwrdrvr/PwrDisk/releases).
@@ -103,10 +103,21 @@ unreadable rather than guessing.
 uninstall from Settings › Apps. When PwrDisk would be faster or see more as
 administrator, the side panel offers **Restart as Administrator**.
 
-**Linux.** On Ubuntu or Debian, download the `.deb` for your architecture
-and run `sudo apt install ./PwrDisk-linux-amd64.deb` (use `arm64` on ARM).
-APT installs the launcher and runtime dependencies. To remove PwrDisk, run
-`sudo apt remove pwrdisk`.
+**Linux.** Download the package for your distribution and run the matching
+command in the download directory. On ARM64 replace `amd64` or `x64` with
+`arm64`.
+
+| Distribution | Install or update |
+| --- | --- |
+| Debian or Ubuntu | `sudo apt install ./PwrDisk-linux-amd64.deb` |
+| Fedora | `sudo dnf install ./PwrDisk-linux-x64.rpm` |
+| Arch or Omarchy | `sudo pacman -U ./PwrDisk-linux-x64.pacman` |
+
+All three packages install `/usr/bin/pwrdisk`, a launcher and an icon.
+Use your package manager to remove `pwrdisk`. To verify downloads, save the
+matching checksum list beside them and run
+`sha256sum --check --ignore-missing PwrDisk-linux-x64-SHA256SUMS`
+(use `arm64` on ARM).
 
 For a per-user install, the tarball installs into `~/.local` with a launcher
 entry and an icon. Use `aarch64` in place of `x86_64` on ARM:
@@ -116,8 +127,8 @@ curl -fL https://github.com/pwrdrvr/PwrDisk/releases/latest/download/pwrdisk-x86
 cd pwrdisk-*-x86_64-linux && ./install.sh
 ```
 
-If you switch from the default per-user install under `~/.local` to the
-Debian package, close PwrDisk and run `pwrdisk-migrate-local` once as your
+If you switch from the default per-user install under `~/.local` to a
+native package, close PwrDisk and run `pwrdisk-migrate-local` once as your
 desktop user after installing the package. It backs up the per-user
 launcher and binary and makes old menu entries open `/usr/bin/pwrdisk`.
 
@@ -129,13 +140,9 @@ PwrDisk follows your theme; on Hyprland, see
 they start and every six hours, download it in the background, and install
 it when you quit (or right away from **Restart to update**). **Shift-U**
 shows the version and lets you pick a release channel. On Linux, close
-PwrDisk, download the next release in the format you installed, then install
-the new `.deb` with APT, or run `./install.sh` from the new tarball. For
-the Debian package, run this from the download directory:
-
-```sh
-sudo apt install "./PwrDisk-linux-$(dpkg --print-architecture).deb"
-```
+PwrDisk, download the next release in the format you installed, then
+repeat the matching package command above or run `./install.sh` from
+the new tarball.
 
 ## Using it
 

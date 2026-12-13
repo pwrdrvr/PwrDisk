@@ -41,9 +41,11 @@ release fails at the end, so delete that release first.
 | Windows, both | `PwrDisk-<v>-windows-SHA256SUMS` |
 | Linux | `pwrdisk-<v>-<arch>-linux.tar.gz` and `.sha256`, for x86_64 and aarch64, and the same tarballs as `pwrdisk-<arch>-linux.tar.gz` |
 | Ubuntu and Debian | `PwrDisk-<v>-linux-<arch>.deb` and `.sha256`, for amd64 and arm64, and the same packages as `PwrDisk-linux-<arch>.deb` |
+| Fedora and Arch | `PwrDisk-<v>-linux-<arch>.rpm` and `.pacman`, each with `.sha256`, for x86_64 and aarch64 |
+| Linux stable downloads | `PwrDisk-linux-<cpu>.{deb,rpm,pacman,tar.gz}` and `PwrDisk-linux-<cpu>-SHA256SUMS`, for x64 and arm64 |
 
 Velopack's installer and portable names carry no version, and the DMG,
-Linux tarballs and Debian packages get unversioned copies, so links such as
+Linux archives and packages get unversioned copies, so links such as
 `https://github.com/pwrdrvr/PwrDisk/releases/latest/download/PwrDisk-win-Setup.exe`
 and `.../latest/download/PwrDisk.dmg` stay good once a release is promoted.
 The README's download buttons rely on them; rename one and update it too. The `releases.<channel>.json`
@@ -79,8 +81,25 @@ install and the Mac app carry that file as `VELOPACK-NOTICES.txt`.
 
 Linux does not use Velopack: `vpk`'s Linux output is an AppImage, and its
 updater only runs from one. Update Linux installs by downloading and
-installing the next release. Debian packages use a tilde for pre-release
-versions (for example, `0.27.0~rc.1`) so APT upgrades to the final release.
+installing the next release. Debian and RPM use a tilde for pre-releases
+(`0.27.0~rc.1`), while pacman uses `0.27.0rc.1`. Both spellings sort before
+the final release in their respective package managers. Each Linux checksum
+list covers the versioned files and all their stable download names.
+
+To reproduce a native build on Ubuntu, install the build dependencies from
+the Linux release job, nFPM 2.49.2, dpkg-dev, binutils, libarchive-tools,
+desktop-file-utils and rpm. Use a new output directory. The last check
+needs Docker and defaults to Ubuntu 24.04. For a local build that needs
+newer glibc, set `PWRDISK_UBUNTU_IMAGE=ubuntu:26.04` for that check.
+
+```sh
+rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+cargo xtask portable
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+scripts/release/linux-packages.sh "$version" .local/linux-assets
+scripts/release/test-linux-packages.sh "$version" .local/linux-assets
+scripts/release/test-linux-install.sh .local/linux-assets
+```
 
 To rebuild an existing tag, run the Release workflow by hand with **Use
 workflow from** set to that tag, and the same tag in the form. The signing
