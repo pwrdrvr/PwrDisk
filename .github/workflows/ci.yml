@@ -621,3 +621,54 @@ jobs:
       - name: Test
         timeout-minutes: ${{ matrix.test_timeout }}
         run: cargo xtask test
+
+  memory-budget:
+    name: Memory budget (${{ matrix.name }})
+    needs: changes
+    # Runs unless the classifier succeeded and said non-code only.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.code_impacting != 'false')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, slug: linux, runner: ubuntu-24.04 }
+          - { name: macOS, slug: macos, runner: macos-15 }
+          - { name: Windows, slug: windows, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      # The hosted runner's default TEMP is on C:, which can stall I/O when
+      # generating synthetic fixtures and ephemeral spill files.
+      - name: Use runner temporary storage
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          "TEMP=$env:TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:TMP" >> $env:GITHUB_ENV
+
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+
+      - name: Run memory budget checks
+        run: >-
+          cargo run --release --locked --package xtask -- memory-budget
+          --no-build
+          --json-out target/memory-budget/report.json
+          --md-out target/memory-budget/report.md
+
+      - name: Upload memory budget report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-budget-report-${{ matrix.slug }}
+          path: target/memory-budget/
+          if-no-files-found: ignore

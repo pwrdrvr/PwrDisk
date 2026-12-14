@@ -370,7 +370,7 @@ test('every other job runs on classifier failure and skips only on explicit irre
   const jobs = workflow.split('\njobs:\n')[1];
   const ids = [...jobs.matchAll(/^  ([a-z][\w-]*):\n/gm)].map(m => m[1]);
   assert.deepEqual(ids, ['changes', 'licenses', 'check', 'linux-packages', 'check-macos',
-    'bundle-macos-26', 'windows', 'other-architectures'],
+    'bundle-macos-26', 'windows', 'other-architectures', 'memory-budget'],
     'a new job needs a decision here: gate it on the classifier or not');
   for (const id of ids.slice(1)) {
     const job = workflow.match(new RegExp(`^  ${id}:\\n([\\s\\S]*?)(?=^  [a-z].*:|$(?![\\s\\S]))`, 'm'))?.[1];
