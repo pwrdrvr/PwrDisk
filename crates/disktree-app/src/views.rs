@@ -6147,7 +6147,9 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
         .flex()
         .flex_row()
         .items_center()
-        .gap(space::LG)
+        // Each hint carries `space::XS` horizontal padding for its hover fill,
+        // so `space::SM` between them keeps the original `space::LG` rhythm.
+        .gap(space::SM)
         .flex_1()
         .min_w_0()
         .overflow_hidden();
@@ -6156,6 +6158,8 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
             Some(key) => key_hint(keys, label, key, cx).into_any_element(),
             None => widgets::hint(keys, label, cx)
                 .flex_shrink_0()
+                .px(space::XS)
+                .py(space::XXS)
                 .into_any_element(),
         });
     }
@@ -7808,7 +7812,7 @@ fn review_hints(
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(space::LG)
+        .gap(space::SM)
         .px(space::LG)
         .py(space::XS)
         .border_t_1()
@@ -7826,7 +7830,12 @@ fn review_hints(
         .children(local.then(|| key_hint("p", "permanent", "p", cx)))
         .child(key_hint("!", "unmark all", "!", cx))
         .child(key_hint("u", "undo", "u", cx))
-        .child(widgets::hint("s e a y", "export", cx).flex_shrink_0())
+        .child(
+            widgets::hint("s e a y", "export", cx)
+                .flex_shrink_0()
+                .px(space::XS)
+                .py(space::XXS),
+        )
         .child(key_hint("esc", "back", "escape", cx))
 }
 

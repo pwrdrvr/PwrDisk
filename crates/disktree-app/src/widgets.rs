@@ -336,8 +336,8 @@ pub fn hint(
         )
 }
 
-/// A hint that can be clicked: the same pair, with the hover and the
-/// pointer of something that does what its key does.
+/// A hint that can be clicked: quiet at rest like the other hints (and like
+/// [`crumb`]), revealing its hit target with a pointer and hover fill.
 pub fn hint_button(
     id: impl Into<ElementId>,
     keys: impl Into<SharedString>,
@@ -348,13 +348,8 @@ pub fn hint_button(
     hint(keys, label, cx)
         .id(id)
         .flex_shrink_0()
-        // Framed and padded evenly, so the key and its word sit in the
-        // middle of something that reads as pressable.
-        .justify_center()
-        .px(space::SM)
+        .px(space::XS)
         .py(space::XXS)
-        .border_1()
-        .border_color(theme.control_border())
         .cursor_pointer()
         .hover(|style| style.bg(theme.hover_fill()))
         .active(|style| style.bg(theme.pressed_fill()))
