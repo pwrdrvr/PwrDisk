@@ -7,6 +7,21 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.32.0
+
+- Scan memory - PwrDisk now automatically spills scan data to temporary
+  storage when memory is tight. Scans stay in memory when there is enough
+  room, without configuring a scratch folder.
+- Path navigation - Press Command+L on macOS or Ctrl+L on Windows and
+  Linux to type or paste a path into the trail. Paths already in the
+  scanned tree open without rescanning.
+- Permanent removal - See progress by files and folders as they are
+  removed. PwrDisk clears independent subfolders in parallel using the
+  selected Power Efficiency setting.
+- Linux downloads - Install on Fedora with RPM packages or on Arch with
+  pacman packages. Both formats are available for x64 and ARM64 alongside
+  the existing Debian packages and portable archives.
+
 ## v0.31.0
 
 - macOS scans - Scan APFS volumes with less CPU time and finish large
