@@ -57,9 +57,10 @@ note = "Specific to upstream's redb pending_cache_open test; PwrDisk already app
 commit = "375c588ea5e8238b905b69aae22a3569681be44a"
 date = "2026-12-12"
 upstream_pr = 90
-status = "todo"
+status = "ported"
+pwrdisk_pr = "#210"
 title = "Merge pull request #90 from armada45-pixel/path-field"
-note = "Port the editable breadcrumb path field (Cmd+L / Ctrl+L or click beside the trail) to navigate within the scanned tree, widen upward, or switch root, preserving PwrDisk's modal/focus and remote-path invariants."
+note = "Ported in PwrDisk #210 (editable breadcrumb path field via Cmd+L / Ctrl+L or clicking beside the trail, adapted to PwrDisk's custom title strip, toast notices, modal/menu/filter focus guards, and explicit-scan / remote-path invariants)."
 
 [[entry]]
 commit = "8397c4abb37fdc8b9a70629baa35d6a3d36310a8"
@@ -98,9 +99,10 @@ note = "Originated in PwrDisk (#150, #170, #176, #195) and contributed upstream 
 commit = "cdef06aa036f7ce126d24b979ddc2b402278d891"
 date = "2026-12-12"
 upstream_pr = 144
-status = "todo"
+status = "adapted"
+pwrdisk_pr = "#212"
 title = "Merge pull request #144 from huntharo/ci/memory-budget-gate"
-note = "Adapt the cross-platform CI scan memory-budget gate and xtask harness to PwrDisk's disktree-core scanner (memory and bounded-spill modes, replacing redb-cold/warm budgets)."
+note = "Adapted the cross-platform CI scan memory-budget gate and xtask harness to PwrDisk's disktree-core scanner (memory and bounded-spill modes, replacing redb-cold/warm budgets) in PwrDisk #212."
 
 [[entry]]
 commit = "cc1745bbcc33dd85dd8da5e9e1fad00cfd1fdc10"

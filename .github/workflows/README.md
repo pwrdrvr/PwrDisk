@@ -23,12 +23,20 @@ checkout, so that file is the only place it is written.
 
 The Linux `licenses` job runs `cargo xtask licenses --check` on every push
 to `main` and on PRs changing `Cargo.lock`, any `Cargo.toml`, `licenses/**`
-or `THIRD_PARTY_LICENSES`. Changes to `ci.yml`, the `setup-rust` action or
-`xtask/src/licenses.rs` also run it so edits to the gate or generator are
-checked. It installs
-`cargo-about@0.9.2` with `cargo install --locked --features cli` and caches
-the binary by OS, architecture, generator version and Rust version. Like
-PwrRoute, the generator is pinned and the notice check runs on Linux only.
+or `THIRD_PARTY_LICENSES`. Changes to `ci.yml`, the `setup-rust` action,
+`rust-toolchain.toml`, `xtask/src/main.rs`, `xtask/src/licenses.rs`,
+`scripts/release/install-vpk.sh` or `scripts/release/velopack-notices.sh`
+also run it. For those changes and changes to the cargo-about pin, shared
+license policy, Velopack template or `licenses/velopack.txt`, the job first
+runs `scripts/release/velopack-notices.sh` and fails if its output differs
+from the committed file. Changes confined to PwrDisk's own dependencies
+skip the Velopack download.
+
+The job caches the local install root by OS, architecture,
+Rust version and a hash of the generator revision and installer. It checks
+the binary checksum and xtask verifies Cargo's recorded Git URL, requested
+revision and resolved commit on every run. See the
+[local instructions](../../docs/agents/verification.md#third-party-notices).
 
 The existing changed-file classifier selects this job, including both
 paths of renames. Unrelated PRs skip it; a failed classifier or incomplete

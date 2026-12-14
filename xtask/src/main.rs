@@ -10,6 +10,7 @@ mod agents_size;
 mod bundle;
 mod cpu_budget;
 mod licenses;
+mod memory_budget;
 mod portable;
 mod release;
 mod upstream;
@@ -28,9 +29,11 @@ tasks:
   clippy    clippy --workspace --all-targets -- -D warnings
   test      cargo test --workspace, then (Unix) the release scripts' tests
   ci        lint, then test
-  licenses [--check]
-            write THIRD_PARTY_LICENSES with cargo-about, or check it is
-            current
+  memory-budget
+            run deterministic cross-platform scan memory budget checks
+  licenses [--check | --install | --tool-path]
+            write or check THIRD_PARTY_LICENSES, install the pinned
+            cargo-about, or print its verified path
   portable  Linux: desktop executable with static x86_64/ARM64 scanners
   bundle    macOS: target/bundle/PwrDisk.app, its zip and a DMG
               --sign IDENTITY   sign with a Developer ID (default: ad hoc)
@@ -58,10 +61,11 @@ fn main() -> ExitCode {
         "clippy" => clippy(),
         "test" => test(),
         "ci" => lint().and_then(|()| test()),
+        "memory-budget" => memory_budget::run(&args[1..]),
         "bundle" => bundle::bundle(&args[1..]),
         "release-check" => release::check(&args[1..]),
         "portable" => portable::build(),
-        "licenses" => licenses::licenses(args.iter().any(|a| a == "--check")),
+        "licenses" => licenses::licenses(&args[1..]),
         "upstream-status" => upstream::status(&args[1..]),
         "help" | "-h" | "--help" => {
             println!("{USAGE}");

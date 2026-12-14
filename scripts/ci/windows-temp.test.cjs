@@ -41,3 +41,10 @@ test('the Windows architecture job uses runner.temp', () => {
   assert.match(body, /run: cargo xtask test/);
   runnerTemp(body, true);
 });
+
+test('the memory-budget job uses runner.temp on Windows', () => {
+  const body = job('ci.yml', 'memory-budget');
+  assert.match(body, /runner: windows-2025/);
+  assert.match(body, /memory-budget/);
+  runnerTemp(body, true);
+});

@@ -56,6 +56,7 @@ jobs:
       # Only an explicit false from a successful classifier may skip CI.
       code_impacting: ${{ steps.classify.outcome != 'success' || steps.classify.outputs.code_impacting != 'false' }}
       licenses_impacting: ${{ steps.classify.outcome != 'success' || steps.classify.outputs.licenses_impacting != 'false' }}
+      velopack_notices: ${{ steps.classify.outcome != 'success' || steps.classify.outputs.velopack_notices != 'false' }}
       packaging_impacting: ${{ steps.classify.outcome != 'success' || steps.classify.outputs.packaging_impacting != 'false' }}
     steps:
       - name: Classify changed files
@@ -68,6 +69,7 @@ jobs:
             const fullCi = (reason) => {
               core.setOutput("code_impacting", "true");
               core.setOutput("licenses_impacting", "true");
+              core.setOutput("velopack_notices", "true");
               core.setOutput("packaging_impacting", "true");
               core.notice(`Running full CI: ${reason}`);
             };
@@ -98,19 +100,24 @@ jobs:
             const packagingFile = (files) =>
               files.find((file) => pathsOf(file).some(isPackagingPath));
 
+            // Velopack has its own workspace and lockfile. Avoid fetching
+            // its source when only PwrDisk's dependency graph changed.
+            const needsVelopackNotices = (files) => files.some((file) =>
+              pathsOf(file).some((path) =>
+                path === "scripts/release/velopack-notices.sh" ||
+                path === "scripts/release/install-vpk.sh" ||
+                path === "licenses/velopack.hbs" || path === "licenses/velopack.txt" ||
+                path === "licenses/about.toml" || path === "licenses/cargo-about.rev" ||
+                path === "xtask/src/licenses.rs" || path === "xtask/src/main.rs" ||
+                path === "rust-toolchain.toml" || path === ".github/workflows/ci.yml" ||
+                path.startsWith(".github/actions/setup-rust/")));
+
             if (context.eventName === "push") {
-              // Main always lints, tests and checks notices; only packaging and the
-              // ARM legs wait for a commit range that needs them.
-              core.setOutput("code_impacting", "true");
-              core.setOutput("licenses_impacting", "true");
-              const runPackaging = (reason) => {
-                core.setOutput("packaging_impacting", "true");
-                core.notice(`Running packaging checks: ${reason}`);
-              };
+              // Main always lints, tests and checks the combined notices.
               const {before, after} = context.payload;
               if (!/^[0-9a-f]{40}$/.test(before ?? "") || /^0+$/.test(before) ||
                   !/^[0-9a-f]{40}$/.test(after ?? "")) {
-                runPackaging("the push has no previous commit to compare");
+                fullCi("the push has no previous commit to compare");
                 return;
               }
               let data;
@@ -119,16 +126,19 @@ jobs:
                   owner, repo, basehead: `${before}...${after}`,
                 }));
               } catch (error) {
-                runPackaging(`compare failed (${error.message})`);
+                fullCi(`compare failed (${error.message})`);
                 return;
               }
               // The compare API lists at most 300 files; a force push is "diverged".
               if (data?.status !== "ahead" || !Array.isArray(data.files) ||
                   data.files.length === 0 || data.files.length >= 300 ||
                   malformed(data.files)) {
-                runPackaging(`compare was not a complete fast-forward (${data?.status}, ${data?.files?.length} files)`);
+                fullCi(`compare was not a complete fast-forward (${data?.status}, ${data?.files?.length} files)`);
                 return;
               }
+              core.setOutput("code_impacting", "true");
+              core.setOutput("licenses_impacting", "true");
+              core.setOutput("velopack_notices", String(needsVelopackNotices(data.files)));
               const hit = packagingFile(data.files);
               core.setOutput("packaging_impacting", String(hit !== undefined));
               core.notice(hit
@@ -201,17 +211,15 @@ jobs:
             const isLicensePath = (path) =>
               path === "Cargo.lock" || path === "Cargo.toml" ||
               path.endsWith("/Cargo.toml") || path.startsWith("licenses/") ||
-              path === "THIRD_PARTY_LICENSES" ||
-              // Exercise changes to the gate and generator themselves.
-              path === ".github/workflows/ci.yml" ||
-              path.startsWith(".github/actions/setup-rust/") ||
-              path === "xtask/src/licenses.rs";
-            const licensesImpacting = files.some((file) =>
+              path === "THIRD_PARTY_LICENSES";
+            const velopackNotices = needsVelopackNotices(files);
+            const licensesImpacting = velopackNotices || files.some((file) =>
               pathsOf(file).some(isLicensePath));
             const packagingHit = packagingFile(files);
 
             core.setOutput("code_impacting", String(!nonCodeOnly));
             core.setOutput("licenses_impacting", String(licensesImpacting));
+            core.setOutput("velopack_notices", String(velopackNotices));
             core.setOutput("packaging_impacting", String(packagingHit !== undefined));
             await core.summary
               .addHeading("Changed-file classification")
@@ -272,24 +280,32 @@ jobs:
       - uses: ./.github/actions/setup-rust
         id: rust
         with:
-          # The versioned binary cache below owns cargo-about.
           cache-bin: false
 
-      # cargo-about's output changes between releases; keep this pin and
-      # the binary cache key together, as PwrRoute pins its generator too.
+      # Cache the private install root including Cargo's source receipt.
+      # No prefix fallback. A different revision or installer must miss.
       - name: Cache cargo-about
         id: cargo-about
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.cargo/bin/cargo-about
-          # The Rust that built it is part of the key, so a toolchain bump
-          # rebuilds the binary instead of restoring one it did not build.
-          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-0.9.2-rust-${{ steps.rust.outputs.toolchain }}
+          path: .local/cargo-about
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-about-${{ hashFiles('licenses/cargo-about.rev', 'xtask/src/licenses.rs') }}-rust-${{ steps.rust.outputs.toolchain }}
 
       - name: Install cargo-about
         if: steps.cargo-about.outputs.cache-hit != 'true'
-        # 0.9.2 requires this feature to install its binary.
-        run: cargo install --locked cargo-about@0.9.2 --features cli
+        run: |
+          cargo xtask licenses --install
+          sha256sum .local/cargo-about/bin/cargo-about > .local/cargo-about/SHA256SUMS
+
+      - name: Verify cached executable
+        run: sha256sum --check .local/cargo-about/SHA256SUMS
+
+      - name: Check Velopack notices
+        if: needs.changes.result != 'success' || needs.changes.outputs.velopack_notices != 'false'
+        run: |
+          git ls-files --error-unmatch licenses/velopack.txt
+          scripts/release/velopack-notices.sh
+          git diff --exit-code HEAD -- licenses/velopack.txt
 
       - name: Check notices
         run: cargo xtask licenses --check
@@ -605,3 +621,54 @@ jobs:
       - name: Test
         timeout-minutes: ${{ matrix.test_timeout }}
         run: cargo xtask test
+
+  memory-budget:
+    name: Memory budget (${{ matrix.name }})
+    needs: changes
+    # Runs unless the classifier succeeded and said non-code only.
+    if: >-
+      !cancelled() &&
+      (needs.changes.result != 'success' || needs.changes.outputs.code_impacting != 'false')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Linux, slug: linux, runner: ubuntu-24.04 }
+          - { name: macOS, slug: macos, runner: macos-15 }
+          - { name: Windows, slug: windows, runner: windows-2025 }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      # The hosted runner's default TEMP is on C:, which can stall I/O when
+      # generating synthetic fixtures and ephemeral spill files.
+      - name: Use runner temporary storage
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          "TEMP=$env:TEMP" >> $env:GITHUB_ENV
+          "TMP=$env:TMP" >> $env:GITHUB_ENV
+
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-rust
+
+      - name: Run memory budget checks
+        run: >-
+          cargo run --release --locked --package xtask -- memory-budget
+          --no-build
+          --json-out target/memory-budget/report.json
+          --md-out target/memory-budget/report.md
+
+      - name: Upload memory budget report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: memory-budget-report-${{ matrix.slug }}
+          path: target/memory-budget/
+          if-no-files-found: ignore

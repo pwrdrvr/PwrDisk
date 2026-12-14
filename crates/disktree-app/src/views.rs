@@ -137,6 +137,7 @@ pub fn root(
         app.more_menu = None;
         app.power_menu = None;
         app.sizes_menu = None;
+        app.path_open = false;
     }
     let theme = cx.omarchy().clone();
     let readable_status = app.accessibility_status();
@@ -317,6 +318,16 @@ pub fn root(
                 let editing = [&this.picker_host, &this.picker_path].into_iter()
                     .flatten().any(|input| input.read(cx).focus_handle(cx).is_focused(window));
                 if editing && event.keystroke.key != "escape" { return; }
+            }
+            if this.path_open {
+                if event.keystroke.key == "escape" {
+                    this.close_path_bar(cx);
+                    this.apply_focus(window, cx);
+                }
+                return;
+            }
+            if this.on_window_key(event, window, cx) {
+                return;
             }
             if event.keystroke.key == "?" && !this.has_modal() && !this.find_open && !this.editing_phrase(window, cx) {
                 this.open_help(cx); this.apply_focus(window, cx); return;
@@ -1468,24 +1479,69 @@ fn title_strip(
     let menu =
         frame_has_app_menu(Some(frame)).then(|| app_menu_button(app, cx));
     let content = if explore {
-        div()
+        let mut row = div()
             .flex()
             .flex_row()
             .items_center()
+            .self_stretch()
             .flex_1()
             .min_w_0()
-            .children(menu)
-            // Where you are is navigation, and it belongs to the whole window.
-            .child(trail(app, &theme, cx))
-            // The space between the trail and the settings is all title
-            // bar: a gap there would look like it and not move the window.
-            .child(
+            .children(menu);
+        if app.awaiting_root {
+            row = row.child(
                 chrome::drag_area(frame, "strip-drag", cx)
                     .flex_1()
                     .min_w(space::XXL)
                     .self_stretch(),
-            )
-            .children(agent_pill(app, &theme))
+            );
+        } else if let Some(input) =
+            app.path_input.clone().filter(|_| app.path_open)
+        {
+            row = row
+                .child(
+                    div()
+                        .id("path-field")
+                        .debug_selector(|| "path-field".into())
+                        .flex_1()
+                        .min_w_0()
+                        .mr(space::SM)
+                        // Framed in the accent, so the row plainly became a
+                        // field to type in: the input's own border is the
+                        // bar's colour.
+                        .border_1()
+                        .border_color(theme.accent)
+                        .child(
+                            gpui_omarchy::input("path-input", &input, window, cx)
+                                .aria_label("Path")
+                                .aria_value(input.read(cx).value())
+                                .aria_description(
+                                    "Type or paste a path and press Enter to go \
+                                     there; Escape puts the trail back",
+                                )
+                                .debug_selector(|| "path-input".into()),
+                        ),
+                )
+                .child(
+                    chrome::drag_area(frame, "strip-drag", cx)
+                        .w(space::XXL)
+                        .flex_shrink_0()
+                        .self_stretch(),
+                );
+        } else {
+            row = row
+                // Where you are is navigation, and it belongs to the whole window.
+                .child(trail(app, &theme, cx))
+                .child(path_space(cx))
+                // The space between the trail and the settings is all title
+                // bar: a gap there would look like it and not move the window.
+                .child(
+                    chrome::drag_area(frame, "strip-drag", cx)
+                        .flex_1()
+                        .min_w(space::XXL)
+                        .self_stretch(),
+                );
+        }
+        row.children(agent_pill(app, &theme))
             .children(update_chip(app, &theme, cx))
             .child(view_settings(app, window, cx))
     } else {
@@ -1503,6 +1559,31 @@ fn title_strip(
             .children(update_chip(app, &theme, cx))
     };
     chrome::strip(frame, wordmark, content, window, cx)
+}
+
+/// The empty part beside the trail. A click there turns the trail into a
+/// text field holding the path, as the same spot does in a file manager's
+/// address bar: to copy it, or to type or paste another.
+fn path_space(cx: &Context<'_, Disktree>) -> Stateful<Div> {
+    with_tooltip(
+        div()
+            .id("path-space")
+            .debug_selector(|| "path-space".into())
+            .flex_1()
+            .min_w(space::XL)
+            // The row centres its children, and an empty one has no
+            // height of its own to click on.
+            .self_stretch()
+            .cursor_text()
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_path_bar(window, cx);
+            })),
+        if cfg!(target_os = "macos") {
+            "Type or paste a path \u{00b7} \u{2318}L"
+        } else {
+            "Type or paste a path \u{00b7} ctrl l"
+        },
+    )
 }
 
 /// The trail, from `/`. Above the scanned root, a crumb widens the scan;
@@ -3322,6 +3403,7 @@ fn toggle_legend_menu(
     if this.legend_menu_open {
         close_legend_menu(this, true, window, cx);
     } else {
+        this.path_open = false;
         this.legend_menu_open = true;
         window.focus(&this.legend_menu_first_focus, cx);
         cx.notify();
@@ -4878,6 +4960,7 @@ fn over_limit_mark(
                         // A menu takes the keys while it is open, as the
                         // system's do: Enter on Mark anyway, Tab between
                         // its two buttons, Escape back to the chevron.
+                        this.path_open = false;
                         this.mark_menu = Some(path.clone());
                         window.focus(&this.mark_anyway_focus, cx);
                         cx.notify();
@@ -7352,6 +7435,9 @@ fn export_menu(app: &Disktree, cx: &Context<'_, Disktree>) -> impl IntoElement {
                 }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.export_menu_open = !this.export_menu_was_open;
+                    if this.export_menu_open {
+                        this.path_open = false;
+                    }
                     // The keys stay the window's: the button is disabled
                     // once nothing is marked, and a disabled button that
                     // kept focus would swallow every key after it.
@@ -8219,6 +8305,11 @@ const MODIFIER_OPEN: &str = if cfg!(target_os = "macos") {
 } else {
     "ctrl-o"
 };
+const MODIFIER_PATH: &str = if cfg!(target_os = "macos") {
+    "\u{2318}L"
+} else {
+    "ctrl-l"
+};
 
 const MODIFIER_VIEW: &str = if cfg!(target_os = "macos") {
     "\u{2318}1 / \u{2318}2"
@@ -8275,6 +8366,10 @@ fn help_overlay(app: &Disktree, cx: &Context<'_, Disktree>) -> Stateful<Div> {
         ("esc", "Stop a scan in progress"),
         ("v", "Scan another volume"),
         (MODIFIER_OPEN, "Choose another directory to scan"),
+        (
+            MODIFIER_PATH,
+            "Type or paste a path; a click beside the trail does too",
+        ),
         ("g", "The whole disk; click any directory above to widen"),
         ("d", "Sizes: allocated, private or apparent"),
         ("i", "Include or skip hidden entries"),

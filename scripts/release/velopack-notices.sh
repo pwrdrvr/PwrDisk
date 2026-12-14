@@ -14,12 +14,13 @@
 # Rerun it whenever VPK_VERSION changes. Check the license ids it prints
 # against licenses/about.toml: a new id is a legal decision.
 #
-# Needs git, cargo, cargo-about and perl.
+# Needs git, cargo, perl and `cargo xtask licenses --install`.
 #
 # usage: scripts/release/velopack-notices.sh
 set -euo pipefail
 
 repo=$(cd "$(dirname "$0")/../.." && pwd)
+about=$(cd "$repo" && cargo xtask licenses --tool-path)
 version=$(sed -n 's/^VPK_VERSION=//p' "$repo/scripts/release/install-vpk.sh")
 [ -n "$version" ] || { echo "no VPK_VERSION in install-vpk.sh" >&2; exit 1; }
 
@@ -46,7 +47,7 @@ if [ -n "$(comm -13 "$work/upstream.txt" "$work/trimmed.txt")" ]; then
   exit 1
 fi
 
-cargo about generate -c "$repo/licenses/about.toml" "$repo/licenses/velopack.hbs" \
+"$about" generate -c "$repo/licenses/about.toml" "$repo/licenses/velopack.hbs" \
   --target x86_64-pc-windows-msvc --target aarch64-pc-windows-msvc \
   --target aarch64-apple-darwin --target x86_64-apple-darwin \
   --workspace --locked --fail -o "$work/crates.txt"
