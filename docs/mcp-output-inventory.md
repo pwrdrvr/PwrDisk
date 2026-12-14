@@ -57,7 +57,8 @@ output/build directories and profiles from scanned markers, then checks:
 - Cargo fingerprint JSON in a crate/hash directory, in either Cargo layout:
   `<profile>/.fingerprint/<crate>-<hash>/` with a `deps` directory beside
   it, or Cargo 1.100's `<profile>/build/<crate>/<hash>/fingerprint/`.
-- A matching dependency directory (`deps`, or `build` in the newer layout).
+- A matching dependency directory: `deps`, or in the newer layout the
+  unit's `out` beside its `fingerprint`.
 - No Git-tracked contents; unavailable tracking checks exclude the candidate.
 
 Two-level cross-target profiles require compiler metadata at their own root.

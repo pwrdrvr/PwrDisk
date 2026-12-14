@@ -43,22 +43,16 @@ fn real_ancestors(path: &Path) -> bool {
     path.ancestors().all(directory)
 }
 
-fn crate_hash(name: &str) -> bool {
-    name.rsplit_once('-').is_some_and(|(name, hash)| {
-        !name.is_empty()
-            && name
-                .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
-            && hash.len() == 16
-            && hash.bytes().all(|c| c.is_ascii_hexdigit())
-    })
-}
-
 fn crate_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+}
+
+fn crate_hash(name: &str) -> bool {
+    name.rsplit_once('-')
+        .is_some_and(|(name, unit)| crate_name(name) && hash(unit))
 }
 
 fn hash(name: &str) -> bool {
@@ -106,10 +100,15 @@ fn fingerprint(folder: &Path) -> Option<PathBuf> {
 }
 
 /// Cargo 1.100's build-dir layout:
-/// `<profile>/build/<crate>/<hash>/fingerprint/*.json`, with the crate's
-/// outputs in the hash folder's `out/`. Legacy build-script folders in the
-/// same `build/` are `<crate>-<hash>` and hold no `fingerprint/`.
-fn build_dir_fingerprint(build: &Path) -> Option<PathBuf> {
+/// `<profile>/build/<crate>/<hash>/fingerprint/*.json`, with the unit's
+/// outputs in `out/` beside it; that `out/` is the matching dependency
+/// directory, as `deps/` is before 1.100. Legacy build-script folders in
+/// the same `build/` are `<crate>-<hash>` and hold no `fingerprint/`.
+/// Returns the fingerprint and the unit's `out/`.
+fn build_dir_fingerprint(build: &Path) -> Option<(PathBuf, PathBuf)> {
+    // One budget of unit folders across every crate, the same 64 the older
+    // layout samples, so a crowded `build/` cannot multiply the reads.
+    let mut units = 64_usize;
     for krate in fs::read_dir(build).ok()?.take(64).flatten() {
         if !is_dir(&krate) || !crate_name(&krate.file_name().to_string_lossy())
         {
@@ -118,15 +117,21 @@ fn build_dir_fingerprint(build: &Path) -> Option<PathBuf> {
         let Ok(hashes) = fs::read_dir(krate.path()) else {
             continue;
         };
-        for unit in hashes.take(16).flatten() {
+        for unit in hashes.flatten() {
+            if units == 0 {
+                return None;
+            }
             if !is_dir(&unit) || !hash(&unit.file_name().to_string_lossy()) {
                 continue;
             }
+            units -= 1;
             let folder = unit.path().join("fingerprint");
+            let out = unit.path().join("out");
             if directory(&folder)
+                && directory(&out)
                 && let Some(file) = fingerprint_file(&folder)
             {
-                return Some(file);
+                return Some((file, out));
             }
         }
     }
@@ -175,10 +180,8 @@ pub fn evidence(root: &Path, profiles: &[PathBuf]) -> Option<Evidence> {
             None
         }
         .or_else(|| {
-            directory(&profile.join("build"))
-                .then(|| build_dir_fingerprint(&profile.join("build")))
-                .flatten()
-                .map(|file| (file, relative.join("build")))
+            let (file, out) = build_dir_fingerprint(&profile.join("build"))?;
+            Some((file, out.strip_prefix(root).ok()?.to_path_buf()))
         });
         if let Some((file, dependencies)) = found {
             evidence
@@ -210,7 +213,8 @@ mod tests {
 
     /// Bit 1 writes compiler metadata, 2 a cache tag, 4 a genuine
     /// fingerprint rather than a decoy. Bit 8 is the layout's own structural
-    /// signal: the `deps` folder before 1.100, a real 16-hex unit hash after.
+    /// signal: the `deps` folder before 1.100; after it, a real 16-hex unit
+    /// hash with the unit's `out/` beside its fingerprint.
     fn layout_fixture(root: &Path, bits: u8, layout: Layout) -> PathBuf {
         let profile = root.join("audit-profile");
         let crate_dir = match layout {
@@ -242,8 +246,16 @@ mod tests {
         } else {
             r#"{"notes":"This is user data, not a Cargo fingerprint"}"#
         }).expect("metadata or decoy");
-        if bits & 8 != 0 && matches!(layout, Layout::Fingerprint) {
-            fs::create_dir(profile.join("deps")).expect("deps");
+        if bits & 8 != 0 {
+            match layout {
+                Layout::Fingerprint => {
+                    fs::create_dir(profile.join("deps")).expect("deps");
+                }
+                Layout::BuildDir => {
+                    let unit = crate_dir.parent().expect("unit");
+                    fs::create_dir(unit.join("out")).expect("out");
+                }
+            }
         }
         profile
     }
@@ -272,6 +284,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The newer layout's dependency evidence is the unit's own `out/`, not
+    /// the `build/` folder the fingerprint was found in.
+    #[test]
+    fn build_dir_layout_needs_the_units_out_folder() {
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        let profile = layout_fixture(&root, 15, Layout::BuildDir);
+        let unit = profile.join("build/demo/0123456789abcdef");
+        let proof = evidence(&root, std::slice::from_ref(&profile))
+            .expect("unit with out/");
+        assert_eq!(
+            proof.dependency_directories,
+            [PathBuf::from(
+                "audit-profile/build/demo/0123456789abcdef/out"
+            )]
+        );
+        fs::remove_dir(unit.join("out")).expect("remove out");
+        assert!(evidence(&root, &[profile]).is_none());
     }
 
     #[test]
