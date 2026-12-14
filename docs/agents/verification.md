@@ -19,7 +19,6 @@ make lint                       # AGENTS.md size, rustfmt --check, clippy -D war
 make test                       # core and window-harness tests
 make ci                         # lint, then test
 make fmt                        # format in place
-cargo xtask licenses            # rewrite THIRD_PARTY_LICENSES after a dependency change
 ```
 
 `cargo xtask lint` is the gate. It must be green before anything is called
@@ -47,6 +46,29 @@ anything needing a window follows
 The [Sandboxer verification process](../sandboxer.md) and its helper
 scripts are retained as reference. That workflow is dormant while another
 provider is evaluated; do not run its provider operations.
+
+## Third-party notices
+
+Follow the [CPU checkout](local-cpu-checkout.md) for heavy work, including
+installation. From the repository root, run the installer once per checkout
+and again after changing `licenses/cargo-about.rev` or the Rust toolchain.
+
+```sh
+cargo xtask licenses --install
+cargo xtask licenses --tool-path
+cargo xtask licenses --check
+```
+
+The installer runs `cargo install --locked --features cli --git` with
+`https://github.com/huntharo/cargo-about.git`, `--rev` set to the full
+commit in that file, and `cargo-about` in the private `.local/cargo-about`
+root. The path command and both notice generators verify Cargo's install
+record and use that executable directly. A global install can share the
+same version number.
+
+After a workspace version or dependency change, run `cargo xtask licenses`,
+review the diff in `THIRD_PARTY_LICENSES` and commit it with the change.
+Use `--check` to compare without rewriting the tracked file.
 
 ## Desktop checks
 

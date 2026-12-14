@@ -226,7 +226,7 @@ test('ordinary code and docs skip the packaging checks on PRs', async () => {
 
 test('the full-ci label runs everything, even for docs, read live', async () => {
   const result = await run({ paths: agentGuidance, labels: ['documentation', 'full-ci'] });
-  for (const field of ['code_impacting', 'licenses_impacting', 'packaging_impacting']) {
+  for (const field of ['code_impacting', 'licenses_impacting', 'velopack_notices', 'packaging_impacting']) {
     assert.equal(result.outputs[field], 'true', field);
   }
   assert.deepEqual(result.calls[0], { method: 'pulls.get', args: {
@@ -275,11 +275,13 @@ for (const [name, input] of [
 test('license inputs and gate changes select the notice check, including renames', async () => {
   for (const path of [
     'Cargo.lock', 'Cargo.toml', 'crates/disktree-app/Cargo.toml',
-    'xtask/Cargo.toml', 'licenses/about.toml', 'licenses/about.hbs',
+    'xtask/Cargo.toml', 'licenses/cargo-about.rev',
+    'licenses/about.toml', 'licenses/about.hbs',
     'licenses/bundled.txt', 'licenses/velopack.txt', 'licenses/nested/NOTES.md',
     'THIRD_PARTY_LICENSES', '.github/workflows/ci.yml',
     '.github/actions/setup-rust/action.yml',
     '.github/actions/setup-rust/prune.sh', 'xtask/src/licenses.rs',
+    'xtask/src/main.rs', 'scripts/release/velopack-notices.sh',
   ]) {
     for (const status of ['modified', 'added', 'removed']) {
       assert.equal((await run({ files: [{ filename: path, status }] }))
@@ -292,6 +294,53 @@ test('license inputs and gate changes select the notice check, including renames
   }
 });
 
+test('Velopack inputs select both notice checks on PRs and main pushes', async () => {
+  for (const event of ['pull_request', 'push']) {
+    for (const path of [
+      'scripts/release/velopack-notices.sh', 'scripts/release/install-vpk.sh',
+      'licenses/velopack.hbs', 'licenses/velopack.txt', 'licenses/about.toml',
+      'licenses/cargo-about.rev', 'xtask/src/licenses.rs', 'xtask/src/main.rs',
+      '.github/workflows/ci.yml', 'rust-toolchain.toml',
+    ]) {
+      for (const file of [
+        { filename: path, status: 'modified' },
+        { previous_filename: path, filename: 'docs/old.md', status: 'renamed' },
+      ]) {
+        const { outputs } = await run({ event, files: [file] });
+        assert.equal(outputs.licenses_impacting, 'true', path);
+        assert.equal(outputs.velopack_notices, 'true', path);
+      }
+    }
+    const { outputs } = await run({ event, paths: ['Cargo.lock', 'licenses/about.hbs'] });
+    assert.equal(outputs.licenses_impacting, 'true');
+    assert.equal(outputs.velopack_notices, 'false');
+  }
+});
+
+test('CI checks regenerated Velopack notices before the combined file', () => {
+  const job = workflow.split('\n  licenses:\n')[1].split('\n  check:\n')[0];
+  const step = job.split('      - name: ').find(s => s.includes('scripts/release/velopack-notices.sh'));
+  assert.ok(step, 'the license job must run the generator');
+  assert.match(step, /scripts\/release\/velopack-notices\.sh\n +git diff --exit-code HEAD -- licenses\/velopack\.txt/);
+  assert.ok(job.indexOf(step) < job.indexOf('cargo xtask licenses --check'));
+  const condition = step.match(/if: (.*)/)[1];
+  const enabled = new Function('needs', `return (${condition});`);
+  for (const [result, value, expected] of [
+    ['success', 'true', true], ['success', 'false', false],
+    ['failure', 'false', true], ['success', undefined, true],
+  ]) {
+    assert.equal(enabled({ changes: { result, outputs: { velopack_notices: value } } }), expected);
+  }
+});
+
+test('notice cache invalidates on a pin or installer change', () => {
+  const job = workflow.split('\n  licenses:\n')[1].split('\n  check:\n')[0];
+  const key = job.match(/^          key: (.+)$/m)[1];
+  assert.match(key, /hashFiles\('licenses\/cargo-about\.rev', 'xtask\/src\/licenses\.rs'\)/);
+  assert.doesNotMatch(job, /restore-keys:/);
+  assert.match(job, /path: \.local\/cargo-about\s/);
+});
+
 test('unrelated changes skip the notice check even when they run full CI', async () => {
   for (const paths of [agentGuidance, [
     'crates/disktree-core/src/scan.rs', 'assets/disktree.svg', 'CHANGELOG.md',
@@ -301,7 +350,7 @@ test('unrelated changes skip the notice check even when they run full CI', async
   }
 });
 
-for (const field of ['code_impacting', 'licenses_impacting', 'packaging_impacting']) {
+for (const field of ['code_impacting', 'licenses_impacting', 'velopack_notices', 'packaging_impacting']) {
   test(`${field} job output fails open after script failures or missing output`, async () => {
     assert.match(workflow, /continue-on-error: true/);
     const expression = workflow.match(new RegExp(`${field}: \\$\\{\\{ (.+) \\}\\}`))[1];

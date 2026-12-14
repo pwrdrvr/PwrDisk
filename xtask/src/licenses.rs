@@ -9,20 +9,92 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub fn licenses(check: bool) -> Result<(), String> {
+const ORIGIN: &str = "https://github.com/huntharo/cargo-about.git";
+
+pub fn licenses(args: &[String]) -> Result<(), String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("xtask has no parent directory")?
         .to_path_buf();
+    let mode = args.first().map_or("", String::as_str);
+    if args.len() > 1
+        || !matches!(mode, "" | "--check" | "--install" | "--tool-path")
+    {
+        return Err("expected --check, --install or --tool-path".into());
+    }
+    let pin = read(&root.join("licenses/cargo-about.rev"))?;
+    let rev = pin.trim();
+    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("licenses/cargo-about.rev needs a full Git SHA".into());
+    }
+    let tools = root.join(".local/cargo-about");
+    if mode == "--install" {
+        let mut install = Command::new("cargo");
+        install
+            .args([
+                "install",
+                "--locked",
+                "--features",
+                "cli",
+                "--git",
+                ORIGIN,
+                "--rev",
+                rev,
+                "cargo-about",
+                "--force",
+                "--root",
+            ])
+            .arg(&tools)
+            .current_dir(&root);
+        crate::cpu_budget::apply_current(&mut install, &root);
+        if !install.status().map_err(|err| err.to_string())?.success() {
+            return Err("cargo-about installation failed".into());
+        }
+    }
+    let binary = verified_binary(&tools, rev).ok_or_else(|| {
+        format!(
+            "expected cargo-about from {ORIGIN} at {rev}, \
+             run `cargo xtask licenses --install`"
+        )
+    })?;
+    if matches!(mode, "--install" | "--tool-path") {
+        println!("{}", binary.display());
+        return Ok(());
+    }
+    generate(&root, &binary, mode == "--check")
+}
+
+fn verified_binary(tools: &Path, rev: &str) -> Option<PathBuf> {
+    // Cargo records both the requested revision and the resolved commit.
+    // The fork and the registry release can have identical version strings.
+    let metadata = fs::read(tools.join(".crates2.json")).ok()?;
+    let data: serde_json::Value = serde_json::from_slice(&metadata).ok()?;
+    let installs = data["installs"].as_object()?;
+    if installs.len() != 1 {
+        return None;
+    }
+    let (package, install) = installs.iter().next()?;
+    let name = format!("cargo-about{}", std::env::consts::EXE_SUFFIX);
+    let binary = tools.join("bin").join(&name);
+    let source = format!("(git+{ORIGIN}?rev={rev}#{rev})");
+    let mut fields = package.split_whitespace();
+    (fields.next()? == "cargo-about"
+        && fields.nth(1)? == source
+        && fields.next().is_none()
+        && install["bins"] == serde_json::json!([name])
+        && binary.is_file())
+    .then_some(binary)
+}
+
+fn generate(root: &Path, binary: &Path, check: bool) -> Result<(), String> {
     let target = root.join("target");
     fs::create_dir_all(&target).map_err(|err| err.to_string())?;
     // Written to a file, not read from stdout: under PowerShell,
     // cargo-about refuses to write to a pipe.
     let generated = target.join("cargo-about.txt");
-    let mut about = Command::new("cargo");
+    let mut about = Command::new(binary);
     about
         .args([
-            "about",
             "generate",
             "-c",
             "licenses/about.toml",
@@ -35,17 +107,14 @@ pub fn licenses(check: bool) -> Result<(), String> {
             "-o",
         ])
         .arg(&generated)
-        .current_dir(&root);
-    crate::cpu_budget::apply_current(&mut about, &root);
-    let out = about.output().map_err(|err| {
-        format!(
-            "cargo-about is required \
-             (`cargo install --locked cargo-about`): {err}"
-        )
-    })?;
+        .current_dir(root);
+    crate::cpu_budget::apply_current(&mut about, root);
+    let out = about
+        .output()
+        .map_err(|err| format!("could not run {}: {err}", binary.display()))?;
     if !out.status.success() {
         return Err(format!(
-            "cargo about generate failed:\n{}",
+            "cargo-about generate failed:\n{}",
             String::from_utf8_lossy(&out.stderr)
         ));
     }
@@ -93,4 +162,44 @@ fn read(path: &PathBuf) -> Result<String, String> {
 /// license files.
 fn normalize(text: &str) -> String {
     text.replace("\r\n", "\n").trim_end().to_owned() + "\n"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_pinned_install_owns_the_generator() {
+        let dir = tempfile::tempdir().unwrap();
+        let tools = dir.path();
+        let name = format!("cargo-about{}", std::env::consts::EXE_SUFFIX);
+        fs::create_dir(tools.join("bin")).unwrap();
+        let binary = tools.join("bin").join(&name);
+        let rev = "a".repeat(40);
+        let other = "b".repeat(40);
+        let receipt = |source: &str, bin: &str| {
+            let package = format!("cargo-about 0.9.3 ({source})");
+            let data = serde_json::json!({
+                "installs": { (package): { "bins": [bin] } }
+            });
+            fs::write(tools.join(".crates2.json"), data.to_string()).unwrap();
+        };
+        let pinned = format!("git+{ORIGIN}?rev={rev}#{rev}");
+        receipt(&pinned, &name);
+        assert_eq!(verified_binary(tools, &rev), None);
+        fs::write(&binary, []).unwrap();
+        assert_eq!(verified_binary(tools, &rev), Some(binary));
+        receipt(&pinned, "another-tool");
+        assert_eq!(verified_binary(tools, &rev), None);
+        for source in [
+            "registry+https://github.com/rust-lang/crates.io-index".into(),
+            format!("git+https://example.org/cargo-about.git?rev={rev}#{rev}"),
+            format!("git+{ORIGIN}?rev={other}#{rev}"),
+            format!("git+{ORIGIN}?rev={rev}#{other}"),
+            format!("git+{ORIGIN}?rev={rev}#{}", &rev[..8]),
+        ] {
+            receipt(&source, &name);
+            assert_eq!(verified_binary(tools, &rev), None, "{source}");
+        }
+    }
 }
