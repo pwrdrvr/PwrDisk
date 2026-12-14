@@ -231,6 +231,7 @@ impl Disktree {
     /// a screen reader lands in it; the treemap gives it back to the root.
     pub fn show_file_list(&mut self, on: bool, cx: &mut Context<'_, Self>) {
         self.more_menu = None;
+        self.path_open = false;
         if self.file_list != on {
             self.file_list = on;
             self.pointer_active = false;
@@ -241,6 +242,7 @@ impl Disktree {
     /// Open ⋮ on its first row, or close it.
     pub fn toggle_more_menu(&mut self, cx: &mut Context<'_, Self>) {
         self.crumb_menu = None;
+        self.path_open = false;
         // The worker presets open in ⋮'s place; ⋮ then closes them.
         let was_open = self.more_menu.is_some() || self.power_menu.is_some();
         self.power_menu = None;
@@ -413,6 +415,7 @@ impl Disktree {
     /// Open the Sizes menu on the current choice, or close it.
     pub fn toggle_sizes_menu(&mut self, cx: &mut Context<'_, Self>) {
         self.crumb_menu = None;
+        self.path_open = false;
         self.power_menu = None;
         self.more_menu = None;
         self.sizes_menu = if self.sizes_menu.is_some() {

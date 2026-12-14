@@ -788,6 +788,10 @@ pub struct Disktree {
     on_focus_lost: Option<gpui_kit::Subscription>,
     /// A trail crumb's sibling menu, when open.
     pub crumb_menu: Option<CrumbMenu>,
+    /// The path field in the title strip, built the first time it is opened.
+    pub path_input: Option<Entity<InputState>>,
+    /// The trail is a text field just now: see [`Self::open_path_bar`].
+    pub path_open: bool,
 
     pub color_mode: ColorMode,
     /// The largest things worth clearing, recomputed when a scan lands,
@@ -1219,6 +1223,8 @@ impl Disktree {
             selection_details: false,
             focus: cx.focus_handle(),
             crumb_menu: None,
+            path_input: None,
+            path_open: false,
             color_mode: ColorMode::Kind,
             insights: Vec::new(),
             agent_insights: Vec::new(),
@@ -1364,6 +1370,9 @@ impl Disktree {
     /// first if enabled and a fresh cached snapshot exists). Marks are kept; a
     /// mark outside the new root is shown as kept back, never removed.
     pub fn set_root(&mut self, root: PathBuf, cx: &mut Context<'_, Self>) {
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         // Accepting a new source removes its originating chooser control.
         self.overlay_return = None;
         if self.remote.is_none() && self.try_rehydrate_cached(&root, cx) {
@@ -1374,6 +1383,9 @@ impl Disktree {
 
     /// Scan `root` live from disk, bypassing any cached snapshot.
     pub fn set_root_live(&mut self, root: PathBuf, cx: &mut Context<'_, Self>) {
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         self.overlay_return = None;
         if self.remote.is_some() {
             self.root_path = root;
@@ -1417,6 +1429,9 @@ impl Disktree {
     /// where it is reached, so only what is new at the wider level is read,
     /// and the current view stays on screen until the wider tree lands.
     pub fn widen_to(&mut self, above: PathBuf, cx: &mut Context<'_, Self>) {
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         if self.remote.is_some() || self.snapshot_origin.is_some() {
             self.set_root_live(above, cx);
             return;
@@ -1425,7 +1440,11 @@ impl Disktree {
             self.set_root(above, cx);
             return;
         };
-        if !self.root_path.starts_with(&above) || self.root_path == above {
+        let root_simplified = dunce::simplified(&self.root_path);
+        let above_simplified = dunce::simplified(&above);
+        if !root_simplified.starts_with(above_simplified)
+            || root_simplified == above_simplified
+        {
             return;
         }
         // The worker's root changes immediately, even within a sampled report.
@@ -1443,7 +1462,7 @@ impl Disktree {
         self.report_started = Some(crate::scan_report::Started::now(&above));
         self.remember();
         let known = Known {
-            path: self.root_path.clone(),
+            path: dunce::simplified(&self.root_path).to_path_buf(),
             tree,
         };
         self.raw_inspection = None;
@@ -1464,6 +1483,7 @@ impl Disktree {
             return;
         }
         self.volumes_open = true;
+        self.path_open = false;
         self.picker_host = None;
         self.picker_path = None;
         self.picker_ssh = self.remote.is_some();
@@ -2202,6 +2222,7 @@ impl Disktree {
                 cx,
             );
         } else {
+            self.path_open = false;
             self.reread_disks();
             self.screen = Screen::Review;
             self.review_paths = None;
@@ -2240,6 +2261,7 @@ impl Disktree {
     /// Open the Power Efficiency menu on the current preset, or close it.
     pub fn toggle_power_menu(&mut self, cx: &mut Context<'_, Self>) {
         use crate::power::PowerEfficiency;
+        self.path_open = false;
         self.sizes_menu = None;
         self.power_menu = if self.power_menu.is_some() {
             None
@@ -2307,6 +2329,9 @@ impl Disktree {
 
     /// Start a fresh scan, abandoning any walk still in progress.
     pub fn start_scan(&mut self, cx: &mut Context<'_, Self>) {
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         self.accessible_progress = None;
         if self.awaiting_root {
             self.open_volumes(cx);
@@ -2911,6 +2936,7 @@ impl Disktree {
             .iter()
             .position(|row| row.index == current)
             .unwrap_or(0);
+        self.path_open = false;
         self.crumb_menu = Some(CrumbMenu {
             parent: parent.to_vec(),
             current,
@@ -3078,6 +3104,9 @@ impl Disktree {
         if !node.is_dir() || node.children().is_empty() {
             return;
         }
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         let motion = !prefers_reduced_motion(cx);
         // Only a level that grows out of one of its tiles has neighbours to
         // push aside; without `from` the new level simply lands.
@@ -3180,6 +3209,9 @@ impl Disktree {
     /// drawn at the new level; from further up it is too small to track, and
     /// the new level simply lands.
     fn ascend_to(&mut self, ancestor: Vec<usize>, cx: &mut Context<'_, Self>) {
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         self.remember();
         self.file_page = 0;
         // The region we are looking at now, and where it sits in the layout
@@ -3217,6 +3249,9 @@ impl Disktree {
     /// it lands immediately, the way selecting a folder does.
     pub fn go_to(&mut self, crumbs: Vec<usize>, cx: &mut Context<'_, Self>) {
         self.crumb_menu = None;
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         // A reveal in the directory on screen goes nowhere.
         if crumbs != self.crumbs {
             self.remember();
@@ -3309,6 +3344,9 @@ impl Disktree {
         let Some((at, target)) = self.history_target(back) else {
             return;
         };
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         let here = self.current_path();
         let mut history = std::mem::take(&mut self.history);
         let (from, to) = if back {
@@ -4151,7 +4189,14 @@ impl Disktree {
         // not at the directory currently drawn.
         // Names are split by the scanned machine's rules, so a Unix host's
         // `a\b` stays one name on a Windows client.
-        let relative = self.path_style().relative(&self.root_path, path)?;
+        let style = self.path_style();
+        let relative = match style {
+            PathStyle::Native => style.relative(
+                dunce::simplified(&self.root_path),
+                dunce::simplified(path),
+            ),
+            PathStyle::Posix => style.relative(&self.root_path, path),
+        }?;
         let tree = self.tree.clone()?;
         let mut node = tree.root();
         let mut crumbs = Vec::new();
@@ -4552,6 +4597,7 @@ impl Disktree {
                     == RemovalMode::Permanent)
                     .then_some(plan);
                 self.confirm_open = true;
+                self.path_open = false;
                 self.focus_request = Some(FocusTarget::Dialog);
                 cx.notify();
             }
@@ -4646,7 +4692,20 @@ impl Disktree {
             }
             Some(FocusTarget::Dialog) => {
                 if self.overlay_return.is_none() {
-                    self.overlay_return = window.focused(cx);
+                    let focused = window.focused(cx);
+                    // Opening a dialog closes `path_open`, which unmounts
+                    // `path_input`; never record it as the return target.
+                    let is_path_input =
+                        self.path_input.as_ref().is_some_and(|input| {
+                            focused.as_ref()
+                                == Some(&gpui_kit::Focusable::focus_handle(
+                                    input.read(cx),
+                                    cx,
+                                ))
+                        });
+                    if !is_path_input {
+                        self.overlay_return = focused;
+                    }
                 }
                 window.focus(&self.confirm_focus, cx);
             }
@@ -5325,6 +5384,241 @@ impl Disktree {
         self.filter_epoch += 1;
     }
 
+    // ── the path field ──────────────────────────────────────────────────
+
+    /// Click the empty part beside the trail, or `ctrl l` / `⌘L`: the trail
+    /// becomes a text field holding the path on screen, selected. Copy it from
+    /// there, or type or paste another over it and press Enter to go there, as
+    /// a file manager's address bar does.
+    pub fn open_path_bar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.can_start_over() || self.awaiting_root || self.app_menu_open {
+            return;
+        }
+        let input = if let Some(input) = self.path_input.clone() {
+            input
+        } else {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            cx.subscribe_in(&input, window, Self::on_path_event)
+                .detach();
+            self.path_input = Some(input.clone());
+            input
+        };
+        let current = self.current_path();
+        let shown = if self.remote.is_none() {
+            dunce::simplified(&current).display().to_string()
+        } else {
+            current.display().to_string()
+        };
+        input.update(cx, |state, cx| {
+            state.set_value(shown, window, cx);
+            state.select_all(window, cx);
+            state.focus(window, cx);
+        });
+        // Cancel any pending focus return so the next frame's `apply_focus`
+        // does not steal focus back from `path_input` and blur it closed.
+        self.focus_request = None;
+        self.path_open = true;
+        self.find_open = false;
+        self.crumb_menu = None;
+        self.power_menu = None;
+        self.sizes_menu = None;
+        self.more_menu = None;
+        self.mark_menu = None;
+        self.legend_menu_open = false;
+        self.export_menu_open = false;
+        cx.notify();
+    }
+
+    /// Put the trail back and return the keyboard to the treemap or file list.
+    pub fn close_path_bar(&mut self, cx: &mut Context<'_, Self>) {
+        self.path_open = false;
+        self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
+    fn on_path_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match event {
+            InputEvent::PressEnter { .. } if self.path_open => {
+                let typed = input.read(cx).value().to_string();
+                // A path that cannot be used leaves the field open, with
+                // the reason in a notice, so it can be corrected in place.
+                if self.go_to_path(&typed, cx) {
+                    self.close_path_bar(cx);
+                    self.apply_focus(window, cx);
+                }
+            }
+            // The keyboard went elsewhere, to a click on the mosaic say:
+            // the field has nothing left to do.
+            InputEvent::Blur if self.path_open => {
+                self.path_open = false;
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    /// Go to a path that was typed or pasted. Inside the scanned tree that
+    /// is a step within it; above the root it widens the scan, reusing what
+    /// is measured; anywhere else it is scanned from scratch. A file names
+    /// the directory it is in. Returns whether there was somewhere to go.
+    pub fn go_to_path(
+        &mut self,
+        typed: &str,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if !self.can_start_over() || self.awaiting_root {
+            return false;
+        }
+        // "Copy as path" in File Explorer wraps the path in quotes.
+        let typed = strip_typed_path_quotes(typed);
+        let (directory, within) = match self.resolve_typed_directory(typed) {
+            Ok(resolved) => resolved,
+            Err(why) => {
+                self.say(why, Status::Warning, cx);
+                cx.notify();
+                return false;
+            }
+        };
+        self.clear_notice(cx);
+        let root_for_match = if self.remote.is_none() {
+            dunce::simplified(&self.root_path)
+        } else {
+            self.root_path.as_path()
+        };
+        match resolve_path_target(
+            self.path_style(),
+            root_for_match,
+            directory,
+            within,
+        ) {
+            PathTarget::Within(crumbs) => self.go_to(crumbs, cx),
+            PathTarget::Widen(directory) => self.widen_to(directory, cx),
+            PathTarget::SwitchRoot(directory) => {
+                // Elsewhere, or inside the root but not in the tree: hidden
+                // while hidden entries are skipped, or made since the scan.
+                if self.remote.is_none() {
+                    self.remember_root(&directory, cx);
+                }
+                self.set_root(directory, cx);
+            }
+        }
+        true
+    }
+
+    fn within_crumbs(&self, path: &Path) -> Option<Vec<usize>> {
+        self.crumbs_for_path(path).map(|mut crumbs| {
+            // Remote and snapshot paths are checked against the tree without
+            // probing local disk, so a file crumb steps to its parent.
+            if self.node_at(&crumbs).is_some_and(|node| !node.is_dir()) {
+                crumbs.pop();
+            }
+            crumbs
+        })
+    }
+
+    /// The directory a typed path names (and its in-tree crumbs when already
+    /// present), or why it names none.
+    fn resolve_typed_directory(
+        &self,
+        typed: &str,
+    ) -> Result<(PathBuf, Option<Vec<usize>>), String> {
+        let windows_local = self.remote.is_none() && cfg!(windows);
+        let not_full = || not_full_path_message(typed, windows_local);
+        if self.remote.is_some() {
+            // Another machine's path is never looked up here, where the
+            // same path may be something else; the tree, or the scan over
+            // SSH, says whether it is there.
+            let directory =
+                normalize_remote_path(typed).ok_or_else(not_full)?;
+            let within = self.within_crumbs(&directory);
+            return Ok((directory, within));
+        }
+        let home = self.home.clone().or_else(std::env::home_dir);
+        let parsed = typed_path_with(typed, home.as_deref(), cfg!(windows));
+        if self.snapshot_origin.is_some() {
+            // Resolve inside an opened snapshot before touching local disk so
+            // symlink-rooted snapshots, deleted paths, or local disk mutations
+            // stay inside the snapshot in a single tree pass.
+            let candidate = match self.path_style() {
+                PathStyle::Posix => normalize_remote_path(typed),
+                PathStyle::Native => parsed
+                    .as_deref()
+                    .map(normalize_lexical_native)
+                    .or_else(|| normalize_remote_path(typed))
+                    .or_else(|| Some(PathBuf::from(typed))),
+            };
+            if let Some(candidate) = candidate
+                && let Some(within) = self.within_crumbs(&candidate)
+            {
+                return Ok((candidate, Some(within)));
+            }
+        }
+        let Some(path) = parsed else {
+            return Err(not_full());
+        };
+        // Canonical, like a root from the command line, so the tree's own
+        // paths and this one can be compared.
+        let Ok(real) = dunce::canonicalize(&path) else {
+            return Err(format!("{} cannot be read", path.display()));
+        };
+        let directory = if real.is_dir() {
+            real
+        } else {
+            real.parent()
+                .map_or_else(|| real.clone(), Path::to_path_buf)
+        };
+        let within = self.within_crumbs(&directory);
+        Ok((directory, within))
+    }
+
+    /// The key that needs the window: `ctrl l` / `⌘L` for the path field.
+    /// Only where Explore has the keyboard, so it does not fire under a
+    /// dialog, a menu, the filter, or before a root has been chosen.
+    pub fn on_window_key(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        let quiet = self.can_start_over()
+            && !self.awaiting_root
+            && !self.path_open
+            && !self.find_open
+            && !self.app_menu_open
+            && self.crumb_menu.is_none()
+            && self.power_menu.is_none()
+            && self.sizes_menu.is_none()
+            && self.more_menu.is_none()
+            && self.mark_menu.is_none()
+            && !self.legend_menu_open
+            && !self.export_menu_open;
+        if !quiet {
+            return false;
+        }
+        let modifiers = &event.keystroke.modifiers;
+        let chord = modifiers.control || modifiers.platform;
+        // The address bar's key in browsers and file managers.
+        if event.keystroke.key == "l"
+            && chord
+            && !modifiers.shift
+            && !modifiers.alt
+        {
+            self.open_path_bar(window, cx);
+            return true;
+        }
+        false
+    }
+
     // ── input ───────────────────────────────────────────────────────────
 
     /// Handle a key press.
@@ -5391,6 +5685,7 @@ impl Disktree {
         if !self.has_modal() {
             // A modal must not leave another keyboard owner behind it.
             self.crumb_menu = None;
+            self.path_open = false;
             self.power_menu = None;
             self.sizes_menu = None;
             self.more_menu = None;
@@ -5413,6 +5708,9 @@ impl Disktree {
             return;
         }
         self.app_menu_open = !self.app_menu_open;
+        if self.app_menu_open {
+            self.path_open = false;
+        }
         self.app_menu_index = 0;
         self.focus_request = Some(if self.app_menu_open {
             FocusTarget::Dialog
@@ -5442,8 +5740,9 @@ impl Disktree {
                 return;
             };
             // Canonical, like a root from the command line, so a later
-            // widening recognises this tree in the wider walk.
-            let path = path.canonicalize().unwrap_or(path);
+            // widening or typed path recognises this tree without a Windows
+            // verbatim `\\?\` prefix mismatch.
+            let path = dunce::canonicalize(&path).unwrap_or(path);
             // The panel does not block the window: the review list or a
             // removal may have started while it was open.
             let _ = this.update(cx, |this, cx| {
@@ -5648,6 +5947,15 @@ impl Disktree {
         // The alert dialog owns Enter and Escape while it is open; a key that
         // bubbles up to here must not also act on the screen behind it.
         if self.confirm_open {
+            return;
+        }
+
+        // So does the path field: what is typed there is text, not
+        // commands. Escape arrives here once the field has no use for it.
+        if self.path_open {
+            if key == "escape" {
+                self.close_path_bar(cx);
+            }
             return;
         }
 
@@ -6504,6 +6812,200 @@ pub fn restart_args(
     args
 }
 
+/// Trim surrounding whitespace and paired File Explorer `"Copy as path"`
+/// quotes, preserving unmatched quotes that may belong to a POSIX filename.
+fn strip_typed_path_quotes(typed: &str) -> &str {
+    let trimmed = typed.trim();
+    trimmed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+        .map_or(trimmed, str::trim)
+}
+
+/// Warning text when the typed path is empty or relative.
+fn not_full_path_message(typed: &str, windows_local: bool) -> String {
+    if windows_local {
+        if typed.is_empty() {
+            r"Enter a full path: start from a drive such as C:\".into()
+        } else {
+            format!(
+                r"{typed} is not a full path: start from a drive such as C:\"
+            )
+        }
+    } else if typed.is_empty() {
+        "Enter a full path: start from /".into()
+    } else {
+        format!("{typed} is not a full path: start from /")
+    }
+}
+
+/// Normalize a typed POSIX path for a remote SSH host without touching the
+/// local filesystem. Repeated slashes, `.` segments, and `..` segments
+/// (clamped at `"/"`) are collapsed in a single pass while preserving `"/"`
+/// and literal foreign characters such as `\` and `:`.
+fn normalize_remote_path(typed: &str) -> Option<PathBuf> {
+    if !typed.starts_with('/') {
+        return None;
+    }
+    let mut parts: Vec<&str> = Vec::new();
+    for part in typed.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            name => parts.push(name),
+        }
+    }
+    if parts.is_empty() {
+        return Some(PathBuf::from("/"));
+    }
+    let mut out = String::with_capacity(typed.len());
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    Some(PathBuf::from(out))
+}
+
+/// Lexically collapse `.` and `..` in an absolute native path without probing
+/// local disk (used for in-snapshot lookups where the filesystem may have
+/// changed or disappeared since capture).
+fn normalize_lexical_native(path: &Path) -> PathBuf {
+    use std::path::Component;
+
+    let mut out = PathBuf::new();
+    let mut depth = 0usize;
+    for comp in dunce::simplified(path).components() {
+        match comp {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth > 0 {
+                    out.pop();
+                    depth -= 1;
+                }
+            }
+            Component::Normal(part) => {
+                out.push(part);
+                depth += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Expand a leading `~` or `~/` (and `~\` on Windows) against `home`,
+/// never allowing repeated leading separators or a drive prefix in the suffix
+/// to replace `home` via `Path::join`.
+fn expand_tilde_with(raw: &str, home: Option<&Path>, windows: bool) -> PathBuf {
+    let Some(home) = home else {
+        return PathBuf::from(raw);
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    let rest = if windows {
+        raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
+    } else {
+        raw.strip_prefix("~/")
+    };
+    let Some(rest) = rest else {
+        return PathBuf::from(raw);
+    };
+    let trimmed = if windows {
+        rest.trim_start_matches(['/', '\\'])
+    } else {
+        rest.trim_start_matches('/')
+    };
+    if trimmed.is_empty() {
+        return home.to_path_buf();
+    }
+    let has_drive_prefix = windows
+        && trimmed.as_bytes().get(1) == Some(&b':')
+        && trimmed.as_bytes()[0].is_ascii_alphabetic();
+    let rest_path = Path::new(trimmed);
+    if has_drive_prefix || rest_path.has_root() {
+        return PathBuf::from(raw);
+    }
+    home.join(rest_path)
+}
+
+fn is_bare_windows_drive(typed: &str) -> bool {
+    typed.len() == 2
+        && typed.ends_with(':')
+        && typed.starts_with(|letter: char| letter.is_ascii_alphabetic())
+}
+
+#[cfg(not(windows))]
+fn is_windows_absolute(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let drive_root = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    let unc = raw.starts_with("\\\\") || raw.starts_with("//");
+    drive_root || unc
+}
+
+/// What was typed in the path field, as a path to look for: `~` is the home
+/// directory, and on Windows a bare drive letter is that drive's root. `None`
+/// for a relative path, which has no directory here to be relative to.
+fn typed_path_with(
+    typed: &str,
+    home: Option<&Path>,
+    windows: bool,
+) -> Option<PathBuf> {
+    // `D:` alone means "the current directory on D" to Windows, which a
+    // window does not have; the drive is what was meant.
+    if windows && is_bare_windows_drive(typed) {
+        return Some(PathBuf::from(format!("{typed}\\")));
+    }
+    let path = expand_tilde_with(typed, home, windows);
+    let absolute = if windows == cfg!(windows) {
+        path.is_absolute()
+    } else if windows {
+        #[cfg(not(windows))]
+        {
+            path.to_str().is_some_and(is_windows_absolute)
+        }
+        #[cfg(windows)]
+        {
+            path.is_absolute()
+        }
+    } else {
+        PathStyle::Posix.is_absolute(&path)
+    };
+    absolute.then_some(path)
+}
+
+/// How [`Disktree::go_to_path`] acts once a typed path names a directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PathTarget {
+    /// Inside the already-scanned tree: navigate without rescanning.
+    Within(Vec<usize>),
+    /// Strictly above the scanned root: widen and reuse the measured subtree.
+    Widen(PathBuf),
+    /// Elsewhere, or absent from the scanned tree: switch root and scan.
+    SwitchRoot(PathBuf),
+}
+
+fn resolve_path_target(
+    style: PathStyle,
+    root_path: &Path,
+    directory: PathBuf,
+    within: Option<Vec<usize>>,
+) -> PathTarget {
+    if let Some(crumbs) = within {
+        PathTarget::Within(crumbs)
+    } else if style.is_below(root_path, &directory) {
+        PathTarget::Widen(directory)
+    } else {
+        PathTarget::SwitchRoot(directory)
+    }
+}
+
 /// Now, in Unix seconds.
 pub fn now_seconds() -> i64 {
     std::time::SystemTime::now()
@@ -6831,5 +7333,321 @@ mod tests {
                 .offset(&from, &Rect::new(200.0, 160.0, 20.0, 20.0))
                 > 0.0
         );
+    }
+
+    #[test]
+    fn bare_windows_drive_and_tilde_examples() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(
+            typed_path_with("~", Some(home), false),
+            Some(home.to_path_buf())
+        );
+        assert_eq!(
+            typed_path_with("~/docs/notes", Some(home), false),
+            Some(home.join("docs/notes"))
+        );
+        assert_eq!(typed_path_with(r"~\docs", Some(home), false), None);
+        assert_eq!(typed_path_with("~other/docs", Some(home), false), None);
+        assert_eq!(typed_path_with("relative/dir", Some(home), false), None);
+        assert_eq!(typed_path_with("", Some(home), false), None);
+
+        let win_home = Path::new(r"C:\Users\tester");
+        assert_eq!(
+            typed_path_with("D:", Some(win_home), true),
+            Some(PathBuf::from(r"D:\"))
+        );
+        assert_eq!(
+            typed_path_with("c:", Some(win_home), true),
+            Some(PathBuf::from(r"c:\"))
+        );
+        assert_eq!(typed_path_with("1:", Some(win_home), true), None);
+        assert_eq!(typed_path_with("D:rel", Some(win_home), true), None);
+        assert_eq!(typed_path_with(r"\Users", Some(win_home), true), None);
+        assert_eq!(
+            typed_path_with(r"\\server\share", Some(win_home), true),
+            Some(PathBuf::from(r"\\server\share"))
+        );
+        assert_eq!(
+            typed_path_with("~/Downloads", Some(win_home), true),
+            Some(win_home.join("Downloads"))
+        );
+        assert_eq!(
+            typed_path_with(r"~\Downloads", Some(win_home), true),
+            Some(win_home.join("Downloads"))
+        );
+
+        assert_eq!(normalize_remote_path("/"), Some(PathBuf::from("/")));
+        assert_eq!(normalize_remote_path("///"), Some(PathBuf::from("/")));
+        assert_eq!(
+            normalize_remote_path("/var/log/"),
+            Some(PathBuf::from("/var/log"))
+        );
+        assert_eq!(
+            normalize_remote_path("//var///log//"),
+            Some(PathBuf::from("/var/log"))
+        );
+        assert_eq!(
+            normalize_remote_path(r"/srv/a\b/c:d"),
+            Some(PathBuf::from(r"/srv/a\b/c:d"))
+        );
+        assert_eq!(
+            normalize_remote_path(r"//srv//a\b///c:d/"),
+            Some(PathBuf::from(r"/srv/a\b/c:d"))
+        );
+        assert_eq!(normalize_remote_path("~/logs"), None);
+        assert_eq!(normalize_remote_path(r"C:\Users"), None);
+        assert_eq!(normalize_remote_path("keep"), None);
+        assert_eq!(normalize_remote_path(""), None);
+
+        // Paired quotes are stripped; unmatched quotes stay intact for POSIX.
+        assert_eq!(strip_typed_path_quotes(r#"  "/tmp/dir"  "#), "/tmp/dir");
+        assert_eq!(strip_typed_path_quotes(r#""""#), "");
+        assert_eq!(strip_typed_path_quotes(r#"/tmp/foo""#), r#"/tmp/foo""#);
+        assert_eq!(strip_typed_path_quotes(r#""/tmp/foo"#), r#""/tmp/foo"#);
+
+        // Windows local warning guides toward a drive root, not `/`.
+        assert!(not_full_path_message("rel", true).contains(r"C:\"));
+        assert!(!not_full_path_message("rel", true).contains("start from /"));
+        assert!(not_full_path_message("", true).contains(r"C:\"));
+        assert!(not_full_path_message("rel", false).contains("start from /"));
+        assert!(not_full_path_message("", false).contains("start from /"));
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig {
+            failure_persistence: None,
+            cases: 256,
+            ..proptest::prelude::ProptestConfig::default()
+        })]
+
+        #[test]
+        fn typed_path_and_remote_path_rules_hold(
+            letter in "[A-Za-z]",
+            seg in "[A-Za-z0-9_.-]{1,12}",
+            sub in "[A-Za-z0-9_.-]{1,12}",
+            slashes in 0usize..4,
+            spaces in 0usize..3,
+            quoted in proptest::bool::ANY,
+        ) {
+            // Dot segments are exercised by the lexical oracle test below.
+            proptest::prop_assume!(
+                seg != "." && seg != ".." && sub != "." && sub != ".."
+            );
+            let bare = format!("{letter}:");
+            proptest::prop_assert_eq!(
+                typed_path_with(&bare, None, true),
+                Some(PathBuf::from(format!("{letter}:\\")))
+            );
+            // Drive-relative paths are never treated as absolute on Windows.
+            let drive_rel = format!("{letter}:{seg}");
+            proptest::prop_assert_eq!(typed_path_with(&drive_rel, None, true), None);
+            // Bare drive letters are relative on Unix.
+            proptest::prop_assert_eq!(typed_path_with(&bare, None, false), None);
+
+            // Quote and whitespace stripping is idempotent and recovers the path.
+            let raw_posix = format!("/{seg}/{sub}");
+            let pad = " ".repeat(spaces);
+            let wrapped = if quoted {
+                format!("{pad}\"{raw_posix}\"{pad}")
+            } else {
+                format!("{pad}{raw_posix}{pad}")
+            };
+            let stripped = strip_typed_path_quotes(&wrapped);
+            proptest::prop_assert_eq!(stripped, raw_posix.as_str());
+            proptest::prop_assert_eq!(strip_typed_path_quotes(stripped), stripped);
+
+            // Tilde expands only `~`, `~/`, and `~\`, never `~user`.
+            let home = PathBuf::from(format!("/home/{seg}"));
+            proptest::prop_assert_eq!(
+                typed_path_with(&format!("~/{sub}"), Some(&home), false),
+                Some(home.join(&sub))
+            );
+            proptest::prop_assert_eq!(
+                typed_path_with(&format!("~{sub}/x"), Some(&home), false),
+                None
+            );
+
+            // Unmatched trailing or leading quotes are preserved verbatim.
+            let trailing_quote = format!("/{seg}/{sub}\"");
+            proptest::prop_assert_eq!(
+                strip_typed_path_quotes(&trailing_quote),
+                trailing_quote.as_str()
+            );
+
+            // Remote POSIX normalization collapses repeated slashes and strips trailing slashes.
+            let repeated = format!(
+                "{}{seg}{}{sub}{}",
+                "/".repeat(slashes + 1),
+                "/".repeat(slashes + 1),
+                "/".repeat(slashes)
+            );
+            let normalized = normalize_remote_path(&repeated);
+            proptest::prop_assert_eq!(
+                normalized,
+                Some(PathBuf::from(format!("/{seg}/{sub}")))
+            );
+            proptest::prop_assert_eq!(normalize_remote_path(&format!("{seg}/{sub}")), None);
+            proptest::prop_assert_eq!(normalize_remote_path(&format!("~/{sub}")), None);
+        }
+
+        #[test]
+        fn resolve_path_target_partitions_within_widen_and_switch(
+            top in "[a-z]{1,6}",
+            mid in "[a-z]{1,6}",
+            leaf in "[a-z]{1,6}",
+            sibling in "[a-z]{1,6}",
+            extra in "[a-z]{1,4}",
+        ) {
+            proptest::prop_assume!(sibling != mid);
+            let root = PathBuf::from(format!("/{top}/{mid}"));
+            let ancestor = PathBuf::from(format!("/{top}"));
+            let inside = PathBuf::from(format!("/{top}/{mid}/{leaf}"));
+            let outside = PathBuf::from(format!("/{top}/{sibling}"));
+            // Prefix-sharing directory name must never be mistaken for an ancestor.
+            let prefix_lookalike = PathBuf::from(format!("/{top}{extra}"));
+
+            // 1. Inside tree -> Within without scanning.
+            proptest::prop_assert_eq!(
+                resolve_path_target(
+                    PathStyle::Posix,
+                    &root,
+                    inside.clone(),
+                    Some(vec![0]),
+                ),
+                PathTarget::Within(vec![0])
+            );
+            // 2. Strict ancestor above root -> Widen.
+            proptest::prop_assert_eq!(
+                resolve_path_target(PathStyle::Posix, &root, ancestor.clone(), None),
+                PathTarget::Widen(ancestor)
+            );
+            proptest::prop_assert_eq!(
+                resolve_path_target(PathStyle::Posix, &root, PathBuf::from("/"), None),
+                PathTarget::Widen(PathBuf::from("/"))
+            );
+            // 3. Outside, prefix-lookalike, or missing child inside root -> SwitchRoot.
+            proptest::prop_assert_eq!(
+                resolve_path_target(PathStyle::Posix, &root, outside.clone(), None),
+                PathTarget::SwitchRoot(outside)
+            );
+            proptest::prop_assert_eq!(
+                resolve_path_target(
+                    PathStyle::Posix,
+                    &root,
+                    prefix_lookalike.clone(),
+                    None,
+                ),
+                PathTarget::SwitchRoot(prefix_lookalike)
+            );
+            proptest::prop_assert_eq!(
+                resolve_path_target(PathStyle::Posix, &root, inside.clone(), None),
+                PathTarget::SwitchRoot(inside)
+            );
+        }
+
+        #[test]
+        fn tilde_expansion_never_escapes_home_property(
+            leading_slashes in 1usize..5,
+            seg in "[a-zA-Z0-9._-]{0,8}",
+            windows in proptest::bool::ANY,
+        ) {
+            let home = if windows {
+                PathBuf::from(r"C:\Users\alice")
+            } else {
+                PathBuf::from("/Users/alice")
+            };
+            let sep = if windows { "\\" } else { "/" };
+            let raw = format!("~{}{seg}", sep.repeat(leading_slashes));
+            let expanded = expand_tilde_with(&raw, Some(&home), windows);
+            let expected = if seg.is_empty() {
+                home
+            } else {
+                home.join(&seg)
+            };
+            proptest::prop_assert_eq!(
+                expanded,
+                expected,
+                "tilde expansion must stay inside home for {:?}",
+                raw
+            );
+        }
+
+        #[test]
+        fn remote_path_normalization_matches_posix_lexical_oracle(
+            tokens in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::strategy::Just(String::new()),
+                    proptest::strategy::Just(".".to_owned()),
+                    proptest::strategy::Just("..".to_owned()),
+                    proptest::strategy::Just("..hidden".to_owned()),
+                    proptest::strategy::Just(r"a\b".to_owned()),
+                    "[a-z]{1,6}",
+                ],
+                0..14,
+            ),
+        ) {
+            let typed = format!("/{}", tokens.join("/"));
+            // Independent lexical POSIX oracle.
+            let mut oracle: Vec<&str> = Vec::new();
+            for part in typed.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        oracle.pop();
+                    }
+                    name => oracle.push(name),
+                }
+            }
+            let expected = if oracle.is_empty() {
+                PathBuf::from("/")
+            } else {
+                PathBuf::from(format!("/{}", oracle.join("/")))
+            };
+            let actual = normalize_remote_path(&typed);
+            proptest::prop_assert_eq!(actual.as_ref(), Some(&expected));
+            // Idempotence and canonical form invariants.
+            let norm_str = expected.to_str().expect("utf8");
+            proptest::prop_assert_eq!(
+                normalize_remote_path(norm_str),
+                Some(expected.clone())
+            );
+            proptest::prop_assert!(!norm_str.contains("//"));
+            proptest::prop_assert!(norm_str == "/" || !norm_str.ends_with('/'));
+        }
+    }
+
+    #[test]
+    fn tilde_double_slash_stays_in_home() {
+        let home = PathBuf::from("/Users/alice");
+        assert_eq!(expand_tilde_with("~//", Some(&home), false), home);
+        assert_eq!(
+            expand_tilde_with("~//Downloads", Some(&home), false),
+            home.join("Downloads")
+        );
+        // On POSIX, `~\sub` is a relative name, not home expansion.
+        assert_eq!(typed_path_with(r"~\Downloads", Some(&home), false), None);
+        // On Windows, a drive prefix after `~/` must not escape home.
+        let win_home = PathBuf::from(r"C:\Users\alice");
+        assert_eq!(
+            typed_path_with(r"~\C:\Windows", Some(&win_home), true),
+            None
+        );
+    }
+
+    #[test]
+    fn remote_path_collapses_dot_and_dotdot() {
+        assert_eq!(
+            normalize_remote_path("/srv/./app//"),
+            Some(PathBuf::from("/srv/app"))
+        );
+        assert_eq!(
+            normalize_remote_path("/srv/app/.."),
+            Some(PathBuf::from("/srv"))
+        );
+        assert_eq!(
+            normalize_remote_path("/../../srv/a/../b"),
+            Some(PathBuf::from("/srv/b"))
+        );
+        assert_eq!(normalize_remote_path("/.."), Some(PathBuf::from("/")));
     }
 }

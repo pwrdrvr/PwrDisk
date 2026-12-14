@@ -389,6 +389,9 @@ impl Disktree {
         self.remote_disk = false;
         self.awaiting_root = false;
         self.volumes_open = false;
+        if self.path_open {
+            self.close_path_bar(cx);
+        }
         self.scan_error = None;
         self.scan_preview = None;
         self.preview_updated = None;
