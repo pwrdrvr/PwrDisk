@@ -1936,7 +1936,7 @@ impl FdBudget {
             return false;
         }
         self.open
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 (current < self.limit).then_some(current + 1)
             })
             .is_ok()

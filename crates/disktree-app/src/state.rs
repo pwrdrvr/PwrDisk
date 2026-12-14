@@ -1270,8 +1270,7 @@ impl Disktree {
             volume_highlight: 0,
             recent_roots: recent_roots_path
                 .as_deref()
-                .map(crate::recent_roots::load)
-                .unwrap_or_default(),
+                .map_or_default(crate::recent_roots::load),
             recent_roots_path,
             panel_rems: PANEL_REMS,
             scan_started: None,
@@ -1743,8 +1742,7 @@ impl Disktree {
         let host = self
             .picker_host
             .as_ref()
-            .map(|input| input.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|input| input.read(cx).value().trim().to_owned());
         self.load_volume_source(Some(host), cx);
     }
 
@@ -3970,8 +3968,7 @@ impl Disktree {
         let mut tiles = self
             .transition
             .as_ref()
-            .map(|transition| transition.outgoing_now(viewport))
-            .unwrap_or_default();
+            .map_or_default(|transition| transition.outgoing_now(viewport));
         let leaving = tiles.len();
         tiles.extend(current.into_iter().map(|tile| Tile {
             rect: self.animated_rect(tile.rect),
@@ -4128,7 +4125,7 @@ impl Disktree {
                         marked: is_marked || is_covered,
                         size_text,
                         detail_text,
-                        decoration: decoration.clone(),
+                        decoration,
                     });
                 }
                 TileKind::Others { count, .. } => sink.push(Label {
@@ -4141,7 +4138,7 @@ impl Disktree {
                     marked: false,
                     size_text: String::new(),
                     detail_text: String::new(),
-                    decoration: decoration.clone(),
+                    decoration,
                 }),
             }
         }
@@ -5231,9 +5228,7 @@ impl Disktree {
                     .map(|(_, node)| node);
                 crate::run_list::Item {
                     target: target.clone(),
-                    category: node
-                        .map(|node| node.category)
-                        .unwrap_or_default(),
+                    category: node.map_or_default(|node| node.category),
                     reclaim: node.and_then(|node| node.reclaim),
                     // As `private_estimate` reads one node, and never more
                     // than was reported for it.

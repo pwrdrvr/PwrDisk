@@ -1302,7 +1302,7 @@ fn the_window_draws_a_treemap_with_tiles(cx: &mut TestAppContext) {
     let (size, tiles) = update(&view, cx, |app, _| {
         (
             app.treemap_size.get(),
-            app.layout().map(<[Tile]>::len).unwrap_or_default(),
+            app.layout().map_or_default(<[Tile]>::len),
         )
     });
     assert!(size.width > px(0.), "treemap width {size:?}");
@@ -1332,7 +1332,7 @@ fn the_first_scan_shows_what_it_is_doing_then_the_treemap(
 
     let (tiles, selected, hidden_present) = update(&view, cx, |app, _| {
         (
-            app.layout().map(<[Tile]>::len).unwrap_or_default(),
+            app.layout().map_or_default(<[Tile]>::len),
             app.selected.is_some(),
             app.tree().is_some_and(|tree| {
                 tree.children().iter().any(|c| c.name().starts_with('.'))
@@ -1602,7 +1602,7 @@ fn a_parents_name_gets_its_own_band_above_its_children(
 
     let (band, lowest_child_top, bands_in_mosaic) =
         update(&view, cx, |app, _| {
-            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
             let parent = tiles
                 .iter()
                 .find(|tile| tile.crumbs() == [1])
@@ -2097,7 +2097,7 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
     draw(cx);
     let names_drawn = |view: &Entity<Disktree>, cx: &mut Window| {
         update(view, cx, |app, _| {
-            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
             tiles
                 .iter()
                 .filter_map(|tile| app.node_at(tile.crumbs()))
@@ -3062,7 +3062,7 @@ fn the_panel_skips_a_parent_crossed_between_its_children(
             };
             on = Some((crumbs.clone(), stayed));
             if !gutter || stayed >= HOVER_SETTLE {
-                shown = crumbs.clone();
+                shown = crumbs;
             }
             assert_eq!(
                 read(&view, cx, Disktree::panel_target),
@@ -5582,7 +5582,7 @@ fn after_descending_every_tile_is_inside_the_directory_drawn(
         // The frame once the move has landed. Mid-move the level left is
         // still drawn, sliding out around junk as it grows.
         app.transition = None;
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         let paths: Vec<_> = tiles
             .iter()
             .filter_map(|tile| app.path_at(tile.crumbs()))
@@ -5925,7 +5925,7 @@ fn marking_a_directory_marks_everything_inside_it(cx: &mut TestAppContext) {
     // "covered", which paints the same fill and label.
     let mosaic = update(&view, cx, |app, _| app.prepare());
     let (inside, covered) = update(&view, cx, |app, _| {
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         let inside: Vec<bool> = tiles
             .iter()
             .zip(&mosaic.tiles)
@@ -11901,7 +11901,7 @@ fn more_steps_depth_in_place_when_the_stepper_folds(cx: &mut TestAppContext) {
 /// The names the mosaic lays out, top to bottom of the tree.
 fn laid_out(view: &Entity<Disktree>, cx: &mut Window) -> Vec<String> {
     update(view, cx, |app, _| {
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         tiles
             .iter()
             .filter_map(|tile| app.node_at(tile.crumbs()))

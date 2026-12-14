@@ -138,14 +138,13 @@ impl LogsPrefs {
     pub fn load(path: Option<&Path>) -> Self {
         path.and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| serde_json::from_str::<Self>(&text).ok())
-            .map(|mut prefs| {
+            .map_or_default(|mut prefs| {
                 // An edited file cannot ask for a Context the menu lacks.
                 if !CONTEXT_CHOICES.contains(&prefs.context_lines) {
                     prefs.context_lines = 0;
                 }
                 prefs
             })
-            .unwrap_or_default()
     }
 
     fn save(&self, path: &Path) -> std::io::Result<()> {
@@ -2093,8 +2092,7 @@ impl LogsWindow {
         let label = self
             .view
             .mark()
-            .map(|mark| format!("Mark \u{b7} {}", mark.label))
-            .unwrap_or_default();
+            .map_or_default(|mark| format!("Mark \u{b7} {}", mark.label));
         let since = self.view.since_mark().is_some();
         div()
             .id("log-mark")

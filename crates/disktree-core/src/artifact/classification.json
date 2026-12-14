@@ -1015,6 +1015,36 @@
     "kind": null
   },
   {
+    "path": "/mono/target/debug/build/webrtc-sys/53d1d4d2126137c6/out/lib.a",
+    "root": "/mono/target/debug/build/webrtc-sys/53d1d4d2126137c6",
+    "kind": "rust-target"
+  },
+  {
+    "path": "/mono/target/release/build/serde_json/0123456789abcdef/fingerprint/lib-serde_json.json",
+    "root": "/mono/target/release/build/serde_json/0123456789abcdef",
+    "kind": "rust-target"
+  },
+  {
+    "path": "/mono/target/aarch64-apple-darwin/release/build/crate_2/0123456789abcdef/out/lib.rmeta",
+    "root": "/mono/target/aarch64-apple-darwin/release/build/crate_2/0123456789abcdef",
+    "kind": "rust-target"
+  },
+  {
+    "path": "/mono/target/debug/build/crate/0123456789abcdeg/out/file",
+    "root": null,
+    "kind": null
+  },
+  {
+    "path": "/mono/target/debug/build/crate/12345678/out/file",
+    "root": null,
+    "kind": null
+  },
+  {
+    "path": "/mono/target/debug/build/crate/0123456789abcdef",
+    "root": "/mono/target/debug/build/crate/0123456789abcdef",
+    "kind": "rust-target"
+  },
+  {
     "path": "/mono/target/notes/build/crate-0123456789abcdef/out/file",
     "root": null,
     "kind": null
