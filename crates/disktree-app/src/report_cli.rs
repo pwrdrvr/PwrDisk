@@ -39,7 +39,7 @@ threshold or absent, never assumed deleted.
 pub fn report(
     args: impl Iterator<Item = OsString>,
     saved: crate::power::PowerEfficiency,
-    saved_spill: crate::spill::SpillSettings,
+    base_spill: disktree_core::tree::SpillPolicy,
 ) -> Result<()> {
     let mut threshold = DEFAULT_THRESHOLD;
     let mut output: Option<PathBuf> = None;
@@ -83,11 +83,8 @@ pub fn report(
     } else {
         None
     };
-    let parsed = crate::parse_args_with_saved(
-        scan_args.into_iter(),
-        saved,
-        saved_spill,
-    )?;
+    let parsed =
+        crate::parse_args_with_base(scan_args.into_iter(), saved, base_spill)?;
     anyhow::ensure!(
         parsed.remote.is_none(),
         "report scans this computer; SSH hosts are not supported yet"

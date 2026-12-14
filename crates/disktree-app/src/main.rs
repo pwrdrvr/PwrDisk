@@ -159,11 +159,11 @@ options:
       --metric files    rank by file count instead of bytes
       --fresh           bypass cached snapshot on launch and run a live scan
                         (alias: --no-cache)
-      --disk-spill      spill cold scan tables to unlinked temporary files
-                        (up to 2 GiB; uses system temp unless --spill-dir is given)
-      --no-disk-spill   keep all scan tables in RAM (overrides Settings)
-      --spill-dir DIR   directory for temporary disk-spill files
-                        (implies --disk-spill)
+      --disk-spill      force bounded disk spilling of cold scan tables to
+                        unlinked temporary files (auto by default under memory
+                        pressure or large scans)
+      --no-disk-spill   disable automatic disk spilling and keep all tables in RAM
+      --spill-dir DIR   explicit local scratch folder for temporary spill files
   -h, --help            show this help
 ";
 
@@ -240,11 +240,7 @@ fn run() -> Result<()> {
             eprintln!("Cannot load Power Efficiency: {error}; using Balanced");
             power::PowerEfficiency::default()
         });
-    let saved_spill = spill::load(updater::settings_dir().as_deref())
-        .unwrap_or_else(|error| {
-            eprintln!("Cannot load Disk spill: {error}; using Off");
-            spill::SpillSettings::default()
-        });
+    let default_spill = spill::policy_from_env();
     // Reports scan and write files only; like `mcp`, never a window.
     match std::env::args_os()
         .nth(1)
@@ -255,7 +251,7 @@ fn run() -> Result<()> {
             return report_cli::report(
                 std::env::args_os().skip(2),
                 saved,
-                saved_spill,
+                default_spill,
             );
         }
         Some("report-diff") => {
@@ -263,8 +259,11 @@ fn run() -> Result<()> {
         }
         _ => {}
     }
-    let args =
-        parse_args_with_saved(std::env::args_os().skip(1), saved, saved_spill)?;
+    let args = parse_args_with_base(
+        std::env::args_os().skip(1),
+        saved,
+        default_spill,
+    )?;
     let private_sizes =
         private_at_launch(&args, toolbar::sizes_settings_path().as_deref());
 
@@ -545,10 +544,10 @@ fn private_at_launch(args: &Args, saved: Option<&std::path::Path>) -> bool {
 /// Read the command line, program name already skipped.
 #[cfg(test)]
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Args> {
-    parse_args_with_saved(
+    parse_args_with_base(
         args,
         power::PowerEfficiency::default(),
-        spill::SpillSettings::default(),
+        disktree_core::tree::SpillPolicy::default(),
     )
 }
 
@@ -557,21 +556,27 @@ fn parse_args_with_power(
     args: impl Iterator<Item = std::ffi::OsString>,
     preset: power::PowerEfficiency,
 ) -> Result<Args> {
-    parse_args_with_saved(args, preset, spill::SpillSettings::default())
+    parse_args_with_base(
+        args,
+        preset,
+        disktree_core::tree::SpillPolicy::default(),
+    )
 }
 
-fn parse_args_with_saved(
+fn parse_args_with_base(
     args: impl Iterator<Item = std::ffi::OsString>,
     preset: power::PowerEfficiency,
-    saved_spill: spill::SpillSettings,
+    base_spill: disktree_core::tree::SpillPolicy,
 ) -> Result<Args> {
+    use disktree_core::tree::{SpillBudget, SpillPolicy};
+
     let mut root: Option<PathBuf> = None;
     let mut options = ScanOptions {
         threads: preset.policy(power::cpu_threads()),
+        spill: base_spill.clone(),
         ..ScanOptions::default()
     };
-    let mut spill_enabled = saved_spill.enabled;
-    let mut spill_dir = saved_spill.dir;
+    let mut spill = base_spill;
     let mut cli_spill_dir = false;
     let mut power = Some(preset);
     let mut sizes = None;
@@ -700,13 +705,29 @@ fn parse_args_with_saved(
                     ),
                 };
             }
-            "--disk-spill" => {
-                spill_enabled = true;
+            "--disk-spill" | "--disk-spill=bounded" => {
+                let mut budget = spill
+                    .budget()
+                    .cloned()
+                    .unwrap_or_else(SpillBudget::default);
                 if !cli_spill_dir {
-                    spill_dir = None;
+                    budget.dir = None;
                 }
+                spill = SpillPolicy::Bounded(budget);
             }
-            "--no-disk-spill" => spill_enabled = false,
+            "--disk-spill=auto" => {
+                let mut budget = spill
+                    .budget()
+                    .cloned()
+                    .unwrap_or_else(SpillBudget::default);
+                if !cli_spill_dir {
+                    budget.dir = None;
+                }
+                spill = SpillPolicy::Auto(budget);
+            }
+            "--no-disk-spill" | "--disk-spill=off" => {
+                spill = SpillPolicy::Off;
+            }
             "--spill-dir" => {
                 let raw =
                     args.next().context("--spill-dir needs a directory")?;
@@ -724,8 +745,20 @@ fn parse_args_with_saved(
                     "--spill-dir {} is not a directory",
                     dir.display()
                 );
-                spill_dir = Some(dir);
-                spill_enabled = true;
+                spill = match spill {
+                    SpillPolicy::Bounded(mut budget) => {
+                        budget.dir = Some(dir);
+                        SpillPolicy::Bounded(budget)
+                    }
+                    SpillPolicy::Auto(mut budget) => {
+                        budget.dir = Some(dir);
+                        SpillPolicy::Auto(budget)
+                    }
+                    SpillPolicy::Off => SpillPolicy::Auto(SpillBudget {
+                        dir: Some(dir),
+                        ..SpillBudget::default()
+                    }),
+                };
                 cli_spill_dir = true;
             }
             // Launch Services added a process serial number when opening an
@@ -741,16 +774,7 @@ fn parse_args_with_saved(
         }
     }
 
-    options.spill = if spill_enabled {
-        disktree_core::tree::SpillPolicy::Bounded(
-            disktree_core::tree::SpillBudget {
-                dir: spill_dir,
-                ..disktree_core::tree::SpillBudget::default()
-            },
-        )
-    } else {
-        disktree_core::tree::SpillPolicy::Off
-    };
+    options.spill = spill;
 
     anyhow::ensure!(
         !(disk && root.is_some()),
@@ -1084,7 +1108,7 @@ mod argument_tests {
     }
 
     #[test]
-    fn disk_spill_flags_and_saved_settings_override_in_order() {
+    fn disk_spill_flags_and_env_base_override_in_order() {
         use disktree_core::tree::{SpillBudget, SpillPolicy};
 
         let scratch = tempfile::tempdir().expect("scratch");
@@ -1092,20 +1116,38 @@ mod argument_tests {
             dunce::canonicalize(scratch.path()).expect("canonical scratch");
         let scratch_str = scratch_path.to_str().expect("utf8 path");
 
-        // Default is Off (zero disk writes, zero files).
+        // Default is Auto (smart default-on spilling; 0 writes when RAM is ample).
         let args = parse_args(arguments(&[])).expect("default");
-        assert_eq!(args.options.spill, SpillPolicy::Off);
+        assert_eq!(
+            args.options.spill,
+            SpillPolicy::Auto(SpillBudget::default())
+        );
 
-        // --disk-spill enables bounded spill with default budget.
+        // --disk-spill forces deterministic Bounded spilling.
         let args = parse_args(arguments(&["--disk-spill"])).expect("spill");
         assert_eq!(
             args.options.spill,
             SpillPolicy::Bounded(SpillBudget::default())
         );
 
-        // --spill-dir implies --disk-spill and sets the scratch folder.
+        // --spill-dir alone keeps Auto while setting the explicit scratch dir.
         let args = parse_args(arguments(&["--spill-dir", scratch_str]))
             .expect("spill dir");
+        assert_eq!(
+            args.options.spill,
+            SpillPolicy::Auto(SpillBudget {
+                dir: Some(scratch_path.clone()),
+                ..SpillBudget::default()
+            })
+        );
+
+        // --disk-spill + --spill-dir selects Bounded with the explicit dir.
+        let args = parse_args(arguments(&[
+            "--disk-spill",
+            "--spill-dir",
+            scratch_str,
+        ]))
+        .expect("bounded dir");
         assert_eq!(
             args.options.spill,
             SpillPolicy::Bounded(SpillBudget {
@@ -1114,39 +1156,36 @@ mod argument_tests {
             })
         );
 
-        // Saved settings apply when no CLI override is passed, and CLI wins
-        // for this launch without rewriting saved settings.
-        let settings_dir = tempfile::tempdir().expect("settings");
-        let saved = spill::SpillSettings {
-            enabled: true,
+        // Base policy (e.g. from PWRDISK_SPILL env) applies when no CLI flag
+        // overrides it, and CLI flags win cleanly in order.
+        let base_bounded = SpillPolicy::Bounded(SpillBudget {
             dir: Some(scratch_path.clone()),
-        };
-        spill::save(Some(settings_dir.path()), &saved).expect("save");
-        let loaded = spill::load(Some(settings_dir.path())).expect("load");
-        let args = parse_args_with_saved(
+            ..SpillBudget::default()
+        });
+        let args = parse_args_with_base(
             arguments(&[]),
             power::PowerEfficiency::default(),
-            loaded.clone(),
+            base_bounded.clone(),
         )
-        .expect("from saved");
-        assert_eq!(args.options.spill, saved.to_policy());
+        .expect("from base");
+        assert_eq!(args.options.spill, base_bounded);
 
-        let args = parse_args_with_saved(
+        let args = parse_args_with_base(
             arguments(&["--disk-spill"]),
             power::PowerEfficiency::default(),
-            loaded.clone(),
+            base_bounded.clone(),
         )
         .expect("override default dir");
         assert_eq!(
             args.options.spill,
             SpillPolicy::Bounded(SpillBudget::default()),
-            "--disk-spill without --spill-dir clears saved scratch dir"
+            "--disk-spill without --spill-dir clears inherited scratch dir"
         );
 
-        let args = parse_args_with_saved(
+        let args = parse_args_with_base(
             arguments(&["--spill-dir", scratch_str, "--disk-spill"]),
             power::PowerEfficiency::default(),
-            loaded.clone(),
+            base_bounded.clone(),
         )
         .expect("explicit dir kept");
         assert_eq!(
@@ -1157,17 +1196,13 @@ mod argument_tests {
             })
         );
 
-        let args = parse_args_with_saved(
+        let args = parse_args_with_base(
             arguments(&["--no-disk-spill"]),
             power::PowerEfficiency::default(),
-            loaded,
+            base_bounded,
         )
         .expect("override off");
         assert_eq!(args.options.spill, SpillPolicy::Off);
-        assert_eq!(
-            spill::load(Some(settings_dir.path())).expect("unchanged"),
-            saved
-        );
 
         // Last flag wins on the command line.
         let args = parse_args(arguments(&[
@@ -1182,11 +1217,11 @@ mod argument_tests {
             "--spill-dir",
             scratch_str,
         ]))
-        .expect("last wins on");
+        .expect("last wins auto");
         assert_eq!(
             args.options.spill,
-            SpillPolicy::Bounded(SpillBudget {
-                dir: Some(scratch_path.clone()),
+            SpillPolicy::Auto(SpillBudget {
+                dir: Some(scratch_path),
                 ..SpillBudget::default()
             })
         );

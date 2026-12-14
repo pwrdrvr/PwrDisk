@@ -75,8 +75,10 @@ pub struct ScanOptions {
     /// Directory admission for this scan; other scans have their own budget.
     #[serde(default)]
     pub threads: ScanThreads,
-    /// Optional bounded-write ephemeral disk spilling for cold tree buffers.
-    /// Off by default; never required and falls back to RAM on a full disk.
+    /// Ephemeral bounded-write disk spilling for cold tree buffers.
+    /// Enabled automatically by default: writes zero bytes while the tree fits
+    /// comfortably in RAM, activates under OS memory pressure or high RAM
+    /// watermark, and falls back transparently to RAM on a full disk.
     #[serde(default)]
     pub spill: SpillPolicy,
 }
@@ -114,7 +116,7 @@ impl Default for ScanOptions {
             dedup_hardlinks: true,
             metric: Metric::Bytes,
             threads: ScanThreads::default(),
-            spill: SpillPolicy::Off,
+            spill: SpillPolicy::default(),
         }
     }
 }
@@ -1489,8 +1491,9 @@ fn scan_on_pool(
                 root: Mutex::new(None),
             };
             walk_tree(root, context, pool, &sink)?;
-            // Free the APFS clone sample cache before `Tree::finish` runs
-            // `relayout`, `aggregate_deduped`, and `sharing::refresh`.
+            // Free walk-only sets before `Tree::finish` runs `relayout`,
+            // `aggregate_deduped`, and `sharing::refresh`.
+            *lock(&context.visited_dirs) = FxHashSet::default();
             #[cfg(target_os = "macos")]
             context.clone_cache.clear();
             let node = lock(&sink.root).take();
@@ -2971,6 +2974,11 @@ fn finish_tree(
                 context.options.metric,
                 &context.accounted,
             );
+            // Release hardlink dedup hash tables before classification and
+            // Stage 2 sealing when not shared with a multi-root `Session`.
+            if Arc::strong_count(&context.accounted) == 1 {
+                context.accounted.clear();
+            }
         } else {
             aggregate(&mut tree, context.options.metric);
         }

@@ -32,6 +32,10 @@ fn main() -> std::io::Result<()> {
         args.remove(at);
         options.apfs_clone_metadata = false;
     }
+    if let Some(at) = args.iter().position(|arg| arg == "--no-spill") {
+        args.remove(at);
+        options.spill = SpillPolicy::Off;
+    }
     if let Some(at) = args.iter().position(|arg| arg == "--spill") {
         args.remove(at);
         options.spill = SpillPolicy::Bounded(SpillBudget::default());

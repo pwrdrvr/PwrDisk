@@ -19,7 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -36,6 +36,7 @@ use super::records::{Linked, PartialClone, Records, SharedClone};
 use super::sharings::{
     COMPACT as SHARING_COMPACT, CompactSharing, FULL as SHARING_FULL,
     SIMPLE as SHARING_SIMPLE, SharingRef, SharingTable, SimpleSharing,
+    SparseSharingEntry,
 };
 use super::spill::{
     Buf, ByteChunk, CONTAINER_FLAG_PERSISTENT, CONTAINER_VERSION, ChunkBytes,
@@ -472,6 +473,7 @@ pub fn load_snapshot(path: &Path) -> io::Result<LoadedSnapshot> {
         root_kind: trailer.root_kind,
         root_inode: trailer.root_inode,
         spill: SpillState::default(),
+        lazy_leaf_cache: Mutex::new(None),
     };
 
     validate_store(&store)?;
@@ -1033,7 +1035,7 @@ fn encode_trailer(store: &Store) -> io::Result<Vec<u8>> {
     for link in store.allocations.links() {
         push_u64(&mut out, link.bytes);
         push_u32(&mut out, link.links);
-        out.push(u8::from(link.followed));
+        out.push(u8::from(link.followed()));
     }
     push_len(&mut out, store.allocations.full().len())?;
     for alloc in store.allocations.full() {
@@ -1067,15 +1069,15 @@ fn encode_trailer(store: &Store) -> io::Result<Vec<u8>> {
         DirSharings::Sparse(entries) => {
             out.push(1);
             push_len(&mut out, entries.len())?;
-            for &(dir_idx, r) in entries {
-                push_u32(&mut out, dir_idx);
-                push_u32(&mut out, r.raw());
+            for entry in entries.as_slice() {
+                push_u32(&mut out, entry.dir_idx);
+                push_u32(&mut out, entry.sharing.raw());
             }
         }
         DirSharings::Dense(refs) => {
             out.push(2);
             push_len(&mut out, refs.len())?;
-            for &r in refs {
+            for &r in refs.as_slice() {
                 push_u32(&mut out, r.raw());
             }
         }
@@ -1401,11 +1403,11 @@ fn decode_trailer(bytes: &[u8]) -> io::Result<DecodedTrailer> {
     let link_count = cur.read_count(13)?;
     let mut links = Vec::with_capacity(link_count);
     for _ in 0..link_count {
-        links.push(Linked {
-            bytes: cur.read_u64()?,
-            links: cur.read_u32()?,
-            followed: cur.read_bool()?,
-        });
+        links.push(Linked::new(
+            cur.read_u64()?,
+            cur.read_u32()?,
+            cur.read_bool()?,
+        ));
     }
     let full_alloc_count = cur.read_count(19)?;
     let mut full_allocs = Vec::with_capacity(full_alloc_count);
@@ -1474,9 +1476,12 @@ fn decode_trailer(bytes: &[u8]) -> io::Result<DecodedTrailer> {
             for _ in 0..count {
                 let dir_idx = cur.read_u32()?;
                 let r = SharingRef::from_raw(cur.read_u32()?);
-                entries.push((dir_idx, r));
+                entries.push(SparseSharingEntry {
+                    dir_idx,
+                    sharing: r,
+                });
             }
-            DirSharings::Sparse(entries)
+            DirSharings::Sparse(Buf::from(entries))
         }
         2 => {
             let count = cur.read_count(4)?;
@@ -1484,7 +1489,7 @@ fn decode_trailer(bytes: &[u8]) -> io::Result<DecodedTrailer> {
             for _ in 0..count {
                 refs.push(SharingRef::from_raw(cur.read_u32()?));
             }
-            DirSharings::Dense(refs)
+            DirSharings::Dense(Buf::from(refs))
         }
         _ => {
             return Err(io::Error::new(
@@ -1744,19 +1749,20 @@ fn validate_store(store: &Store) -> io::Result<()> {
         DirSharings::Empty => {}
         DirSharings::Sparse(entries) => {
             let mut prev: Option<u32> = None;
-            for &(dir_idx, r) in entries {
-                if (dir_idx as usize) >= dir_count {
+            for entry in entries.as_slice() {
+                if (entry.dir_idx as usize) >= dir_count {
                     return Err(invalid(
                         "sparse dir_sharings index out of bounds",
                     ));
                 }
-                if prev.is_some_and(|p| dir_idx <= p) {
+                if prev.is_some_and(|p| entry.dir_idx <= p) {
                     return Err(invalid(
                         "sparse dir_sharings not strictly sorted",
                     ));
                 }
-                prev = Some(dir_idx);
-                validate_sharing_ref(r, &store.sharings).map_err(invalid)?;
+                prev = Some(entry.dir_idx);
+                validate_sharing_ref(entry.sharing, &store.sharings)
+                    .map_err(invalid)?;
             }
         }
         DirSharings::Dense(refs) => {
@@ -1765,7 +1771,8 @@ fn validate_store(store: &Store) -> io::Result<()> {
                     "dense dir_sharings exceeds directory count",
                 ));
             }
-            refs.par_iter()
+            refs.as_slice()
+                .par_iter()
                 .try_for_each(|&r| validate_sharing_ref(r, &store.sharings))
                 .map_err(invalid)?;
         }

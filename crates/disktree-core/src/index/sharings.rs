@@ -8,6 +8,7 @@
 //! wider falls back to the full 72-byte struct, so every field is lossless.
 
 use super::compact::CompactBytes;
+use super::spill::{Buf, SpillPod, write_zero_pad_pod};
 use crate::sharing::{Estimate, Sharing};
 
 /// Two-bit tier tag packed into the top bits of a [`SharingRef`].
@@ -20,6 +21,45 @@ pub(super) const FULL: u32 = 3;
 /// Reference to one entry in [`SharingTable`], or `NONE` (0).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct SharingRef(u32);
+
+const _: () = assert!(size_of::<SharingRef>() == 4);
+
+// SAFETY: `SharingRef` wraps a single `u32` (4 bytes, zero padding).
+#[allow(unsafe_code, reason = "SharingRef is 4 bytes with zero padding")]
+unsafe impl SpillPod for SharingRef {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
+
+/// One `(dir_idx, SharingRef)` entry in a sparse directory sharing index.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(C)]
+pub(super) struct SparseSharingEntry {
+    pub(super) dir_idx: u32,
+    pub(super) sharing: SharingRef,
+}
+
+const _: () = assert!(size_of::<SparseSharingEntry>() == 8);
+
+// SAFETY: `SparseSharingEntry` is `(u32, SharingRef)` = 8 bytes with zero padding.
+#[allow(
+    unsafe_code,
+    reason = "SparseSharingEntry is 8 bytes with zero padding"
+)]
+unsafe impl SpillPod for SparseSharingEntry {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
 
 impl SharingRef {
     pub(super) const NONE: Self = Self(0);
@@ -61,6 +101,20 @@ pub(super) struct SimpleSharing {
     pub(super) bytes: CompactBytes,
 }
 
+const _: () = assert!(size_of::<SimpleSharing>() == 8);
+
+// SAFETY: `SimpleSharing` is two `u32`-layout fields (8 bytes, zero padding).
+#[allow(unsafe_code, reason = "SimpleSharing is 8 bytes with zero padding")]
+unsafe impl SpillPod for SimpleSharing {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
+}
+
 /// General sharing record whose counters fit in 32 bits and byte totals fit
 /// inline in [`CompactBytes`] (up to 4 TiB for 4 KiB-aligned sizes).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +128,20 @@ pub(super) struct CompactSharing {
     /// Bits 0..3: `groups_truncated | (has_estimate << 1) | (partial << 2)`.
     /// Bits 3..32: `unknown_files` (up to 536M).
     pub(super) flags_and_unknown: u32,
+}
+
+const _: () = assert!(size_of::<CompactSharing>() == 28);
+
+// SAFETY: `CompactSharing` is seven `u32`-layout fields (28 bytes, zero padding).
+#[allow(unsafe_code, reason = "CompactSharing is 28 bytes with zero padding")]
+unsafe impl SpillPod for CompactSharing {
+    fn write_all_initialized(
+        slice: &[Self],
+        file: &mut std::fs::File,
+    ) -> std::io::Result<()> {
+        // SAFETY: size assertion above guarantees zero padding.
+        unsafe { write_zero_pad_pod(slice, file) }
+    }
 }
 
 const FLAG_TRUNCATED: u32 = 1 << 0;
@@ -193,8 +261,8 @@ impl Packed {
 /// Tiered side tables holding non-`ALL_SHARED` directory [`Sharing`] figures.
 #[derive(Default)]
 pub(super) struct SharingTable {
-    simple: Vec<SimpleSharing>,
-    compact: Vec<CompactSharing>,
+    simple: Buf<SimpleSharing>,
+    compact: Buf<CompactSharing>,
     full: Vec<Sharing>,
 }
 
@@ -203,8 +271,8 @@ impl Clone for SharingTable {
         let ((simple, compact), full) = rayon::join(
             || {
                 rayon::join(
-                    || super::copied(&self.simple),
-                    || super::copied(&self.compact),
+                    || self.simple.par_clone(),
+                    || self.compact.par_clone(),
                 )
             },
             || super::copied(&self.full),
@@ -253,11 +321,11 @@ impl SharingTable {
         let packed = Packed::of(sharing, dir_bytes);
         match (existing.tag(), packed) {
             (SIMPLE, Packed::Simple(rec)) => {
-                self.simple[existing.index()] = rec;
+                self.simple.make_mut_slice()[existing.index()] = rec;
                 existing
             }
             (COMPACT, Packed::Compact(rec)) => {
-                self.compact[existing.index()] = rec;
+                self.compact.make_mut_slice()[existing.index()] = rec;
                 existing
             }
             (FULL, Packed::Full(rec)) => {
@@ -346,27 +414,37 @@ impl SharingTable {
         &self.full
     }
 
-    pub(super) const fn from_parts(
+    pub(super) fn from_parts(
         simple: Vec<SimpleSharing>,
         compact: Vec<CompactSharing>,
         full: Vec<Sharing>,
     ) -> Self {
         Self {
-            simple,
-            compact,
+            simple: Buf::from(simple),
+            compact: Buf::from(compact),
             full,
         }
     }
 
-    pub(super) const fn len(&self) -> usize {
+    pub(super) const fn stage2_parts_mut(
+        &mut self,
+    ) -> (&mut Buf<SimpleSharing>, &mut Buf<CompactSharing>) {
+        (&mut self.simple, &mut self.compact)
+    }
+
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        self.simple.spilled_bytes() + self.compact.spilled_bytes()
+    }
+
+    pub(super) fn len(&self) -> usize {
         self.simple.len() + self.compact.len() + self.full.len()
     }
 
-    pub(super) const fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
-    pub(super) const fn bytes(&self) -> (usize, usize) {
+    pub(super) fn bytes(&self) -> (usize, usize) {
         (
             self.simple.len() * size_of::<SimpleSharing>()
                 + self.compact.len() * size_of::<CompactSharing>()

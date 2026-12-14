@@ -80,7 +80,8 @@ pub struct Session {
     pub elapsed: Option<Duration>,
     /// "Balanced (8 workers)".
     pub power: String,
-    /// Privacy-safe disk spill summary ("Off", "Bounded (…)", never a path).
+    /// Privacy-safe disk spill summary ("Off", "Auto (…)", "Bounded (…)",
+    /// never a path).
     pub disk_spill: String,
     pub theme: String,
     pub follows_system: bool,
