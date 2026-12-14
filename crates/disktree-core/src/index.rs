@@ -1744,8 +1744,7 @@ impl<'t> Children<'t> {
                 if let Some(order) = self.cached_leaf_order(metric) {
                     if self.dir_len > 0 && page.len() > 1 {
                         let depth_probes =
-                            (u32::BITS - self.dir_len.leading_zeros()).max(1)
-                                as usize;
+                            self.dir_len.bit_width().max(1) as usize;
                         let estimated_decodes = page
                             .len()
                             .saturating_mul(depth_probes)
