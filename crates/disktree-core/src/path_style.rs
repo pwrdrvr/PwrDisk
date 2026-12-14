@@ -81,7 +81,13 @@ impl PathStyle {
         match self {
             Self::Native => path.push(name),
             Self::Posix => {
-                let mut joined = path.to_string_lossy().into_owned();
+                // Reuse the `PathBuf`/`OsString` heap buffer in place so
+                // repeated pushes along a deep path amortize in O(d) bytes
+                // instead of reallocating and copying the prefix on every step.
+                let mut joined = std::mem::take(path)
+                    .into_os_string()
+                    .into_string()
+                    .unwrap_or_else(|os| os.to_string_lossy().into_owned());
                 if !joined.is_empty() && !joined.ends_with('/') {
                     joined.push('/');
                 }
@@ -302,5 +308,48 @@ mod tests {
         assert!(native.is_below(&joined, &base));
         assert!(!native.is_below(&base, &base));
         assert_eq!(native.separator(), std::path::MAIN_SEPARATOR);
+    }
+
+    /// Scaling audit: pushing `d` segments onto a POSIX path must amortize
+    /// in-place in O(d) copied bytes rather than copying the growing prefix on
+    /// every push (`Θ(d²)`).
+    #[test]
+    fn posix_push_scales_linearly_with_depth() {
+        let posix = PathStyle::Posix;
+        for depth in [64usize, 128, 256] {
+            let mut path = PathBuf::from("/");
+            let mut expected = String::new();
+            let mut prev_ptr = path.as_os_str().as_encoded_bytes().as_ptr();
+            let mut prev_cap = path.capacity();
+            let mut reallocs = 0usize;
+            let mut bytes_copied = 0usize;
+            for i in 0..depth {
+                let seg = format!("dir{i:03}");
+                let prev_len = path.as_os_str().as_encoded_bytes().len();
+                posix.push(&mut path, &seg);
+                expected.push('/');
+                expected.push_str(&seg);
+                let ptr = path.as_os_str().as_encoded_bytes().as_ptr();
+                let cap = path.capacity();
+                if ptr != prev_ptr || cap != prev_cap {
+                    reallocs += 1;
+                    bytes_copied += prev_len;
+                    prev_ptr = ptr;
+                    prev_cap = cap;
+                }
+            }
+            assert_eq!(path.to_str(), Some(expected.as_str()));
+            let final_len = expected.len();
+            assert!(
+                reallocs <= 32,
+                "depth={depth}: expected logarithmic reallocs, got {reallocs}"
+            );
+            assert!(
+                bytes_copied <= final_len * 4,
+                "depth={depth}: expected O(d) copied bytes (<= {}), got \
+                 {bytes_copied} across {reallocs} reallocs",
+                final_len * 4
+            );
+        }
     }
 }

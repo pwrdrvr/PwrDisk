@@ -3384,6 +3384,7 @@ fn toggle_legend_menu(
     if this.legend_menu_open {
         close_legend_menu(this, true, window, cx);
     } else {
+        this.path_open = false;
         this.legend_menu_open = true;
         window.focus(&this.legend_menu_first_focus, cx);
         cx.notify();
@@ -4863,6 +4864,7 @@ fn over_limit_mark(
                         // A menu takes the keys while it is open, as the
                         // system's do: Enter on Mark anyway, Tab between
                         // its two buttons, Escape back to the chevron.
+                        this.path_open = false;
                         this.mark_menu = Some(path.clone());
                         window.focus(&this.mark_anyway_focus, cx);
                         cx.notify();
@@ -7303,6 +7305,9 @@ fn export_menu(app: &Disktree, cx: &Context<'_, Disktree>) -> impl IntoElement {
                 }))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.export_menu_open = !this.export_menu_was_open;
+                    if this.export_menu_open {
+                        this.path_open = false;
+                    }
                     // The keys stay the window's: the button is disabled
                     // once nothing is marked, and a disabled button that
                     // kept focus would swallow every key after it.

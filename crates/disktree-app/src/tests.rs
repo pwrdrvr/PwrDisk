@@ -18774,3 +18774,331 @@ fn path_input_enter_success_blur_menu_actions_and_snapshot_paths(
     }));
     assert_eq!(read(&view, cx, Disktree::current_path), gone_root);
 }
+
+#[gpui_kit::test]
+fn path_bar_overlay_and_navigation_exclusivity_model(cx: &mut TestAppContext) {
+    type AppAction = fn(&mut Disktree, &mut gpui_kit::Context<'_, Disktree>);
+
+    cx.update(init);
+    let dir = fixture();
+    let root = dunce::canonicalize(dir.path()).expect("root");
+    let (view, cx) = view_over(&root, cx);
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+
+    let assert_path_invariants =
+        |view: &Entity<Disktree>, cx: &mut VisualTestContext, step: &str| {
+            read(view, cx, |app| {
+                if app.path_open {
+                    assert!(
+                        app.can_start_over(),
+                        "{step}: path_open requires can_start_over"
+                    );
+                    assert!(
+                        !app.awaiting_root,
+                        "{step}: path_open requires !awaiting_root"
+                    );
+                    assert!(
+                        !app.app_menu_open,
+                        "{step}: path_open cannot coexist with app_menu_open"
+                    );
+                    assert!(
+                        !app.find_open,
+                        "{step}: path_open cannot coexist with find_open"
+                    );
+                    assert!(
+                        app.crumb_menu.is_none(),
+                        "{step}: path_open cannot coexist with crumb_menu"
+                    );
+                    assert!(
+                        app.power_menu.is_none(),
+                        "{step}: path_open cannot coexist with power_menu"
+                    );
+                    assert!(
+                        app.sizes_menu.is_none(),
+                        "{step}: path_open cannot coexist with sizes_menu"
+                    );
+                    assert!(
+                        app.more_menu.is_none(),
+                        "{step}: path_open cannot coexist with more_menu"
+                    );
+                    assert!(
+                        app.mark_menu.is_none(),
+                        "{step}: path_open cannot coexist with mark_menu"
+                    );
+                    assert!(
+                        !app.legend_menu_open,
+                        "{step}: path_open cannot coexist with legend_menu_open"
+                    );
+                    assert!(
+                        !app.export_menu_open,
+                        "{step}: path_open cannot coexist with export_menu_open"
+                    );
+                }
+            });
+        };
+
+    // 1. Export menu open blocks Cmd+L / Ctrl+L.
+    update(&view, cx, |app, cx| {
+        app.export_menu_open = true;
+        cx.notify();
+    });
+    draw(cx);
+    press(cx, "ctrl-l");
+    draw(cx);
+    assert!(
+        !read(&view, cx, |app| app.path_open),
+        "Cmd+L / Ctrl+L must not open path bar while export menu is open"
+    );
+    assert_path_invariants(&view, cx, "after export_menu_open + ctrl-l");
+    update(&view, cx, |app, cx| {
+        app.export_menu_open = false;
+        cx.notify();
+    });
+
+    // 2. App menu open blocks open_path_bar even if called directly.
+    update(&view, cx, Disktree::toggle_app_menu);
+    draw(cx);
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| app.open_path_bar(window, cx));
+    });
+    draw(cx);
+    assert!(
+        !read(&view, cx, |app| app.path_open),
+        "open_path_bar must not open while app_menu_open is true"
+    );
+    assert_path_invariants(&view, cx, "after app_menu_open + open_path_bar");
+    update(&view, cx, Disktree::toggle_app_menu);
+    draw(cx);
+
+    // 3. A pending focus_request(Root) must not immediately blur and close a
+    // freshly opened path bar on the next render.
+    cx.update(|window, cx| {
+        view.update(cx, |app, cx| {
+            app.focus_request = Some(crate::state::FocusTarget::Root);
+            app.open_path_bar(window, cx);
+        });
+    });
+    draw(cx);
+    draw(cx);
+    assert!(
+        read(&view, cx, |app| app.path_open),
+        "pending focus_request must not close freshly opened path bar"
+    );
+    assert_path_invariants(&view, cx, "after pending focus_request");
+
+    // 4. Opening Help (or Volumes) while path_open is true must close path_open
+    // and NOT capture path_input as overlay_return (which would focus an
+    // unmounted input when the dialog closes).
+    let path_input_handle =
+        read(&view, cx, |app| app.path_input.clone().expect("path_input"));
+    update(&view, cx, Disktree::open_help);
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.path_open));
+    assert_path_invariants(&view, cx, "after open_help");
+    update(&view, cx, Disktree::close_help);
+    draw(cx);
+    cx.update(|window, cx| {
+        let input_focus =
+            gpui_kit::Focusable::focus_handle(path_input_handle.read(cx), cx);
+        assert!(
+            !input_focus.is_focused(window),
+            "closing Help must not restore focus to unmounted path_input"
+        );
+        let root_focus = view.read(cx).focus.clone();
+        assert!(
+            root_focus.is_focused(window),
+            "closing Help returns focus to main explore root"
+        );
+    });
+
+    // 5. Toolbar menus and view switches close an open path bar.
+    let menu_actions: [(&str, AppAction); 4] = [
+        ("toggle_power_menu", Disktree::toggle_power_menu),
+        ("toggle_sizes_menu", Disktree::toggle_sizes_menu),
+        ("toggle_more_menu", Disktree::toggle_more_menu),
+        ("show_file_list", |app, cx| app.show_file_list(true, cx)),
+    ];
+    for (label, action) in menu_actions {
+        press(cx, "ctrl-l");
+        draw(cx);
+        assert!(read(&view, cx, |app| app.path_open), "{label}: open");
+        update(&view, cx, action);
+        assert_path_invariants(&view, cx, label);
+        assert!(
+            !read(&view, cx, |app| app.path_open),
+            "{label} must close path_open"
+        );
+        draw(cx);
+        // Reset menus / view back to clean treemap.
+        update(&view, cx, |app, cx| {
+            app.power_menu = None;
+            app.sizes_menu = None;
+            app.more_menu = None;
+            app.show_file_list(false, cx);
+        });
+        draw(cx);
+    }
+
+    // 6. Direct navigation via descend / ascend closes a stale path bar.
+    let sub_crumbs = read(&view, cx, |app| {
+        app.crumbs_for_path(&root.join("junk"))
+            .expect("junk crumbs")
+    });
+    press(cx, "ctrl-l");
+    draw(cx);
+    assert!(read(&view, cx, |app| app.path_open));
+    update(&view, cx, |app, cx| {
+        app.open_toward(&sub_crumbs, cx);
+    });
+    assert_path_invariants(&view, cx, "after open_toward/enter");
+    assert!(
+        !read(&view, cx, |app| app.path_open),
+        "entering a directory must close path_open"
+    );
+    draw(cx);
+
+    press(cx, "ctrl-l");
+    draw(cx);
+    assert!(read(&view, cx, |app| app.path_open));
+    update(&view, cx, Disktree::ascend);
+    assert_path_invariants(&view, cx, "after ascend");
+    assert!(
+        !read(&view, cx, |app| app.path_open),
+        "ascending must close path_open"
+    );
+}
+
+#[cfg(unix)]
+#[gpui_kit::test]
+fn snapshot_go_to_path_symlink_lexical_and_scaling_oracle(
+    cx: &mut TestAppContext,
+) {
+    use disktree_core::tree::{Facts, Metric, NodeKind, Tree};
+
+    cx.update(init);
+    // Real filesystem oracle: snapshot recorded under a symlink spelling
+    // (`link_root -> real_root`) while the directory still exists on disk AND
+    // one previously-scanned subdirectory is later replaced by a regular file.
+    let work = tempfile::TempDir::new().expect("work");
+    let real_root = work.path().join("real_root");
+    std::fs::create_dir_all(real_root.join("sub").join("deep")).expect("sub");
+    std::fs::write(real_root.join("sub").join("deep").join("a.bin"), [1u8; 64])
+        .expect("a.bin");
+    std::fs::create_dir_all(real_root.join("was_dir")).expect("was_dir");
+    std::fs::write(real_root.join("was_dir").join("b.bin"), [2u8; 32])
+        .expect("b.bin");
+
+    let link_root = work.path().join("link_root");
+    std::os::unix::fs::symlink(&real_root, &link_root).expect("symlink");
+
+    let snap_tree = scan(&real_root, options()).expect("scan real_root");
+    let snap_file = work.path().join("symlink.pwrdisk");
+    let meta = disktree_core::snapshot::SnapshotMeta {
+        root: link_root.clone(),
+        path_style: PathStyle::Native,
+        options: disktree_core::snapshot::SnapshotOptions::from(&options()),
+        scanned_at: crate::state::now_seconds(),
+        scan_elapsed_ms: Some(5),
+        unreadable: 0,
+    };
+    disktree_core::snapshot::save_snapshot(&snap_tree, &meta, &snap_file, None)
+        .expect("save snapshot");
+
+    // Mutate local disk after snapshot: replace `was_dir` directory with a file.
+    std::fs::remove_dir_all(real_root.join("was_dir")).expect("rm was_dir");
+    std::fs::write(real_root.join("was_dir"), [9u8; 16]).expect("file was_dir");
+
+    let base_dir = fixture();
+    let base_root = dunce::canonicalize(base_dir.path()).expect("base_root");
+    let (view, cx) = view_over(&base_root, cx);
+    let loaded =
+        disktree_core::snapshot::load_snapshot(&snap_file).expect("load");
+    assert!(update(&view, cx, |app, cx| {
+        app.install_loaded_snapshot(loaded, snap_file.clone(), false, cx)
+    }));
+
+    // 1. Navigating to `link_root/sub` must stay in the snapshot, NOT
+    // canonicalize to `real_root/sub` and clobber the snapshot with a live scan.
+    let sub_via_link = link_root.join("sub");
+    assert!(update(&view, cx, |app, cx| {
+        app.go_to_path(&sub_via_link.display().to_string(), cx)
+    }));
+    read(&view, cx, |app| {
+        assert!(
+            app.snapshot_origin.is_some(),
+            "navigating inside a symlink-rooted snapshot must keep the snapshot"
+        );
+        assert!(app.scan.is_none(), "must not start a live scan");
+        assert_eq!(app.current_path(), sub_via_link);
+    });
+
+    // 2. Lexical `..` inside the snapshot resolves without touching local disk.
+    let dotdot = format!("{}/deep/..", sub_via_link.display());
+    assert!(update(&view, cx, |app, cx| app.go_to_path(&dotdot, cx)));
+    read(&view, cx, |app| {
+        assert!(app.snapshot_origin.is_some());
+        assert_eq!(app.current_path(), sub_via_link);
+    });
+
+    // 3. A directory in the snapshot that was later replaced by a file on local
+    // disk must still navigate into the snapshot directory, not its parent.
+    let was_dir_via_link = link_root.join("was_dir");
+    assert!(update(&view, cx, |app, cx| {
+        app.go_to_path(&was_dir_via_link.display().to_string(), cx)
+    }));
+    read(&view, cx, |app| {
+        assert!(app.snapshot_origin.is_some());
+        assert_eq!(app.current_path(), was_dir_via_link);
+    });
+
+    // 4. Scaling audit: snapshot `go_to_path` resolves in a single tree pass
+    // (<= fanout steps per level, NOT 2x redundant lookup) across n, 2n, 4n.
+    for fanout in [16usize, 32, 64] {
+        let mut tree = Tree::build(|b| {
+            let mut kids = Vec::with_capacity(fanout);
+            for i in 0..fanout {
+                let leaf = b.leaf(
+                    &format!("f{i}.bin"),
+                    Facts::entry(NodeKind::File, (fanout - i) as u64 * 10),
+                    None,
+                );
+                kids.push(b.directory(
+                    &format!("d{i:03}"),
+                    Facts::directory(),
+                    None,
+                    vec![leaf],
+                ));
+            }
+            b.directory("root", Facts::directory(), None, kids)
+        });
+        disktree_core::tree::aggregate(&mut tree, Metric::Bytes);
+        let gone_root = PathBuf::from(format!("/nonexistent-snap-{fanout}"));
+        let sf = work.path().join(format!("fanout-{fanout}.pwrdisk"));
+        let smeta = disktree_core::snapshot::SnapshotMeta {
+            root: gone_root.clone(),
+            path_style: PathStyle::Native,
+            options: disktree_core::snapshot::SnapshotOptions::from(&options()),
+            scanned_at: crate::state::now_seconds(),
+            scan_elapsed_ms: Some(1),
+            unreadable: 0,
+        };
+        disktree_core::snapshot::save_snapshot(&tree, &smeta, &sf, None)
+            .expect("save fanout snapshot");
+        let loaded = disktree_core::snapshot::load_snapshot(&sf).expect("load");
+        assert!(update(&view, cx, |app, cx| {
+            app.install_loaded_snapshot(loaded, sf.clone(), false, cx)
+        }));
+        let last_dir = gone_root.join(format!("d{:03}", fanout - 1));
+        crate::marks::work::reset();
+        assert!(update(&view, cx, |app, cx| {
+            app.go_to_path(&last_dir.display().to_string(), cx)
+        }));
+        let steps = crate::marks::work::RESOLUTION.get();
+        assert!(
+            steps <= fanout,
+            "fanout={fanout}: expected single-pass lookup (<= {fanout} steps), \
+             got {steps}"
+        );
+    }
+}
