@@ -7729,11 +7729,14 @@ fn review_hints(
         .border_color(theme.divider())
         .children(local.then(|| key_hint("enter", commit, "enter", cx)))
         .children(
-            local.then(|| {
-                key_hint("shift enter", "& rescan", "shift+enter", cx)
-            }),
+            (local && app.removal_mode != RemovalMode::OwnerCleanup).then(
+                || key_hint("shift enter", "& rescan", "shift+enter", cx),
+            ),
         )
-        .children(local.then(|| key_hint("m", "trash", "m", cx)))
+        .children(
+            (local && app.trash_backend.is_available())
+                .then(|| key_hint("m", "trash", "m", cx)),
+        )
         .children(local.then(|| key_hint("p", "permanent", "p", cx)))
         .child(key_hint("!", "unmark all", "!", cx))
         .child(key_hint("u", "undo", "u", cx))

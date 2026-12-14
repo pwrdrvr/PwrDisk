@@ -1927,10 +1927,18 @@ impl Disktree {
         }
         let style = self.path_style();
         style.parent(&self.root_path).is_none()
-            || self
-                .disk_root
-                .as_deref()
-                .is_some_and(|disk| style.same(disk, &self.root_path))
+            || self.disk_root.as_deref().is_some_and(|disk| {
+                !disk.as_os_str().is_empty()
+                    && (style.same(disk, &self.root_path)
+                        || (style.is_absolute(disk)
+                            == style.is_absolute(&self.root_path)
+                            && style
+                                .relative(disk, &self.root_path)
+                                .is_some_and(|rest| rest.is_empty())
+                            && style
+                                .relative(&self.root_path, disk)
+                                .is_some_and(|rest| rest.is_empty())))
+            })
     }
 
     /// Recompute "worth a look" from the tree on screen.
@@ -1967,76 +1975,97 @@ impl Disktree {
         };
         let candidates = look(weighing, INSIGHT_MORE);
         // `worth_a_look` runs the same walk and stable sort regardless of
-        // `cap` and only truncates at the end, so taking `INSIGHT_LIMIT` here
-        // gives the exact collapsed list and reuses the walk for
-        // `agent_insights` under allocated weights.
-        let collapsed = self.forget_removed_insights(
-            candidates.iter().take(INSIGHT_LIMIT).cloned().collect(),
-        );
-        let expanded = self.forget_removed_insights(candidates);
+        // `cap` and only truncates at the end, so a single discount pass
+        // produces both the collapsed top `INSIGHT_LIMIT` and the expanded
+        // list, and reuses the walk for `agent_insights` under allocated
+        // weights.
+        let (collapsed, expanded, agent_insights) = {
+            let mut resolver = (!self.removed.is_empty())
+                .then_some(self.tree.as_deref())
+                .flatten()
+                .map(|tree| {
+                    crate::marks::Resolver::new(
+                        &self.root_path,
+                        tree.root(),
+                        self.path_style(),
+                    )
+                });
+            let (collapsed, expanded) =
+                self.discount_insights(candidates, resolver.as_mut());
+            let agent = if self.private_weights() {
+                self.discount_insights(
+                    look(Weighing::Allocated, INSIGHT_LIMIT),
+                    resolver.as_mut(),
+                )
+                .1
+            } else {
+                collapsed.clone()
+            };
+            (collapsed, expanded, agent)
+        };
         self.insights_has_more = expanded.len() > collapsed.len();
         self.insights = if self.insights_all {
             expanded
         } else {
-            collapsed.clone()
-        };
-        self.agent_insights = if self.private_weights() {
-            self.forget_removed_insights(look(
-                Weighing::Allocated,
-                INSIGHT_LIMIT,
-            ))
-        } else {
             collapsed
         };
-    }
-
-    /// What the entries removed strictly below `path` held alone, as the
-    /// scan measured them: the private counterpart of
-    /// [`crate::marks::Marks::below`], which sums their allocation.
-    fn removed_private_below(&self, path: &Path) -> u64 {
-        let style = self.path_style();
-        self.removed
-            .items()
-            .iter()
-            .filter(|item| {
-                item.path != path && style.is_below(&item.path, path)
-            })
-            .filter_map(|item| self.crumbs_for_path(&item.path))
-            .filter_map(|crumbs| self.node_at(&crumbs))
-            .map(disktree_core::tree::Node::private_bytes)
-            .sum()
+        self.agent_insights = agent_insights;
     }
 
     /// Drop suggestions a removal since the scan already took, and take
-    /// what went out of those it took part of.
-    fn forget_removed_insights(
+    /// what went out of those it took part of, in one pass that splits the
+    /// surviving `INSIGHT_LIMIT` prefix from the full expanded list.
+    fn discount_insights(
         &self,
-        mut insights: Vec<Candidate>,
-    ) -> Vec<Candidate> {
+        candidates: Vec<Candidate>,
+        resolver: Option<&mut crate::marks::Resolver<'_>>,
+    ) -> (Vec<Candidate>, Vec<Candidate>) {
         if self.removed.is_empty() {
-            return insights;
+            let collapsed =
+                candidates.iter().take(INSIGHT_LIMIT).cloned().collect();
+            return (collapsed, candidates);
         }
+        let Some(resolver) = resolver else {
+            return (Vec::new(), Vec::new());
+        };
         let style = self.path_style();
-        insights.retain_mut(|candidate| {
+        let mut collapsed = Vec::new();
+        let mut expanded = Vec::with_capacity(candidates.len());
+        for (index, mut candidate) in candidates.into_iter().enumerate() {
             let Some(path) = self.path_at(&candidate.crumbs) else {
-                return false;
+                continue;
             };
             if self.was_removed(&path) {
-                return false;
+                continue;
             }
-            candidate.bytes = candidate
-                .bytes
-                .saturating_sub(self.removed.below(&path, style));
+            let mut removed_bytes = 0_u64;
+            let mut removed_private = 0_u64;
+            for (removed_path, bytes) in
+                self.removed.below_entries(&path, style)
+            {
+                removed_bytes = removed_bytes.saturating_add(bytes);
+                if let Some((_, node)) = resolver.resolve(removed_path) {
+                    removed_private =
+                        removed_private.saturating_add(node.private_bytes());
+                }
+            }
+            candidate.bytes = candidate.bytes.saturating_sub(removed_bytes);
             // The removed entries are still in the scanned tree, with what
             // each held alone: that, not their allocation, leaves the
             // private part. Never more than what is left.
             candidate.private = candidate
                 .private
-                .saturating_sub(self.removed_private_below(&path))
+                .saturating_sub(removed_private)
                 .min(candidate.bytes);
-            candidate.bytes > 0
-        });
-        insights
+            if candidate.bytes == 0 {
+                continue;
+            }
+            if index < INSIGHT_LIMIT {
+                collapsed.push(candidate.clone());
+            }
+            expanded.push(candidate);
+        }
+        (collapsed, expanded)
     }
 
     /// Whether `path` is the top of a checkout, going to the disk only
@@ -5850,9 +5879,16 @@ impl Disktree {
             return;
         }
         match self.screen {
+            // Clicking Filter toggles the inline filter input; clicking any
+            // other Explore hint closes it so subsequent keys are not trapped.
+            Screen::Explore if key == "/" => {
+                self.find_open = !self.find_open;
+                cx.notify();
+            }
             // The hint names both keys and a click can only be one: it
             // draws one level more, and past the deepest starts over.
             Screen::Explore if key == "[ ]" => {
+                self.find_open = false;
                 let step = if self.layout_options.max_depth >= DEPTH_LIMIT {
                     1 - DEPTH_LIMIT.cast_signed()
                 } else {
@@ -5860,7 +5896,10 @@ impl Disktree {
                 };
                 self.adjust_depth(step, cx);
             }
-            Screen::Explore => self.on_explore_key(key, false, false, cx),
+            Screen::Explore => {
+                self.find_open = false;
+                self.on_explore_key(key, false, false, cx);
+            }
             Screen::Review if key == "shift+enter" => {
                 self.on_review_key("enter", true, cx);
             }
@@ -6045,7 +6084,7 @@ impl Disktree {
                 self.removal_mode = RemovalMode::Permanent;
                 cx.notify();
             }
-            "m" => {
+            "m" if self.trash_backend.is_available() => {
                 self.removal_mode = RemovalMode::Trash;
                 cx.notify();
             }

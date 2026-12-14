@@ -18707,3 +18707,255 @@ fn clicking_keybar_hints_runs_explore_and_linux_review_keys(
     click(cx, "key-back");
     assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
 }
+
+/// Scaling probe + correctness oracle: rebuilding/toggling Worth a look with
+/// removed entries inside a wide directory must scale linearly (`O(F + R)`),
+/// never quadratically (`O(R * F)`), and match the exact surviving byte totals.
+#[gpui_kit::test]
+fn rebuild_insights_scales_linearly_with_wide_removed_entries(
+    cx: &mut TestAppContext,
+) {
+    use crate::marks::work;
+    use disktree_core::tree::{Draft, Metric, NodeKind, Tree, aggregate};
+
+    const MIB: u64 = 1024 * 1024;
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+
+    let measure = |n: usize, view: &Entity<Disktree>, cx: &mut Window| {
+        let removed_count = n / 2;
+        let child_bytes = 2 * MIB;
+        let expected_remaining = (n - removed_count) as u64 * child_bytes;
+        let mut root = Draft::directory("fixture");
+        let mut wide = Draft::directory(".cache");
+        for i in 0..n {
+            let mut sub = Draft::directory(format!("item-{i:04}"));
+            sub.children.push(Draft::entry(
+                "blob.bin",
+                NodeKind::File,
+                child_bytes,
+            ));
+            wide.children.push(sub);
+        }
+        root.children.push(wide);
+        // Add 7 smaller sibling caches so `insights_has_more` is true (> 6).
+        for j in 0..7 {
+            let mut proj = Draft::directory(format!("proj-{j:02}"));
+            let mut nm = Draft::directory("node_modules");
+            nm.children.push(Draft::entry(
+                "pkg.bin",
+                NodeKind::File,
+                (70 + j as u64) * MIB,
+            ));
+            proj.children.push(nm);
+            root.children.push(proj);
+        }
+        let mut tree = Tree::from(root);
+        aggregate(&mut tree, Metric::Bytes);
+        disktree_core::classify::classify(&mut tree);
+
+        update(view, cx, |app, _| {
+            app.tree = Some(std::sync::Arc::new(tree));
+            app.crumbs.clear();
+            app.removed.clear();
+            app.insights_all = false;
+            let style = app.path_style();
+            let cache_path = app.root_path.join(".cache");
+            for i in 0..removed_count {
+                app.removed.toggle(
+                    disktree_core::removal::Target {
+                        path: cache_path.join(format!("item-{i:04}")),
+                        bytes: child_bytes,
+                        is_dir: true,
+                        hidden: false,
+                    },
+                    style,
+                );
+            }
+        });
+
+        // Warm the view's `removed.crumbs` cache before resetting counters so
+        // this probe isolates `toggle_insights` / `rebuild_insights` itself.
+        draw(cx);
+        work::reset();
+        update(view, cx, Disktree::toggle_insights);
+        let resolution = work::RESOLUTION.get();
+        let below_candidates = work::BELOW_CANDIDATES.get();
+        read(view, cx, |app| {
+            assert!(app.insights_all);
+            assert!(app.insights_has_more);
+            assert_eq!(app.insights.len(), 8);
+            let wide_candidate = app
+                .insights
+                .iter()
+                .find(|c| {
+                    app.path_at(&c.crumbs)
+                        .is_some_and(|p| p == app.root_path.join(".cache"))
+                })
+                .expect(".cache candidate survives");
+            assert_eq!(wide_candidate.bytes, expected_remaining);
+            assert_eq!(wide_candidate.private, expected_remaining);
+        });
+        (resolution, below_candidates)
+    };
+
+    let (r1, b1) = measure(100, &view, cx);
+    let (r2, b2) = measure(200, &view, cx);
+    let (r4, b4) = measure(400, &view, cx);
+    // Linear O(F + R) scaling: 4n stays <= 4x of n (pre-fix O(R * F) blew up
+    // 14.3x: 2,908 -> 10,808 -> 41,608) and single-pass `below_entries` visits
+    // each removed descendant once (~n/2 + constant per sibling candidate).
+    assert!(
+        r4 <= r1.saturating_mul(4).max(1),
+        "rebuild_insights RESOLUTION grew superlinearly: n=100 -> {r1}, n=200 -> {r2}, n=400 -> {r4} (below_candidates: {b1}, {b2}, {b4})"
+    );
+    assert!(
+        r4 <= 400 * 3,
+        "rebuild_insights RESOLUTION exceeded linear O(F + R) budget at n=400: {r4}"
+    );
+    assert!(
+        b4 <= b1.saturating_mul(4).max(1) && b4 <= 400 + 32,
+        "rebuild_insights BELOW_CANDIDATES exceeded single-pass linear budget at n=400: {b1}, {b2}, {b4}"
+    );
+}
+
+/// On a machine without a Trash backend, Review's keyboard shortcut and Linux
+/// hint bar must never offer or select Trash mode; in `OwnerCleanup` mode,
+/// Linux review hints must not offer `& rescan`.
+#[gpui_kit::test]
+fn review_key_and_hints_never_select_unavailable_trash_or_cleanup_rescan(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let linux_frame = window_frames()
+        .into_iter()
+        .find(|(_, frame)| frame.platform == crate::chrome::Platform::Linux)
+        .expect("linux test frame")
+        .1;
+
+    update(&view, cx, |app, cx| {
+        app.chrome_pin = Some(linux_frame);
+        app.trash_backend = disktree_core::removal::TrashBackend::Unavailable;
+        app.removal_mode = RemovalMode::Permanent;
+        let crumbs = app
+            .crumbs_for_path(&temp.path().join("junk"))
+            .expect("junk present");
+        app.toggle_mark(&crumbs, cx);
+        app.open_review(cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    assert!(
+        cx.debug_bounds("key-trash").is_none(),
+        "key-trash hint must not render when Trash is unavailable"
+    );
+    press(cx, "m");
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent,
+        "pressing `m` must not select unavailable Trash"
+    );
+    update(&view, cx, |app, cx| app.press("m", cx));
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent,
+        "press(\"m\") must not select unavailable Trash"
+    );
+
+    // OwnerCleanup hides `& rescan` in review_actions; review_hints must match.
+    update(&view, cx, |app, cx| {
+        app.removal_mode = RemovalMode::OwnerCleanup;
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("key-& rescan").is_none(),
+        "OwnerCleanup must not render a clickable & rescan hint"
+    );
+}
+
+/// Clicking another Explore keybar button while the filter bar is open must
+/// not leave `find_open` swallowing subsequent keypresses.
+#[gpui_kit::test]
+fn clicking_explore_keybar_buttons_never_leaves_filter_trapping_keys(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1440.), px(800.)));
+    draw(cx);
+
+    let click = |cx: &mut Window, selector: &'static str| {
+        let hint = cx.debug_bounds(selector).expect("the hint is drawn");
+        cx.simulate_click(hint.center(), gpui_kit::Modifiers::none());
+        draw(cx);
+    };
+
+    // Clicking filter opens the filter bar; clicking it again closes it.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-filter");
+    assert!(!read(&view, cx, |app| app.find_open));
+
+    // Clicking volumes while filter is open closes filter so Escape returns to
+    // working Explore keys instead of typing into a stale filter bar.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-volumes");
+    assert!(read(&view, cx, |app| app.volumes_open));
+    assert!(!read(&view, cx, |app| app.find_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+    press(cx, "?");
+    assert!(
+        read(&view, cx, |app| app.show_help),
+        "keys after closing volumes must reach Explore, not a stale filter bar"
+    );
+    press(cx, "escape");
+
+    // Clicking mark + review while filter is open also clears find_open.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-mark");
+    assert!(!read(&view, cx, |app| app.find_open));
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+}
+
+/// `root_is_a_volume` must agree across trailing slashes for both local and
+/// remote POSIX paths, and never claim an empty path or a child below `disk_root`.
+#[gpui_kit::test]
+fn root_is_a_volume_agrees_across_trailing_slashes_and_path_styles(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+
+    for remote in [None, Some("dev-host".to_owned())] {
+        for (mount, root, expected) in [
+            ("/", "/", true),
+            ("/", "///", true),
+            ("/mnt/data", "/mnt/data", true),
+            ("/mnt/data", "/mnt/data/", true),
+            ("/mnt/data/", "/mnt/data", true),
+            ("/mnt/data", "/mnt/data/sub", false),
+            ("/mnt/data", "/mnt/data2", false),
+            ("/mnt/data", "", false),
+        ] {
+            update(&view, cx, |app, _| {
+                app.remote.clone_from(&remote);
+                app.disk_root = Some(PathBuf::from(mount));
+                app.root_path = PathBuf::from(root);
+            });
+            assert_eq!(
+                read(&view, cx, Disktree::root_is_a_volume),
+                expected,
+                "remote={remote:?} mount={mount:?} root={root:?}"
+            );
+        }
+    }
+}

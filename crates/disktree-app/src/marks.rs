@@ -168,18 +168,28 @@ impl Marks {
         &self.items
     }
 
-    /// Bytes of the items strictly below `path`, as they were recorded.
-    pub fn below(&self, path: &Path, style: PathStyle) -> u64 {
+    /// Paths and recorded bytes of the items strictly below `path`.
+    pub fn below_entries(
+        &self,
+        path: &Path,
+        style: PathStyle,
+    ) -> impl Iterator<Item = (&Path, u64)> {
         // Descendants sort right after `path`: walk only them.
         self.index
             .range((Excluded(PathKey::new(path, style)), Unbounded))
             .map(|(_, entry)| entry)
-            .take_while(|entry| {
+            .take_while(move |entry| {
                 #[cfg(test)]
                 work::BELOW_CANDIDATES.set(work::BELOW_CANDIDATES.get() + 1);
                 style.is_below(&entry.path, path)
             })
-            .map(|entry| entry.bytes)
+            .map(|entry| (entry.path.as_path(), entry.bytes))
+    }
+
+    /// Bytes of the items strictly below `path`, as they were recorded.
+    pub fn below(&self, path: &Path, style: PathStyle) -> u64 {
+        self.below_entries(path, style)
+            .map(|(_, bytes)| bytes)
             .sum()
     }
 
