@@ -46,8 +46,15 @@ fn policy_from_vars(
         && !raw_dir.is_empty()
     {
         let path = PathBuf::from(raw_dir);
-        if path.is_absolute() && path.is_dir() {
+        if path.is_absolute() {
+            // Preserve unavailable absolute overrides (e.g. an unmounted
+            // external volume) so `resolve_spill_dir_and_cap` keeps the scan
+            // in RAM rather than silently spilling onto the boot disk.
             budget.dir = Some(dunce::canonicalize(&path).unwrap_or(path));
+        } else {
+            // Invalid relative override: stay in RAM instead of redirecting
+            // spilling to the OS default temp directory.
+            return SpillPolicy::Off;
         }
     }
     if let Some(mb) = max_mb
@@ -198,7 +205,19 @@ mod tests {
                 ..SpillBudget::default()
             })
         );
-        // Relative or nonexistent PWRDISK_SPILL_DIR is safely ignored.
+        // Unavailable absolute PWRDISK_SPILL_DIR (e.g. unmounted volume) is
+        // preserved so core keeps the scan in RAM rather than redirecting to
+        // boot temp.
+        let missing = dir.path().join("unmounted-scratch");
+        assert_eq!(
+            policy_from_vars(None, Some(missing.as_os_str()), None, None,),
+            SpillPolicy::Auto(SpillBudget {
+                dir: Some(missing),
+                ..SpillBudget::default()
+            })
+        );
+        // Relative PWRDISK_SPILL_DIR disables spilling rather than silently
+        // falling back to boot temp.
         assert_eq!(
             policy_from_vars(
                 None,
@@ -206,7 +225,7 @@ mod tests {
                 None,
                 None,
             ),
-            SpillPolicy::Auto(SpillBudget::default())
+            SpillPolicy::Off
         );
     }
 

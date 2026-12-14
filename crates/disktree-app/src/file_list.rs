@@ -277,13 +277,12 @@ pub fn list(
     let style = app.path_style();
     if let Some(current) = current {
         let children = current.children();
-        for position in start..end {
-            let index = entries
-                .as_ref()
-                .map_or(position, |entries| entries[position]);
-            let Some(node) = children.get(index) else {
-                continue;
-            };
+        for (offset, (index, node)) in children
+            .collect_page(start..end, entries.as_deref())
+            .into_iter()
+            .enumerate()
+        {
+            let position = start + offset;
             let mut crumbs = app.crumbs.clone();
             crumbs.push(index);
             let mut path = current_path.clone();

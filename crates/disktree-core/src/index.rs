@@ -26,7 +26,7 @@ use std::marker::PhantomData;
 use std::num::NonZeroU64;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -509,6 +509,7 @@ impl Clone for DirSharings {
 thread_local! {
     static DIR_SHARING_SHIFTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static LEAF_SHARING_DECODES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static LAZY_LEAF_SORTS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 impl DirSharings {
@@ -549,9 +550,7 @@ impl DirSharings {
                 {
                     Ok(pos) => {
                         if r.is_none() {
-                            let mut vec = entries.as_slice().to_vec();
-                            vec.remove(pos);
-                            *entries = Buf::from(vec);
+                            entries.make_mut_vec().remove(pos);
                         } else {
                             entries.make_mut_slice()[pos].sharing = r;
                         }
@@ -562,7 +561,7 @@ impl DirSharings {
                             DIR_SHARING_SHIFTS.get()
                                 + (entries.len() - pos) as u64,
                         );
-                        let mut vec = entries.as_slice().to_vec();
+                        let vec = entries.make_mut_vec();
                         vec.insert(
                             pos,
                             SparseSharingEntry {
@@ -571,13 +570,13 @@ impl DirSharings {
                             },
                         );
                         if vec.len() * 2 >= dir_count && dir_count >= 1024 {
-                            let mut dense = vec![SharingRef::NONE; dir_count];
-                            for entry in vec {
-                                dense[entry.dir_idx as usize] = entry.sharing;
+                            let mut dense =
+                                Buf::filled(SharingRef::NONE, dir_count);
+                            let dst = dense.make_mut_slice();
+                            for &entry in vec.iter() {
+                                dst[entry.dir_idx as usize] = entry.sharing;
                             }
-                            *self = Self::Dense(Buf::from(dense));
-                        } else {
-                            *entries = Buf::from(vec);
+                            *self = Self::Dense(dense);
                         }
                     }
                     Err(_) => {}
@@ -733,6 +732,16 @@ struct Store {
     /// Inode of a 1-node leaf-root tree, if set.
     root_inode: Option<(u64, NonZeroU64)>,
     spill: SpillState,
+    /// Single-directory cache of lazily sorted leaf indices after
+    /// `reorder_compact`, avoiding repeated full-block decodes and sorts on
+    /// consecutive `Children::get` and file-list page renders.
+    lazy_leaf_cache: Mutex<Option<LazyLeafCache>>,
+}
+
+struct LazyLeafCache {
+    dir_idx: u32,
+    metric: Metric,
+    order: Arc<[u32]>,
 }
 
 impl Clone for Store {
@@ -773,6 +782,7 @@ impl Clone for Store {
             root_kind: self.root_kind,
             root_inode: self.root_inode,
             spill: self.spill.clone(),
+            lazy_leaf_cache: Mutex::new(None),
         }
     }
 }
@@ -847,6 +857,13 @@ fn remap_map<V>(map: &mut FxHashMap<u32, V>, target: &[u32], reached: u32) {
 }
 
 impl Store {
+    fn clear_lazy_leaf_cache(&mut self) {
+        *self
+            .lazy_leaf_cache
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
     /// Commit the parallel pass's sibling permutations before placing leaf
     /// blocks. Workers recorded both repacks and overflows under the old IDs.
     fn apply_child_order(
@@ -854,6 +871,7 @@ impl Store {
         perms: Mutex<Vec<(u32, Vec<usize>)>>,
         updates: Mutex<Vec<(u32, Vec<u8>)>>,
     ) -> FxHashMap<u32, u32> {
+        self.clear_lazy_leaf_cache();
         let perms = perms.into_inner().unwrap_or_else(PoisonError::into_inner);
         let moved = build_perm_map(&perms);
         if !moved.is_empty() {
@@ -875,6 +893,7 @@ impl Store {
     }
 
     fn replace_leaf_block(&mut self, dir_idx: u32, bytes: &[u8]) {
+        self.clear_lazy_leaf_cache();
         let slot = &mut self.dirs.make_mut_slice()[dir_idx as usize];
         slot.leaf_loc = self.leaves.replace(slot.leaf_loc, bytes);
     }
@@ -1302,6 +1321,7 @@ impl Store {
     /// contiguous run, with the root at index 0. Unreachable directories are
     /// dropped. Leaf blocks never move.
     fn relayout(&mut self) {
+        self.clear_lazy_leaf_cache();
         let len = self.dirs.len();
         let mut target_buf = Buf::filled(u32::MAX, len);
         let target = target_buf.make_mut_slice();
@@ -1651,6 +1671,8 @@ impl<'t> Children<'t> {
     }
 
     fn sorted_leaves(self, metric: Metric) -> Vec<Node<'t>> {
+        #[cfg(test)]
+        LAZY_LEAF_SORTS.set(LAZY_LEAF_SORTS.get() + 1);
         let mut leaves = Vec::with_capacity(self.leaf_len as usize);
         let mut cursor = self.store.leaf_cursor(self.dir_idx);
         while let Some((idx, rec)) = cursor.next_leaf() {
@@ -1669,6 +1691,270 @@ impl<'t> Children<'t> {
             .then_with(|| left.id().cmp(&right.id()))
         });
         leaves
+    }
+
+    fn cached_leaf_order(self, metric: Metric) -> Option<Arc<[u32]>> {
+        let guard = lock_mu(&self.store.lazy_leaf_cache);
+        guard.as_ref().and_then(|cache| {
+            (cache.dir_idx == self.dir_idx && cache.metric == metric)
+                .then(|| Arc::clone(&cache.order))
+        })
+    }
+
+    fn sorted_leaves_and_cache(self, metric: Metric) -> Vec<Node<'t>> {
+        let leaves = self.sorted_leaves(metric);
+        let order: Arc<[u32]> = leaves
+            .iter()
+            .map(|node| node.id().leaf_index())
+            .collect::<Vec<_>>()
+            .into();
+        *lock_mu(&self.store.lazy_leaf_cache) = Some(LazyLeafCache {
+            dir_idx: self.dir_idx,
+            metric,
+            order,
+        });
+        leaves
+    }
+
+    /// Fetch the visible page of children for `range`, optionally filtered and
+    /// reordered through `indices`, returning `(child_index, node)` pairs.
+    ///
+    /// When the directory's leaf block is lazily ordered for the active metric
+    /// (after [`crate::tree::reorder`]), this reuses the per-store cached leaf
+    /// order or sorts the directory's leaves at most once for the entire page.
+    pub fn collect_page(
+        self,
+        range: std::ops::Range<usize>,
+        indices: Option<&[usize]>,
+    ) -> Vec<(usize, Node<'t>)> {
+        let custom = self.store.custom_order.contains_key(&self.dir_idx);
+        let lazy_metric = (!custom && self.leaf_len > 0)
+            .then(|| self.store.order.metric())
+            .flatten()
+            .filter(|&metric| !self.leaves_sorted_for(metric));
+
+        if let Some(entries) = indices {
+            let start = range.start.min(entries.len());
+            let end = range.end.min(entries.len());
+            let page = &entries[start..end];
+            if page.is_empty() {
+                return Vec::new();
+            }
+            if let Some(metric) = lazy_metric {
+                if let Some(order) = self.cached_leaf_order(metric) {
+                    if self.dir_len > 0 && page.len() > 1 {
+                        let depth_probes =
+                            (u32::BITS - self.dir_len.leading_zeros()).max(1)
+                                as usize;
+                        let estimated_decodes = page
+                            .len()
+                            .saturating_mul(depth_probes)
+                            .saturating_mul((SKIP_STRIDE / 2) as usize);
+                        if estimated_decodes >= self.leaf_len as usize {
+                            let mut raw =
+                                Vec::with_capacity(self.leaf_len as usize);
+                            let mut cursor =
+                                self.store.leaf_cursor(self.dir_idx);
+                            while let Some((idx, rec)) = cursor.next_leaf() {
+                                raw.push(self.store.leaf_node(
+                                    self.dir_idx,
+                                    idx,
+                                    rec,
+                                ));
+                            }
+                            return page
+                                .iter()
+                                .filter_map(|&index| {
+                                    (index < self.len())
+                                        .then(|| {
+                                            self.merged_get_by(
+                                                index,
+                                                metric,
+                                                order.len(),
+                                                |j| raw[order[j] as usize],
+                                            )
+                                        })
+                                        .flatten()
+                                        .map(|node| (index, node))
+                                })
+                                .collect();
+                        }
+                    }
+                    return page
+                        .iter()
+                        .filter_map(|&index| {
+                            self.lazy_get_with_order(index, metric, &order)
+                                .map(|node| (index, node))
+                        })
+                        .collect();
+                }
+                let sorted = self.sorted_leaves_and_cache(metric);
+                return page
+                    .iter()
+                    .filter_map(|&index| {
+                        self.lazy_get_with_slice(index, metric, &sorted)
+                            .map(|node| (index, node))
+                    })
+                    .collect();
+            }
+            return page
+                .iter()
+                .filter_map(|&index| self.get(index).map(|node| (index, node)))
+                .collect();
+        }
+
+        let start = range.start.min(self.len());
+        let end = range.end.min(self.len());
+        if start >= end {
+            return Vec::new();
+        }
+        if let Some(metric) = lazy_metric {
+            if let Some(order) = self.cached_leaf_order(metric) {
+                if self.dir_len == 0 {
+                    return (start..end)
+                        .filter_map(|index| {
+                            self.store
+                                .leaf_at(self.dir_idx, order[index])
+                                .map(|node| (index, node))
+                        })
+                        .collect();
+                }
+                return self.merge_range_by(
+                    start,
+                    end,
+                    metric,
+                    order.len(),
+                    |j| {
+                        self.store
+                            .leaf_at(self.dir_idx, order[j])
+                            .expect("cached leaf index in bounds")
+                    },
+                );
+            }
+            let sorted = self.sorted_leaves_and_cache(metric);
+            if self.dir_len == 0 {
+                return (start..end)
+                    .map(|index| (index, sorted[index]))
+                    .collect();
+            }
+            return self.merge_range_by(
+                start,
+                end,
+                metric,
+                sorted.len(),
+                |j| sorted[j],
+            );
+        }
+        // Sorted mixed directory (`ByBytes` / `ByFiles` with sorted leaf block):
+        // stream forward in one pass rather than calling `get(i)` in a loop
+        // (which is O(k^2) below `SKIP_STRIDE` and re-seeks per row above it).
+        if !custom
+            && self.dir_len > 0
+            && self.leaf_len > 0
+            && let Some(metric) = self.store.order.metric()
+        {
+            if start < SKIP_STRIDE as usize {
+                return self
+                    .iter()
+                    .enumerate()
+                    .skip(start)
+                    .take(end - start)
+                    .collect();
+            }
+            let dir_len = self.dir_len as usize;
+            let leaf_len = self.leaf_len as usize;
+            let (mut di, mut li) =
+                self.merge_split_by(start, metric, leaf_len, |j| {
+                    self.store
+                        .leaf_at(self.dir_idx, j as u32)
+                        .expect("leaf index in bounds")
+                });
+            let slot = &self.store.dirs[self.dir_idx as usize];
+            let mut cursor = LeafCursor::seek(
+                self.store.leaves.get(slot.leaf_loc),
+                self.leaf_len,
+                slot.parent_class(),
+                li as u32,
+            );
+            let mut cur_dir = (di < dir_len)
+                .then(|| self.store.dir_node(self.first_dir + di as u32));
+            let mut cur_leaf = cursor
+                .next_leaf()
+                .map(|(idx, rec)| self.store.leaf_node(self.dir_idx, idx, rec));
+            let mut out = Vec::with_capacity(end - start);
+            for index in start..end {
+                let take_dir = match (cur_dir, cur_leaf) {
+                    (Some(d), Some(l)) => {
+                        compare_metric(
+                            d.value(metric),
+                            d.name(),
+                            l.value(metric),
+                            l.name(),
+                        ) != Ordering::Greater
+                    }
+                    (Some(_), None) => true,
+                    (None, Some(_)) => false,
+                    (None, None) => break,
+                };
+                if take_dir {
+                    let d = cur_dir.expect("cur_dir present");
+                    out.push((index, d));
+                    di += 1;
+                    cur_dir = (di < dir_len).then(|| {
+                        self.store.dir_node(self.first_dir + di as u32)
+                    });
+                } else {
+                    let l = cur_leaf.expect("cur_leaf present");
+                    out.push((index, l));
+                    li += 1;
+                    cur_leaf = (li < leaf_len)
+                        .then(|| {
+                            cursor.next_leaf().map(|(idx, rec)| {
+                                self.store.leaf_node(self.dir_idx, idx, rec)
+                            })
+                        })
+                        .flatten();
+                }
+            }
+            return out;
+        }
+        (start..end)
+            .filter_map(|index| self.get(index).map(|node| (index, node)))
+            .collect()
+    }
+
+    fn lazy_get_with_order(
+        self,
+        index: usize,
+        metric: Metric,
+        order: &[u32],
+    ) -> Option<Node<'t>> {
+        if index >= self.len() {
+            return None;
+        }
+        if self.dir_len == 0 {
+            return self.store.leaf_at(self.dir_idx, order[index]);
+        }
+        self.merged_get_by(index, metric, order.len(), |j| {
+            self.store
+                .leaf_at(self.dir_idx, order[j])
+                .expect("cached leaf index in bounds")
+        })
+    }
+
+    fn lazy_get_with_slice(
+        self,
+        index: usize,
+        metric: Metric,
+        leaves: &[Node<'t>],
+    ) -> Option<Node<'t>> {
+        if index >= self.len() {
+            return None;
+        }
+        if self.dir_len == 0 {
+            return leaves.get(index).copied();
+        }
+        self.merged_get_by(index, metric, leaves.len(), |j| leaves[j])
     }
 
     pub fn get(self, index: usize) -> Option<Node<'t>> {
@@ -1691,25 +1977,11 @@ impl<'t> Children<'t> {
             if let Some(metric) = self.store.order.metric()
                 && !self.leaves_sorted_for(metric)
             {
-                let mut leaves = Vec::with_capacity(self.leaf_len as usize);
-                let mut cursor = self.store.leaf_cursor(self.dir_idx);
-                while let Some((idx, rec)) = cursor.next_leaf() {
-                    leaves.push(self.store.leaf_node(self.dir_idx, idx, rec));
+                if let Some(order) = self.cached_leaf_order(metric) {
+                    return self.store.leaf_at(self.dir_idx, order[index]);
                 }
-                let (_, item, _) =
-                    leaves.select_nth_unstable_by(index, |left, right| {
-                        compare_leaf_order(
-                            metric,
-                            left.value(metric),
-                            left.name(),
-                            left.bytes,
-                            right.value(metric),
-                            right.name(),
-                            right.bytes,
-                        )
-                        .then_with(|| left.id().cmp(&right.id()))
-                    });
-                return Some(*item);
+                let sorted = self.sorted_leaves_and_cache(metric);
+                return sorted.get(index).copied();
             }
             return self.store.leaf_at(self.dir_idx, index as u32);
         }
@@ -1730,8 +2002,11 @@ impl<'t> Children<'t> {
                     .metric()
                     .expect("ordered merge has metric");
                 if !self.leaves_sorted_for(metric) {
-                    let sorted = self.sorted_leaves(metric);
-                    return self.merged_get_slice(index, metric, &sorted);
+                    if let Some(order) = self.cached_leaf_order(metric) {
+                        return self.lazy_get_with_order(index, metric, &order);
+                    }
+                    let sorted = self.sorted_leaves_and_cache(metric);
+                    return self.lazy_get_with_slice(index, metric, &sorted);
                 }
                 if self.leaf_len <= SKIP_STRIDE || index < SKIP_STRIDE as usize
                 {
@@ -1742,16 +2017,17 @@ impl<'t> Children<'t> {
         }
     }
 
-    /// Binary search for the `index`-th child in the two-way merge of sorted
-    /// subdirectories and a lazily sorted slice of direct leaves.
-    fn merged_get_slice(
+    /// Binary search for the `(dir_pos, leaf_pos)` split such that the first
+    /// `index` children in the two-way merge of sorted subdirectories and
+    /// `leaves` consist of `dirs[..dir_pos]` and `leaves[..leaf_pos]`.
+    fn merge_split_by(
         self,
         index: usize,
         metric: Metric,
-        leaves: &[Node<'t>],
-    ) -> Option<Node<'t>> {
+        leaf_len: usize,
+        mut leaf_at: impl FnMut(usize) -> Node<'t>,
+    ) -> (usize, usize) {
         let dir_len = self.dir_len as usize;
-        let leaf_len = leaves.len();
         let mut lo = index.saturating_sub(leaf_len);
         let mut hi = index.min(dir_len);
         let dir_before_leaf = |d: Node<'t>, l: Node<'t>| {
@@ -1763,29 +2039,92 @@ impl<'t> Children<'t> {
             let j = index - i;
             if i < hi && j > 0 {
                 let d = self.store.dir_node(self.first_dir + i as u32);
-                if dir_before_leaf(d, leaves[j - 1]) {
+                if dir_before_leaf(d, leaf_at(j - 1)) {
                     lo = i + 1;
                     continue;
                 }
             }
             if i > lo && j < leaf_len {
                 let d = self.store.dir_node(self.first_dir + (i - 1) as u32);
-                if !dir_before_leaf(d, leaves[j]) {
+                if !dir_before_leaf(d, leaf_at(j)) {
                     hi = i - 1;
                     continue;
                 }
             }
-            if i == dir_len {
-                return leaves.get(j).copied();
-            }
-            if j == leaf_len {
-                return Some(self.store.dir_node(self.first_dir + i as u32));
-            }
-            let d = self.store.dir_node(self.first_dir + i as u32);
-            let l = leaves[j];
-            return Some(if dir_before_leaf(d, l) { d } else { l });
+            return (i, j);
         }
-        None
+        (lo, index - lo)
+    }
+
+    fn merged_get_by(
+        self,
+        index: usize,
+        metric: Metric,
+        leaf_len: usize,
+        mut leaf_at: impl FnMut(usize) -> Node<'t>,
+    ) -> Option<Node<'t>> {
+        let dir_len = self.dir_len as usize;
+        let (i, j) = self.merge_split_by(index, metric, leaf_len, &mut leaf_at);
+        if i == dir_len {
+            return (j < leaf_len).then(|| leaf_at(j));
+        }
+        if j == leaf_len {
+            return Some(self.store.dir_node(self.first_dir + i as u32));
+        }
+        let d = self.store.dir_node(self.first_dir + i as u32);
+        let l = leaf_at(j);
+        let dir_first = compare_metric(
+            d.value(metric),
+            d.name(),
+            l.value(metric),
+            l.name(),
+        ) != Ordering::Greater;
+        Some(if dir_first { d } else { l })
+    }
+
+    fn merge_range_by(
+        self,
+        start: usize,
+        end: usize,
+        metric: Metric,
+        leaf_len: usize,
+        mut leaf_at: impl FnMut(usize) -> Node<'t>,
+    ) -> Vec<(usize, Node<'t>)> {
+        let dir_len = self.dir_len as usize;
+        let (mut di, mut li) =
+            self.merge_split_by(start, metric, leaf_len, &mut leaf_at);
+        let mut cur_dir = (di < dir_len)
+            .then(|| self.store.dir_node(self.first_dir + di as u32));
+        let mut cur_leaf = (li < leaf_len).then(|| leaf_at(li));
+        let mut out = Vec::with_capacity(end - start);
+        for index in start..end {
+            let take_dir = match (cur_dir, cur_leaf) {
+                (Some(d), Some(l)) => {
+                    compare_metric(
+                        d.value(metric),
+                        d.name(),
+                        l.value(metric),
+                        l.name(),
+                    ) != Ordering::Greater
+                }
+                (Some(_), None) => true,
+                (None, Some(_)) => false,
+                (None, None) => break,
+            };
+            if take_dir {
+                let d = cur_dir.expect("cur_dir present");
+                out.push((index, d));
+                di += 1;
+                cur_dir = (di < dir_len)
+                    .then(|| self.store.dir_node(self.first_dir + di as u32));
+            } else {
+                let l = cur_leaf.expect("cur_leaf present");
+                out.push((index, l));
+                li += 1;
+                cur_leaf = (li < leaf_len).then(|| leaf_at(li));
+            }
+        }
+        out
     }
 
     /// Binary search for the `index`-th child in the two-way merge of sorted
@@ -3584,6 +3923,7 @@ impl Tree {
             root_kind,
             root_inode,
             spill,
+            lazy_leaf_cache: Mutex::new(None),
         };
         if !pending_sharings.is_empty() {
             let dir_count = store.dirs.len();
@@ -3959,6 +4299,7 @@ impl Tree {
     /// an opened directory's leaves on demand when its packed block lacks
     /// `sorted_flag(metric)`).
     pub(crate) fn reorder_compact(&mut self, metric: Metric) {
+        self.store.clear_lazy_leaf_cache();
         if !self.store.root_kind.is_dir() {
             self.store.order = ChildOrder::for_metric(metric);
             self.store.custom_order.clear();

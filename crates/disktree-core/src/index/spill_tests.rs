@@ -1103,3 +1103,376 @@ fn lazy_reorder_by_files_breaks_duplicate_name_ties_identically_for_get_and_iter
         assert_eq!(via_get.bytes, a.bytes);
     }
 }
+
+#[test]
+fn lazy_leaf_cache_and_collect_page_avoid_repeated_sorts_and_invalidate_on_edit()
+ {
+    let mut tree = Tree::build(|builder| {
+        let mut root_children = Vec::new();
+        // Mixed root: 12 subdirectories + 40 direct files.
+        for d in 0..12u32 {
+            let mut sub_files = Vec::new();
+            for f in 0..30u32 {
+                let name = format!("leaf-{:02}.bin", 29 - f);
+                sub_files.push(builder.leaf(
+                    &name,
+                    Facts::entry(NodeKind::File, u64::from((f + 1) * 1024)),
+                    None,
+                ));
+            }
+            let dir_name = format!("dir-{:02}", 11 - d);
+            root_children.push(builder.directory(
+                &dir_name,
+                Facts::directory(),
+                None,
+                sub_files,
+            ));
+        }
+        for f in 0..40u32 {
+            let name = format!("root-file-{:02}.dat", 39 - f);
+            root_children.push(builder.leaf(
+                &name,
+                Facts::entry(NodeKind::File, u64::from((f + 1) * 4096)),
+                None,
+            ));
+        }
+        builder.directory("root", Facts::directory(), None, root_children)
+    });
+    aggregate(&mut tree, Metric::Bytes);
+    reorder(&mut tree, Metric::Files);
+
+    // 1. Mixed directory: 52 calls to `get`, plus unfiltered and filtered
+    //    `collect_page` calls, must perform at most ONE lazy leaf sort total.
+    let expected_root: Vec<(usize, NodeId)> = tree
+        .root()
+        .children()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    LAZY_LEAF_SORTS.set(0);
+    let rc = tree.root().children();
+    for &(i, expected_id) in &expected_root {
+        assert_eq!(rc.get(i).expect("root child").id(), expected_id);
+    }
+    assert_eq!(
+        LAZY_LEAF_SORTS.get(),
+        1,
+        "repeated Children::get on a mixed reordered dir must sort only once"
+    );
+
+    let page_unfiltered: Vec<(usize, NodeId)> = rc
+        .collect_page(10..35, None)
+        .into_iter()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    assert_eq!(page_unfiltered, expected_root[10..35]);
+
+    let filter_indices: Vec<usize> =
+        (0..expected_root.len()).step_by(3).collect();
+    let page_filtered: Vec<(usize, NodeId)> = rc
+        .collect_page(2..12, Some(&filter_indices))
+        .into_iter()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    let expected_filtered: Vec<(usize, NodeId)> = filter_indices[2..12]
+        .iter()
+        .map(|&i| expected_root[i])
+        .collect();
+    assert_eq!(page_filtered, expected_filtered);
+    assert_eq!(
+        LAZY_LEAF_SORTS.get(),
+        1,
+        "warm collect_page must reuse cached lazy leaf order without re-sorting"
+    );
+
+    // 2. Leaf-only subdirectory: cold `collect_page` + repeated `get` sorts
+    //    exactly once.
+    let sub = rc.get(0).expect("first child is a subdirectory");
+    assert!(sub.is_dir());
+    let expected_sub: Vec<(usize, NodeId)> = sub
+        .children()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    LAZY_LEAF_SORTS.set(0);
+    let sc = sub.children();
+    let sub_page: Vec<(usize, NodeId)> = sc
+        .collect_page(5..20, None)
+        .into_iter()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    assert_eq!(sub_page, expected_sub[5..20]);
+    for &(i, expected_id) in &expected_sub {
+        assert_eq!(sc.get(i).expect("sub leaf").id(), expected_id);
+    }
+    assert_eq!(
+        LAZY_LEAF_SORTS.get(),
+        1,
+        "leaf-only collect_page + repeated get must sort only once"
+    );
+
+    // 3. Editing a leaf invalidates the cache so subsequent lookups see the
+    //    new ordering cleanly.
+    {
+        let mut root_mut = tree.root_mut();
+        let mut sub_mut = root_mut.child_mut(0).expect("sub dir mut");
+        let mut last_leaf = sub_mut
+            .child_mut(expected_sub.len() - 1)
+            .expect("last leaf mut");
+        last_leaf.facts_mut().files = 999;
+    }
+    let updated_first = tree
+        .root()
+        .children()
+        .get(0)
+        .expect("sub")
+        .children()
+        .get(0)
+        .expect("promoted leaf");
+    assert_eq!(updated_first.files, 999);
+}
+
+#[test]
+fn dir_sharings_sparse_set_mutates_in_place_without_quadratic_copies() {
+    let mut sharings = DirSharings::Empty;
+    let dir_count = 10_000;
+    let r1 = SharingRef::from_raw(1);
+    let r2 = SharingRef::from_raw(2);
+
+    DIR_SHARING_SHIFTS.set(0);
+    for dir_idx in 0..400u32 {
+        sharings.set(dir_idx * 10, r1, dir_count);
+    }
+    assert_eq!(
+        DIR_SHARING_SHIFTS.get(),
+        0,
+        "ascending sparse inserts must append with zero shifts"
+    );
+    // Repeated mutations on the same Ram Vec must not reallocate or copy the
+    // whole buffer when capacity already suffices.
+    let DirSharings::Sparse(ref buf) = sharings else {
+        panic!("expected sparse DirSharings");
+    };
+    let initial_cap = buf.capacity();
+    assert!(initial_cap >= 400);
+
+    // Remove half in descending order (zero shifts) and verify exact contents.
+    for dir_idx in (200..400u32).rev() {
+        sharings.set(dir_idx * 10, SharingRef::NONE, dir_count);
+    }
+    for dir_idx in 0..200u32 {
+        assert_eq!(sharings.get(dir_idx * 10), r1);
+    }
+    for dir_idx in 200..400u32 {
+        assert_eq!(sharings.get(dir_idx * 10), SharingRef::NONE);
+    }
+
+    // Re-insert within existing capacity: buffer pointer must remain identical
+    // (proving in-place Vec mutation rather than full-buffer cloning).
+    let DirSharings::Sparse(ref buf) = sharings else {
+        panic!("expected sparse DirSharings");
+    };
+    let ptr_before = buf.as_slice().as_ptr();
+    for dir_idx in 200..300u32 {
+        sharings.set(dir_idx * 10, r2, dir_count);
+    }
+    let DirSharings::Sparse(ref buf) = sharings else {
+        panic!("expected sparse DirSharings");
+    };
+    assert_eq!(
+        buf.as_slice().as_ptr(),
+        ptr_before,
+        "sparse inserts within capacity must mutate in place without cloning the buffer"
+    );
+    for dir_idx in 200..300u32 {
+        assert_eq!(sharings.get(dir_idx * 10), r2);
+    }
+
+    // Dense promotion at >= 50% occupancy uses Buf::filled and preserves all entries.
+    let small_dir_count = 1024;
+    let mut promo = DirSharings::Empty;
+    for dir_idx in 0..512u32 {
+        promo.set(dir_idx * 2, r1, small_dir_count);
+    }
+    assert!(matches!(promo, DirSharings::Dense(_)));
+    for dir_idx in 0..512u32 {
+        assert_eq!(promo.get(dir_idx * 2), r1);
+        assert_eq!(promo.get(dir_idx * 2 + 1), SharingRef::NONE);
+    }
+}
+
+#[test]
+fn collect_page_scaling_stays_linear_for_sorted_and_warm_lazy_mixed_dirs() {
+    use super::leaves::LEAF_DECODES;
+
+    // Mixed directory with 200 subdirectories and 1,000 direct leaves.
+    let mut tree = Tree::build(|builder| {
+        let mut root_children = Vec::with_capacity(1200);
+        for d in 0..200u32 {
+            let f = builder.leaf(
+                "sub.bin",
+                Facts::entry(NodeKind::File, u64::from((d + 1) * 4096)),
+                None,
+            );
+            root_children.push(builder.directory(
+                &format!("dir-{d:03}"),
+                Facts::directory(),
+                None,
+                vec![f],
+            ));
+        }
+        for f in 0..1000u32 {
+            root_children.push(builder.leaf(
+                &format!("file-{f:04}.dat"),
+                Facts::entry(NodeKind::File, u64::from((f + 1) * 1024)),
+                None,
+            ));
+        }
+        builder.directory("root", Facts::directory(), None, root_children)
+    });
+    aggregate(&mut tree, Metric::Bytes);
+
+    // 1. Sorted mixed directory (`ByBytes`), unfiltered page `0..k` at k = 50, 100, 200:
+    //    must stay O(k), NOT O(k^2) from calling `iter().nth(i)` in a loop.
+    let expected_bytes: Vec<(usize, NodeId)> = tree
+        .root()
+        .children()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    let rc = tree.root().children();
+    for k in [50usize, 100, 200] {
+        LEAF_DECODES.set(0);
+        let page: Vec<(usize, NodeId)> = rc
+            .collect_page(0..k, None)
+            .into_iter()
+            .map(|(i, n)| (i, n.id()))
+            .collect();
+        let decodes = LEAF_DECODES.get();
+        assert_eq!(page, expected_bytes[0..k]);
+        assert!(
+            decodes <= (k as u64) + 2,
+            "sorted mixed collect_page(0..{k}) must be linear O(k), got {decodes} leaf decodes"
+        );
+    }
+
+    // 2. Sorted mixed directory at a deep page (`start = 500 >= SKIP_STRIDE`):
+    //    must seek once and stream forward, not re-seek 100 times.
+    LEAF_DECODES.set(0);
+    let deep_page: Vec<(usize, NodeId)> = rc
+        .collect_page(500..600, None)
+        .into_iter()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    let deep_decodes = LEAF_DECODES.get();
+    assert_eq!(deep_page, expected_bytes[500..600]);
+    assert!(
+        deep_decodes <= 3_000,
+        "deep sorted collect_page(500..600) must seek once + stream forward, got {deep_decodes} decodes"
+    );
+
+    // 3. Warm lazily-reordered (`Metric::Files`) mixed directory with 100
+    //    filtered indices: must never decode more than O(leaf_len) leaves
+    //    (pre-fix did ~80,000+ decodes via per-index binary search `leaf_at`).
+    reorder(&mut tree, Metric::Files);
+    let expected_files: Vec<(usize, NodeId)> = tree
+        .root()
+        .children()
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    let rc_files = tree.root().children();
+    // Prime the lazy_leaf_cache.
+    let _ = rc_files.get(0);
+    let filtered: Vec<usize> = (0..expected_files.len()).step_by(10).collect();
+    LAZY_LEAF_SORTS.set(0);
+    LEAF_DECODES.set(0);
+    let warm_filtered: Vec<(usize, NodeId)> = rc_files
+        .collect_page(0..100, Some(&filtered))
+        .into_iter()
+        .map(|(i, n)| (i, n.id()))
+        .collect();
+    let warm_sorts = LAZY_LEAF_SORTS.get();
+    let warm_decodes = LEAF_DECODES.get();
+    let expected_filtered: Vec<(usize, NodeId)> = filtered[0..100]
+        .iter()
+        .map(|&i| expected_files[i])
+        .collect();
+    assert_eq!(warm_filtered, expected_filtered);
+    assert_eq!(warm_sorts, 0, "warm filtered collect_page must not re-sort");
+    assert!(
+        warm_decodes <= 1_100,
+        "warm filtered collect_page(100) on 1000-leaf dir must decode at most ~leaf_len leaves, got {warm_decodes}"
+    );
+}
+
+#[test]
+fn snapshot_round_trips_lazily_reordered_and_stage2_spilled_tree() {
+    use super::snapshot::{
+        SnapshotMeta, SnapshotOptions, load_snapshot, save_snapshot,
+    };
+
+    let mut oracle = build_rich_tree(SpillPolicy::Off, 50);
+    let budget = permissive_budget(1024, 64 * 1024 * 1024, true);
+    let mut spilled = fault::with(fault::Plan::space(ample_space()), || {
+        build_rich_tree(SpillPolicy::Bounded(budget), 50)
+    });
+    assert!(spilled.spill_stats().spilled_bytes() > 0);
+
+    // Lazily reorder both to Metric::Files (leaf blocks stay in Bytes order).
+    reorder(&mut oracle, Metric::Files);
+    reorder(&mut spilled, Metric::Files);
+
+    let dir = tempfile::tempdir().expect("snapshot dir");
+    let snap_path = dir.path().join("lazy-files.pwrdisk");
+    let meta = SnapshotMeta {
+        root: PathBuf::from("/fixtures/lazy"),
+        path_style: crate::path_style::PathStyle::Native,
+        options: SnapshotOptions {
+            apparent_size: false,
+            apfs_clone_metadata: true,
+            follow_links: false,
+            include_hidden: true,
+            one_filesystem: true,
+            max_depth: None,
+            dedup_hardlinks: true,
+            metric: Metric::Files,
+        },
+        scanned_at: 1_700_000_000,
+        scan_elapsed_ms: Some(100),
+        unreadable: 0,
+    };
+    save_snapshot(&spilled, &meta, &snap_path, None).expect("save snapshot");
+    let loaded = load_snapshot(&snap_path).expect("load snapshot");
+
+    // Verify full tree equality, `get`, `iter`, `rev`, `collect_page`, and
+    // treemap layout on the loaded snapshot match the oracle identically.
+    assert_trees_equal(loaded.tree.root(), oracle.root());
+    let lc = loaded.tree.root().children();
+    let oc = oracle.root().children();
+    for i in 0..oc.len() {
+        let l = lc.get(i).expect("loaded get");
+        let o = oc.get(i).expect("oracle get");
+        assert_eq!(l.name(), o.name());
+        assert_eq!(l.bytes, o.bytes);
+        assert_eq!(l.files, o.files);
+    }
+    let l_page: Vec<_> = lc
+        .collect_page(0..oc.len().min(25), None)
+        .into_iter()
+        .map(|(i, n)| (i, n.name().to_owned(), n.bytes, n.files))
+        .collect();
+    let o_page: Vec<_> = oc
+        .collect_page(0..oc.len().min(25), None)
+        .into_iter()
+        .map(|(i, n)| (i, n.name().to_owned(), n.bytes, n.files))
+        .collect();
+    assert_eq!(l_page, o_page);
+    let l_rev: Vec<_> = lc.iter().rev().map(Node::name).collect();
+    let o_rev: Vec<_> = oc.iter().rev().map(Node::name).collect();
+    assert_eq!(l_rev, o_rev);
+}

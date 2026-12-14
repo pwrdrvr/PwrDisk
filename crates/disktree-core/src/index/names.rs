@@ -251,7 +251,17 @@ impl NameDict {
         let Some(intern) = self.intern.as_mut() else {
             return;
         };
-        let new_len = intern.table.len() * 2;
+        // `intern_dir` can append directly to `self.ids` when `dir_inline`
+        // overflows without calling `grow_table`, so size the table from
+        // `self.ids.len()` (at least 2x + 1, power-of-two) to guarantee <50%
+        // load and prevent infinite probing.
+        let min_len = self
+            .ids
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1)
+            .next_power_of_two();
+        let new_len = intern.table.len().saturating_mul(2).max(min_len);
         let mask = new_len - 1;
         let mut new_table = vec![EMPTY; new_len];
         for (id, &loc) in self.ids.iter().enumerate() {
@@ -406,5 +416,52 @@ mod tests {
             dict.dir_inline.overflow().is_empty(),
             "intern_dir must not leak unreachable copies into dir_inline.overflow"
         );
+    }
+
+    #[test]
+    fn grow_table_resizes_past_dir_inline_overflow_burst() {
+        use super::super::compact::{CHUNK_SIZE, MAX_CHUNKS};
+        use super::super::spill::{ChunkStr, StrChunk};
+
+        // Simulate `dir_inline` full at `MAX_CHUNKS` so `intern_dir` falls back
+        // directly to `strings`/`ids`, growing `ids` past `intern.table.len()`.
+        let mut chunks: Vec<StrChunk> = (0..MAX_CHUNKS - 1)
+            .map(|_| StrChunk::Ram(ChunkStr::from_string(String::new())))
+            .collect();
+        chunks
+            .push(StrChunk::Ram(ChunkStr::from_string("x".repeat(CHUNK_SIZE))));
+        let mut dict = NameDict {
+            dir_inline: ChunkedStrings::from_parts(chunks, Vec::new()),
+            ..NameDict::default()
+        };
+        // Use a large Bloom filter (matching a multi-million-entry scan) so
+        // singleton directory names do not false-positive and trigger early
+        // table growth during the dir_inline overflow burst.
+        dict.intern.as_mut().expect("unsealed").seen_bits = vec![0; 65_536];
+
+        // Initial `intern.table.len()` is 1024; push 2,200 fallback dirs so
+        // `ids.len() = 2200` exceeds `2 * table.len()` (pre-fix `grow_table`
+        // only doubled to 2048 and spun forever trying to place the 2049th ID).
+        let mut refs = Vec::with_capacity(2200);
+        for i in 0..2200u32 {
+            let name = format!("overflow-dir-{i:04}");
+            refs.push((dict.intern_dir(&name, hash_name(&name)), name));
+        }
+
+        // Trigger `lookup_or_promote` -> `grow_table`.
+        let h = hash_name("repeated-trigger");
+        assert_eq!(dict.intern_leaf("repeated-trigger", h), LeafName::Inline);
+        let promoted = dict.intern_leaf("repeated-trigger", h);
+        assert!(matches!(promoted, LeafName::Dict(_)));
+
+        let table_len = dict.intern.as_ref().expect("unsealed").table.len();
+        assert!(
+            table_len >= dict.ids.len() * 2,
+            "grow_table must maintain <50% load after dir_inline fallback burst: table_len={table_len}, ids_len={}",
+            dict.ids.len()
+        );
+        for (r, expected) in &refs {
+            assert_eq!(dict.get_dir(*r), expected);
+        }
     }
 }

@@ -37,6 +37,12 @@ pub(super) const fn sorted_flag(metric: Metric) -> u8 {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(super) static LEAF_DECODES: std::cell::Cell<u64> =
+        const { std::cell::Cell::new(0) };
+}
+
 /// Stride of the trailing skip-offset table appended to blocks with more than
 /// `SKIP_STRIDE` leaves. Keeping checkpoints out of smaller blocks adds zero
 /// bytes to ~99.8 % of directories while bounding random leaf lookup to at
@@ -486,29 +492,39 @@ impl<'t> LeafCursor<'t> {
         }
     }
 
-    /// Decode the single leaf at `target` in `O(1)` checkpoint jump + at most
-    /// `SKIP_STRIDE` sequential decodes.
-    pub(super) fn get_at(
+    /// Position a cursor at `start_target` (0-based) using the trailing skip
+    /// table when present, so subsequent leaves stream at one decode per leaf.
+    pub(super) fn seek(
         block: &'t [u8],
         leaf_len: u32,
         parent: ParentClass,
-        target: u32,
-    ) -> Option<LeafRecord<'t>> {
-        if target >= leaf_len || block.is_empty() {
-            return None;
+        start_target: u32,
+    ) -> Self {
+        if start_target >= leaf_len || block.is_empty() {
+            return Self {
+                block,
+                pos: block.len(),
+                remaining: 0,
+                index: leaf_len,
+                leaf_len,
+                base_mod: 0,
+                prev_mod: 0,
+                prev_extra_idx: 0,
+                parent,
+            };
         }
         let header = BlockHeader::parse(block);
         let base_mod = i64::from(header.base_mod);
         let (start_idx, start_pos) =
-            if leaf_len > SKIP_STRIDE && target >= SKIP_STRIDE {
+            if leaf_len > SKIP_STRIDE && start_target >= SKIP_STRIDE {
                 let num_checkpoints = ((leaf_len - 1) / SKIP_STRIDE) as usize;
-                let cp_idx = (target / SKIP_STRIDE - 1) as usize;
+                let cp_idx = (start_target / SKIP_STRIDE - 1) as usize;
                 let table_start = block.len() - num_checkpoints * 4;
                 let off = table_start + cp_idx * 4;
                 let pos = u32::from_le_bytes(
                     block[off..off + 4].try_into().expect("checkpoint offset"),
                 ) as usize;
-                ((target / SKIP_STRIDE) * SKIP_STRIDE, pos)
+                ((start_target / SKIP_STRIDE) * SKIP_STRIDE, pos)
             } else {
                 (0, header.data_start)
             };
@@ -523,12 +539,24 @@ impl<'t> LeafCursor<'t> {
             prev_extra_idx: 0,
             parent,
         };
-        while let Some((idx, rec)) = cursor.next_leaf() {
-            if idx == target {
-                return Some(rec);
+        while cursor.index < start_target {
+            if cursor.next_leaf().is_none() {
+                break;
             }
         }
-        None
+        cursor
+    }
+
+    /// Decode the single leaf at `target` in `O(1)` checkpoint jump + at most
+    /// `SKIP_STRIDE` sequential decodes.
+    pub(super) fn get_at(
+        block: &'t [u8],
+        leaf_len: u32,
+        parent: ParentClass,
+        target: u32,
+    ) -> Option<LeafRecord<'t>> {
+        let mut cursor = Self::seek(block, leaf_len, parent, target);
+        cursor.next_leaf().map(|(_, rec)| rec)
     }
 
     #[inline]
@@ -542,6 +570,8 @@ impl<'t> LeafCursor<'t> {
         if self.remaining == 0 {
             return None;
         }
+        #[cfg(test)]
+        LEAF_DECODES.set(LEAF_DECODES.get() + 1);
         let idx = self.index;
         if self.leaf_len > SKIP_STRIDE
             && idx > 0

@@ -401,9 +401,10 @@ impl ChunkedBytes {
         let len = u32::try_from(block.len()).expect("block fits in u32");
         let (hdr, hdr_len) = encode_len_varint(len);
         let total = hdr_len.saturating_add(block.len());
-        // Single blocks larger than a chunk, or writes past the 16 GiB inline
-        // address space, live in exact-sized overflow buffers.
-        if total > CHUNK_SIZE || self.chunks.len() >= MAX_LEAF_CHUNKS {
+        // Single blocks larger than a chunk live in exact-sized overflow
+        // buffers; `MAX_LEAF_CHUNKS` is checked below only when opening a new
+        // chunk so the final inline chunk still fills completely.
+        if total > CHUNK_SIZE {
             return self.push_overflow(block);
         }
         let need_new = match self.chunks.last() {
@@ -896,5 +897,30 @@ mod tests {
                 assert_eq!((loc.chunk(), loc.offset()), (chunk_idx, offset));
             }
         }
+    }
+
+    #[test]
+    fn chunked_bytes_fills_last_inline_chunk_before_overflow() {
+        // Pre-populate MAX_LEAF_CHUNKS - 1 prior chunks with the last one full
+        // so `first` opens the final inline chunk (index 4095) with ~4 MiB free.
+        let mut prior: Vec<ByteChunk> = (0..MAX_LEAF_CHUNKS - 2)
+            .map(|_| ByteChunk::Ram(ChunkBytes::from_vec(Vec::new())))
+            .collect();
+        prior.push(ByteChunk::Ram(ChunkBytes::from_vec(vec![0u8; CHUNK_SIZE])));
+        let mut arena =
+            ChunkedBytes::from_parts(prior, Vec::new(), FxHashMap::default());
+        let first = arena.push(b"first-in-last-chunk");
+        let second = arena.push(b"second-in-last-chunk");
+        assert!(!first.is_overflow());
+        assert_eq!(first.chunk(), MAX_LEAF_CHUNKS - 1);
+        assert!(
+            !second.is_overflow(),
+            "second small block must still fit in chunk {} instead of spilling to overflow",
+            MAX_LEAF_CHUNKS - 1
+        );
+        assert_eq!(second.chunk(), MAX_LEAF_CHUNKS - 1);
+        assert_eq!(arena.get(first), b"first-in-last-chunk");
+        assert_eq!(arena.get(second), b"second-in-last-chunk");
+        assert!(arena.overflow().is_empty());
     }
 }

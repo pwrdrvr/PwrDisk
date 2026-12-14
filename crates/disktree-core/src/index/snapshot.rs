@@ -19,7 +19,7 @@ use std::fs::{self, File};
 use std::io::{self, Read as _, Seek as _, SeekFrom, Write as _};
 use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap};
@@ -473,6 +473,7 @@ pub fn load_snapshot(path: &Path) -> io::Result<LoadedSnapshot> {
         root_kind: trailer.root_kind,
         root_inode: trailer.root_inode,
         spill: SpillState::default(),
+        lazy_leaf_cache: Mutex::new(None),
     };
 
     validate_store(&store)?;

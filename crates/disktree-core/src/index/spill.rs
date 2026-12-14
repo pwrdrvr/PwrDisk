@@ -658,16 +658,17 @@ fn auto_stage1_threshold_with_floor(host: HostMemory, floor: u64) -> u64 {
     const NORMAL_MAX: u64 = 1024 * 1024 * 1024;
     const WARN_MAX: u64 = 256 * 1024 * 1024;
 
+    let normal = (host.total_bytes / 32)
+        .min(NORMAL_MAX)
+        .min(host.available_bytes / 4)
+        .max(floor);
     match effective_memory_pressure(host) {
         MemoryPressure::Critical => floor,
-        MemoryPressure::Warn => {
-            (host.available_bytes / 8).min(WARN_MAX).max(floor)
-        }
-        MemoryPressure::Normal => {
-            let by_total = (host.total_bytes / 32).min(NORMAL_MAX);
-            let by_avail = host.available_bytes / 4;
-            by_total.min(by_avail).max(floor)
-        }
+        MemoryPressure::Warn => (host.available_bytes / 8)
+            .min(WARN_MAX)
+            .min(normal)
+            .max(floor),
+        MemoryPressure::Normal => normal,
     }
 }
 
@@ -682,16 +683,17 @@ fn auto_stage2_threshold_with_floor(host: HostMemory, floor: u64) -> u64 {
     const NORMAL_MAX: u64 = 2 * 1024 * 1024 * 1024;
     const WARN_MAX: u64 = 512 * 1024 * 1024;
 
+    let normal = (host.total_bytes / 16)
+        .min(NORMAL_MAX)
+        .min(host.available_bytes / 3)
+        .max(floor);
     match effective_memory_pressure(host) {
         MemoryPressure::Critical => floor,
-        MemoryPressure::Warn => {
-            (host.available_bytes / 6).min(WARN_MAX).max(floor)
-        }
-        MemoryPressure::Normal => {
-            let by_total = (host.total_bytes / 16).min(NORMAL_MAX);
-            let by_avail = host.available_bytes / 3;
-            by_total.min(by_avail).max(floor)
-        }
+        MemoryPressure::Warn => (host.available_bytes / 6)
+            .min(WARN_MAX)
+            .min(normal)
+            .max(floor),
+        MemoryPressure::Normal => normal,
     }
 }
 
@@ -1386,9 +1388,8 @@ fn auto_scratch_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Pure candidate selection helper used by tests to verify `tmpfs` skipping,
-/// network-mount exclusion, and fallback priority without needing root mounts.
-#[cfg(test)]
+/// Choose the first local real-disk scratch directory candidate with enough
+/// free-space headroom and return `(dir, effective_write_cap)`.
 fn select_scratch_candidate<F, G>(
     candidates: &[PathBuf],
     budget: &SpillBudget,
@@ -1397,19 +1398,19 @@ fn select_scratch_candidate<F, G>(
     mut space_of: G,
 ) -> Result<(PathBuf, usize), SpillFallback>
 where
-    F: FnMut(&Path) -> Option<bool>, // None = missing/remote, Some(true) = memory-backed, Some(false) = local disk
+    F: FnMut(&Path) -> Option<ScratchMountKind>,
     G: FnMut(&Path) -> io::Result<SpaceInfo>,
 {
     let mut saw_memory_backed = false;
     let mut best_error: Option<SpillFallback> = None;
     for dir in candidates {
         match classify(dir) {
-            None => continue,
-            Some(true) => {
+            None | Some(ScratchMountKind::RemoteOrRemovable) => continue,
+            Some(ScratchMountKind::MemoryBacked) => {
                 saw_memory_backed = true;
                 continue;
             }
-            Some(false) => {}
+            Some(ScratchMountKind::LocalDisk) => {}
         }
         let Ok(space) = space_of(dir) else {
             best_error.get_or_insert(SpillFallback::IoError);
@@ -1463,47 +1464,24 @@ fn resolve_spill_dir_and_cap(
 
     // Self-configuring mode: iterate prioritized local real-disk candidates
     // (e.g. automatically falling back from tmpfs `/tmp` to `/var/tmp` on Linux).
-    let mut saw_memory_backed = false;
-    let mut best_error: Option<SpillFallback> = None;
-    for dir in auto_scratch_candidates() {
-        if !dir.is_dir() {
-            continue;
-        }
-        match classify_scratch_mount(&dir) {
-            ScratchMountKind::MemoryBacked => {
-                saw_memory_backed = true;
-                continue;
-            }
-            ScratchMountKind::RemoteOrRemovable => continue,
-            ScratchMountKind::LocalDisk => {}
-        }
-        let mut candidate_sample = *sample;
-        let Ok(space) =
-            query_space(&dir, already_written, &mut candidate_sample)
-        else {
-            best_error.get_or_insert(SpillFallback::IoError);
-            continue;
-        };
-        match effective_write_cap(budget, space, already_written) {
-            Ok(cap) => {
-                *sample = candidate_sample;
-                return Ok((dir, cap));
-            }
-            Err(reason) => {
-                best_error = Some(match best_error {
-                    Some(SpillFallback::BudgetReached) => {
-                        SpillFallback::BudgetReached
-                    }
-                    _ => reason,
-                });
-            }
-        }
-    }
-    Err(best_error.unwrap_or(if saw_memory_backed {
-        SpillFallback::MemoryBackedFs
-    } else {
-        SpillFallback::IoError
-    }))
+    let candidates = auto_scratch_candidates();
+    let initial_sample = *sample;
+    let mut winning_sample = initial_sample;
+    let selected = select_scratch_candidate(
+        &candidates,
+        budget,
+        already_written,
+        |dir| dir.is_dir().then(|| classify_scratch_mount(dir)),
+        |dir| {
+            let mut candidate_sample = initial_sample;
+            let space =
+                query_space(dir, already_written, &mut candidate_sample)?;
+            winning_sample = candidate_sample;
+            Ok(space)
+        },
+    )?;
+    *sample = winning_sample;
+    Ok(selected)
 }
 
 fn query_space(
@@ -3224,6 +3202,29 @@ impl<T: SpillPod> Buf<T> {
             Self::Ram(v) => v,
             #[cfg(target_os = "macos")]
             Self::Anon(a) => a.as_mut_slice(),
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+
+    /// Obtain mutable `Vec` access, copying back to RAM on first mutation if
+    /// currently backed by a read-only spill mapping or anonymous mapping.
+    pub(super) fn make_mut_vec(&mut self) -> &mut Vec<T> {
+        match self {
+            Self::Ram(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::Anon(anon) => {
+                *self = Self::Ram(super::copied(anon.as_slice()));
+            }
+            Self::Spilled(mapped) => {
+                #[cfg(test)]
+                BUF_COW_COPIES.set(BUF_COW_COPIES.get() + 1);
+                *self = Self::Ram(super::copied(mapped.as_slice()));
+            }
+        }
+        match self {
+            Self::Ram(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Anon(_) => unreachable!(),
             Self::Spilled(_) => unreachable!(),
         }
     }
@@ -5005,20 +5006,21 @@ Cached:          2621440 kB
             PathBuf::from("/mnt/nfs"),
             PathBuf::from("/var/tmp"),
         ];
+        let classify_linux = |p: &Path| {
+            if is_memory_backed_mount(&mounts, p) {
+                Some(ScratchMountKind::MemoryBacked)
+            } else if is_network_mount(&mounts, p) {
+                Some(ScratchMountKind::RemoteOrRemovable)
+            } else {
+                Some(ScratchMountKind::LocalDisk)
+            }
+        };
         // Skips tmpfs `/tmp` and network `/mnt/nfs`, automatically picks `/var/tmp`.
         let (picked, cap) = select_scratch_candidate(
             &candidates,
             &budget,
             0,
-            |p| {
-                if is_memory_backed_mount(&mounts, p) {
-                    Some(true)
-                } else if is_network_mount(&mounts, p) {
-                    None
-                } else {
-                    Some(false)
-                }
-            },
+            classify_linux,
             |_| Ok(ample),
         )
         .expect("selects /var/tmp");
@@ -5031,7 +5033,7 @@ Cached:          2621440 kB
                 &[PathBuf::from("/tmp"), PathBuf::from("/mnt/zram")],
                 &budget,
                 0,
-                |_| Some(true),
+                |_| Some(ScratchMountKind::MemoryBacked),
                 |_| Ok(ample),
             ),
             Err(SpillFallback::MemoryBackedFs)
@@ -5043,18 +5045,21 @@ Cached:          2621440 kB
                 &candidates,
                 &budget,
                 0,
-                |p| {
-                    if is_memory_backed_mount(&mounts, p) {
-                        Some(true)
-                    } else if is_network_mount(&mounts, p) {
-                        None
-                    } else {
-                        Some(false)
-                    }
-                },
+                classify_linux,
                 |_| Ok(full),
             ),
             Err(SpillFallback::LowFreeSpace)
+        );
+
+        // Missing explicit override never redirects to boot temp; returns IoError.
+        let missing = SpillBudget {
+            dir: Some(PathBuf::from("/nonexistent-pwrdisk-scratch-override")),
+            ..SpillBudget::default()
+        };
+        let mut sample = None;
+        assert_eq!(
+            resolve_spill_dir_and_cap(&missing, 0, &mut sample),
+            Err(SpillFallback::IoError)
         );
     }
 
@@ -5127,5 +5132,123 @@ Cached:          2621440 kB
                 assert_eq!(chunk.as_slice()[1], i as u8);
             }
         });
+    }
+
+    #[test]
+    fn auto_thresholds_never_increase_when_pressure_worsens() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // 4 GiB host with 1.6 GiB available (40% free): worsening OS pressure
+        // from Normal -> Warn -> Critical must never raise the spill threshold.
+        let normal = HostMemory {
+            total_bytes: 4 * gib,
+            available_bytes: 1638 * 1024 * 1024,
+            pressure: MemoryPressure::Normal,
+        };
+        let warn = HostMemory {
+            pressure: MemoryPressure::Warn,
+            ..normal
+        };
+        let critical = HostMemory {
+            pressure: MemoryPressure::Critical,
+            ..normal
+        };
+        assert!(
+            auto_stage1_threshold(warn) <= auto_stage1_threshold(normal),
+            "stage1 warn={} > normal={}",
+            auto_stage1_threshold(warn),
+            auto_stage1_threshold(normal)
+        );
+        assert!(
+            auto_stage1_threshold(critical) <= auto_stage1_threshold(warn),
+            "stage1 critical={} > warn={}",
+            auto_stage1_threshold(critical),
+            auto_stage1_threshold(warn)
+        );
+        assert!(
+            auto_stage2_threshold(warn) <= auto_stage2_threshold(normal),
+            "stage2 warn={} > normal={}",
+            auto_stage2_threshold(warn),
+            auto_stage2_threshold(normal)
+        );
+        assert!(
+            auto_stage2_threshold(critical) <= auto_stage2_threshold(warn),
+            "stage2 critical={} > warn={}",
+            auto_stage2_threshold(critical),
+            auto_stage2_threshold(warn)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn proptest_auto_thresholds_are_monotone_in_pressure_and_free_space(
+            total_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            avail_a_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            avail_b_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            floor_mib in 0_u64..=512,
+        ) {
+            let mib = 1024_u64 * 1024;
+            let total = total_mib * mib;
+            let avail_lo = avail_a_mib.min(avail_b_mib).min(total_mib) * mib;
+            let avail_hi = avail_a_mib.max(avail_b_mib).min(total_mib) * mib;
+            let floor = floor_mib * mib;
+
+            let normal = HostMemory {
+                total_bytes: total,
+                available_bytes: avail_hi,
+                pressure: MemoryPressure::Normal,
+            };
+            let warn = HostMemory {
+                pressure: MemoryPressure::Warn,
+                ..normal
+            };
+            let critical = HostMemory {
+                pressure: MemoryPressure::Critical,
+                ..normal
+            };
+            let tighter = HostMemory {
+                total_bytes: total,
+                available_bytes: avail_lo,
+                pressure: MemoryPressure::Normal,
+            };
+
+            let s1_n = auto_stage1_threshold_with_floor(normal, floor);
+            let s1_w = auto_stage1_threshold_with_floor(warn, floor);
+            let s1_c = auto_stage1_threshold_with_floor(critical, floor);
+            let s1_tight = auto_stage1_threshold_with_floor(tighter, floor);
+            proptest::prop_assert!(s1_c >= floor);
+            proptest::prop_assert!(s1_c <= s1_w, "stage1 critical={s1_c} > warn={s1_w}");
+            proptest::prop_assert!(s1_w <= s1_n, "stage1 warn={s1_w} > normal={s1_n}");
+            proptest::prop_assert!(
+                s1_tight <= s1_n,
+                "stage1 tighter={s1_tight} > normal={s1_n}"
+            );
+
+            let s2_n = auto_stage2_threshold_with_floor(normal, floor);
+            let s2_w = auto_stage2_threshold_with_floor(warn, floor);
+            let s2_c = auto_stage2_threshold_with_floor(critical, floor);
+            let s2_tight = auto_stage2_threshold_with_floor(tighter, floor);
+            proptest::prop_assert!(s2_c >= floor);
+            proptest::prop_assert!(s2_c <= s2_w, "stage2 critical={s2_c} > warn={s2_w}");
+            proptest::prop_assert!(s2_w <= s2_n, "stage2 warn={s2_w} > normal={s2_n}");
+            proptest::prop_assert!(
+                s2_tight <= s2_n,
+                "stage2 tighter={s2_tight} > normal={s2_n}"
+            );
+        }
     }
 }
