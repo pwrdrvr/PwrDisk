@@ -29,6 +29,59 @@ fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
     &items[usize::try_from(rng.below(items.len() as u64)).expect("index")]
 }
 
+/// A directory full of leaves needs only the root pending, regardless of
+/// width or the mix of regular files and links. The fixture's destination
+/// identity tells us which links stay inside the owner scope.
+#[cfg(unix)]
+#[test]
+fn owner_preflight_does_not_queue_leaf_paths() {
+    let mut counts = Vec::new();
+    for seed in seeds(8) {
+        for width in [8, 16, 32] {
+            let rng = &mut Rng::new(seed);
+            let fixture = Fixture::new();
+            let root = fixture.dir("owner");
+            let outside = fixture.dir("outside").join("payload");
+            let inside = root.join("payload");
+            for index in 0..width {
+                let path = root.join(format!("leaf-{index}"));
+                if rng.percent(50) {
+                    std::os::unix::fs::symlink(&inside, path).unwrap();
+                } else {
+                    std::fs::write(path, b"ordinary").unwrap();
+                }
+            }
+            let mut peak = 0;
+            let entries = 1 + std::fs::read_dir(&root).unwrap().count();
+            process::check_tree_with(&root, entries, |queued| {
+                peak = peak.max(queued);
+            })
+            .expect("internal links and regular files within the cap");
+            assert!(
+                process::check_tree_with(&root, entries - 1, |_| {})
+                    .expect_err("the bound counts leaves as well")
+                    .contains("too large")
+            );
+            if counts.len() < 3 {
+                eprintln!("{width} leaves plus payload: {peak} pending paths");
+            }
+            counts.push((seed, width, peak));
+            let escape = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape).unwrap();
+            assert!(
+                process::check_tree(&root)
+                    .expect_err("external link must refuse owner cleanup")
+                    .contains("external symlink"),
+                "seed {seed}, width {width}"
+            );
+            assert!(outside.exists());
+        }
+    }
+    for (seed, width, peak) in counts {
+        assert_eq!(peak, 1, "seed {seed}, width {width}");
+    }
+}
+
 fn count(rng: &mut Rng, low: u64, high: u64) -> usize {
     usize::try_from(low + rng.below(high - low + 1)).expect("count")
 }
