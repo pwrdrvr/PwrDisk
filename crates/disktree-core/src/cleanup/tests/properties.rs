@@ -100,6 +100,52 @@ fn raw_inspection_results_share_the_selection_bound() {
     }
 }
 
+/// The normal Review and worker preflight must accept an ordinary tree
+/// after the former two-million-entry cutoff. The counter models earlier
+/// entries in the same selection without creating millions of test files.
+#[test]
+fn raw_preflight_accepts_ordinary_tree_past_old_cutoff() {
+    let fixture = Fixture::new();
+    let path = fixture.dir("ordinary-project");
+    std::fs::write(path.join("build-output"), b"data").expect("ordinary file");
+    let roots = recognize::roots(&fixture.env);
+    let mut ancestor_cache = FxHashMap::default();
+    let visited = AtomicUsize::new(2_000_000);
+    let cancel = AtomicBool::new(false);
+    let metrics = WalkMetrics::new();
+    assert_eq!(
+        inspect_raw_target(
+            &target(&path),
+            &roots,
+            &mut ancestor_cache,
+            &visited,
+            RAW_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+            false,
+        ),
+        Ok(()),
+    );
+
+    let cache_project = fixture.dir("cache-project");
+    fixture.dir("cache-project/vendor/_cacache");
+    let mut ancestor_cache = FxHashMap::default();
+    let visited = AtomicUsize::new(2_000_000);
+    assert!(matches!(
+        inspect_raw_target(
+            &target(&cache_project),
+            &roots,
+            &mut ancestor_cache,
+            &visited,
+            RAW_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+            false,
+        ),
+        Err(RawRefusal::Cache(_)),
+    ));
+}
+
 /// A directory name that can hold the characters a cache root's name may
 /// legally have, the ones a careless parser strips or splits on included.
 #[cfg(unix)]
@@ -1223,7 +1269,7 @@ fn raw_inspection_reads_each_directory_once_without_entry_or_decoy_stats() {
         inspect_raw_on_current_pool(
             &[target(&root)],
             &fixture.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &metrics,
         )
     });
@@ -1353,7 +1399,7 @@ fn raw_inspection_operation_bounds_hold_over_generated_trees() {
             inspect_raw_on_current_pool(
                 &[target(&root)],
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &metrics,
             )
         });
@@ -1432,7 +1478,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
             inspect_raw_on_current_pool(
                 &targets,
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &crate::removal::WalkMetrics::default(),
             )
         });
@@ -1440,7 +1486,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
             inspect_raw_on_current_pool(
                 &targets,
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &crate::removal::WalkMetrics::default(),
             )
         });
@@ -1477,7 +1523,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
                 inspect_raw_on_current_pool(
                     &[target(path)],
                     &fixture.env,
-                    MAX_PREFLIGHT_ENTRIES,
+                    RAW_PREFLIGHT_ENTRIES,
                     &crate::removal::WalkMetrics::default(),
                 )
             });
@@ -1654,7 +1700,7 @@ fn parallel_raw_inspection_enforces_shared_bounds_and_per_target_cancellation()
         inspect_raw_on_current_pool(
             &[target(&mark0), target(&mark1), target(&mark2)],
             &multi.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &crate::removal::WalkMetrics::default(),
         )
     });
@@ -1702,7 +1748,7 @@ fn raw_inspection_ancestor_work_is_independent_of_mark_count() {
             inspect_raw_on_current_pool(
                 &files[..n],
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &metrics,
             )
         });
@@ -1748,7 +1794,7 @@ fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
         inspect_raw_on_current_pool_cancellable(
             &targets,
             &fixture.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &cancel,
             &metrics,
         )
@@ -1833,7 +1879,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
                 &target(&selected),
                 &roots,
                 &visited,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &cancel,
                 &metrics,
                 true,
@@ -1895,7 +1941,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
                 &target(&selected),
                 &roots,
                 &visited,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &cancel,
                 &metrics,
                 true,

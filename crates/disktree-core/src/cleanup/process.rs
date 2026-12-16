@@ -354,7 +354,7 @@ pub(super) fn check_tree(root: &Path) -> Result<(), String> {
     let mut visited = 0;
     while let Some(path) = pending.pop() {
         visited += 1;
-        if visited > super::MAX_PREFLIGHT_ENTRIES {
+        if visited > super::MAX_OWNER_PREFLIGHT_ENTRIES {
             return Err("Cache is too large for bounded owner preflight; inspect manually".into());
         }
         let meta = std::fs::symlink_metadata(&path)
@@ -387,7 +387,8 @@ pub(super) fn check_tree(root: &Path) -> Result<(), String> {
             for entry in
                 std::fs::read_dir(&path).map_err(|error| error.to_string())?
             {
-                if visited + pending.len() >= super::MAX_PREFLIGHT_ENTRIES {
+                if visited + pending.len() >= super::MAX_OWNER_PREFLIGHT_ENTRIES
+                {
                     return Err("Cache is too large for bounded owner preflight; inspect manually".into());
                 }
                 pending.push(entry.map_err(|error| error.to_string())?.path());

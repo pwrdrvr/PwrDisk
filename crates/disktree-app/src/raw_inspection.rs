@@ -1,4 +1,4 @@
-//! Review and agent previews share the worker's bounded cache inspection.
+//! Review and agent previews share the worker's cancellable cache inspection.
 //! Results belong to an exact scan and selection; painting only reads them.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

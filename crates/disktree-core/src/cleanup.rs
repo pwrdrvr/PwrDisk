@@ -23,8 +23,12 @@ mod tests;
 
 pub use recognize::inspection_reason;
 
-// Shared across the selection; one huge tree must not monopolize preflight.
-const MAX_PREFLIGHT_ENTRIES: usize = 2_000_000;
+// Raw inspection must finish even for large selections; it runs off the UI
+// thread and can be cancelled when Review or the selection changes.
+const RAW_PREFLIGHT_ENTRIES: usize = usize::MAX;
+// Owner commands can traverse links differently from PwrDisk. Their separate
+// preflight still needs a finite bound before handing a scope to the owner.
+const MAX_OWNER_PREFLIGHT_ENTRIES: usize = 2_000_000;
 
 /// Why raw removal (Trash or Permanent) cannot proceed for a marked path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -65,10 +69,10 @@ pub fn check_raw(targets: &[Target]) -> Result<(), String> {
     check_raw_with(targets, &Environment::current()?)
 }
 
-/// The same bounded inspection, with a result for each mark.
+/// The same inspection, with a result for each mark.
 ///
 /// Review keeps these results until its scan or selection changes. The entry
-/// budget is shared by the whole selection, as on the removal worker.
+/// counter is shared by the whole selection, as on the removal worker.
 pub fn inspect_raw(targets: &[Target]) -> Vec<Result<(), String>> {
     let cancel = AtomicBool::new(false);
     inspect_raw_cancellable(targets, &cancel)
@@ -89,7 +93,7 @@ pub fn inspect_raw_cancellable(
             raw_inspections_with(
                 targets,
                 &environment,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 cancel,
                 &metrics,
                 false,
@@ -111,7 +115,7 @@ fn check_raw_with(
     raw_inspections_with(
         targets,
         environment,
-        MAX_PREFLIGHT_ENTRIES,
+        RAW_PREFLIGHT_ENTRIES,
         &cancel,
         &metrics,
         false,
