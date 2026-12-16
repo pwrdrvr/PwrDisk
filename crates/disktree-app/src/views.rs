@@ -238,8 +238,7 @@ pub fn root(
         .on_action(cx.listener(
             |this, _: &crate::app_menu::ShowExplore, _, cx| {
                 if this.screen == Screen::Review && !this.has_modal() {
-                    this.screen = Screen::Explore;
-                    cx.notify();
+                    this.leave_review(cx);
                 }
             },
         ))
@@ -7569,8 +7568,7 @@ fn review_actions(
     let back = button("back", "Back", ButtonVariant::Outline, cx)
         .debug_selector(|| "back".into())
         .on_click(cx.listener(|this, _, window, cx| {
-            this.screen = Screen::Explore;
-            cx.notify();
+            this.leave_review(cx);
             window.focus(&this.focus, cx);
         }));
     let unavailable = plan.is_empty()

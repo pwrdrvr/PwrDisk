@@ -2232,6 +2232,13 @@ impl Disktree {
         cx.notify();
     }
 
+    pub(crate) fn leave_review(&mut self, cx: &mut Context<'_, Self>) {
+        self.cancel_pending_raw_inspection();
+        self.screen = Screen::Explore;
+        self.focus_request = Some(FocusTarget::Root);
+        cx.notify();
+    }
+
     /// Whether Restart to update may exit now: never while a removal runs,
     /// which an exit would stop partway through the marked list.
     pub const fn can_restart_to_update(&self) -> bool {
@@ -6240,11 +6247,7 @@ impl Disktree {
             return;
         }
         match key {
-            "escape" => {
-                self.screen = Screen::Explore;
-                self.focus_request = Some(FocusTarget::Root);
-                cx.notify();
-            }
+            "escape" => self.leave_review(cx),
             "enter" => self.commit(shift, cx),
             "!" => self.clear_marks(cx),
             "u" => self.undo_unmark(cx),

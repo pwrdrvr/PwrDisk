@@ -81,6 +81,16 @@ impl RawInspection {
 }
 
 impl Disktree {
+    pub(crate) fn cancel_pending_raw_inspection(&mut self) {
+        if self
+            .raw_inspection
+            .as_ref()
+            .is_some_and(|check| check.result.is_none())
+        {
+            self.raw_inspection = None;
+        }
+    }
+
     pub(crate) fn prepare_raw_inspection(&mut self, cx: &Context<'_, Self>) {
         self.prepare_raw_inspection_for(&self.raw_review_targets(), cx);
     }
