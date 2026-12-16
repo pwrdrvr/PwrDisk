@@ -12671,6 +12671,41 @@ fn leaving_review_cancels_pending_inspection_and_keeps_completed_result(
     });
 }
 
+/// A successful linked Show exits Review and cancels its unfinished walk.
+/// A missing path leaves Review and its pending inspection intact.
+#[gpui_kit::test]
+fn linked_show_cancels_pending_review_inspection(cx: &mut TestAppContext) {
+    use disktree_link::{Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        app.open_review(cx);
+        let root = app.root_path.clone();
+        let missing = Request::Show {
+            path: root.join("absent"),
+            root: root.clone(),
+        };
+        assert!(matches!(
+            app.answer_agent(&missing, cx),
+            Response::Error { .. }
+        ));
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.raw_inspection.is_some());
+        let known = Request::Show {
+            path: root.join("keep"),
+            root,
+        };
+        assert!(matches!(app.answer_agent(&known, cx), Response::Ok));
+        assert_eq!(app.screen, Screen::Explore);
+        assert_eq!(app.marks.len(), 1);
+        assert!(app.raw_inspection.is_none());
+    });
+}
+
 /// A result from an old selection or tree cannot change the mode, permit
 /// confirmation or authorize removal of a later selection.
 #[gpui_kit::test]

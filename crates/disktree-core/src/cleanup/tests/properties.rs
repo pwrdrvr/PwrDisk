@@ -1871,6 +1871,77 @@ fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
     );
 }
 
+/// Width can grow independently of the number of children buffered or
+/// scheduled. Compare both walkers to the directory count on disk.
+#[test]
+fn raw_inspection_bounds_pending_directories_as_width_grows() {
+    type Inspect = fn(
+        &Target,
+        &[(Owner, PathBuf)],
+        &AtomicUsize,
+        usize,
+        &AtomicBool,
+        &WalkMetrics,
+        bool,
+    ) -> Result<(), WalkError>;
+    let backends: [(&str, Inspect); 2] = [
+        ("native", inspect_raw_tree),
+        ("portable", inspect_raw_tree_portable),
+    ];
+    for workers in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .expect("pool");
+        let mut peaks = Vec::new();
+        for width in [16, 32, 64] {
+            let fixture = Fixture::new();
+            let root = fixture.env.home.join("wide");
+            std::fs::create_dir(&root).unwrap();
+            for index in 0..width {
+                let child = root.join(format!("branch-{index}"));
+                std::fs::create_dir(&child).unwrap();
+                std::fs::write(child.join("payload"), b"ordinary").unwrap();
+            }
+            let directories = 1 + std::fs::read_dir(&root).unwrap().count();
+            let roots = recognize::roots(&fixture.env);
+            for (backend, inspect) in backends {
+                let metrics = WalkMetrics::new();
+                pool.install(|| {
+                    inspect(
+                        &target(&root),
+                        &roots,
+                        &AtomicUsize::new(0),
+                        RAW_PREFLIGHT_ENTRIES,
+                        &AtomicBool::new(false),
+                        &metrics,
+                        true,
+                    )
+                })
+                .expect("ordinary directory tree");
+                assert_eq!(metrics.dir_listings(), directories);
+                peaks.push((
+                    width,
+                    backend,
+                    metrics.peak_buffered_dirs(),
+                    metrics.peak_queued_dirs(),
+                ));
+            }
+        }
+        eprintln!("{workers} workers: {peaks:?}");
+        for (width, backend, buffered, queued) in peaks {
+            assert!(
+                buffered <= 2,
+                "{backend}, width {width}: {buffered} buffered"
+            );
+            assert!(
+                queued <= 2 * (workers - 1),
+                "{backend}, width {width}: {queued} jobs queued on {workers} workers"
+            );
+        }
+    }
+}
+
 /// The portable parallel tree walker (used in production on Windows) must
 /// match the cleanable-cache oracle across generated trees, respect selection
 /// bounds, stop on cancellation, and avoid decoy shape stats.

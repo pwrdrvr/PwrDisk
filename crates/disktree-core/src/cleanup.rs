@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(not(unix), test))]
+use crate::removal::{DirStep, DirectoryWalk, ListingProgress, walk_bounded};
 use crate::removal::{Plan, Target, WalkBudget, WalkError, WalkMetrics};
 
 mod playwright;
@@ -66,7 +68,14 @@ impl RawRefusal {
 /// cleanup, which offers its owner's command first. Nothing else is held
 /// back, however cache-like its name.
 pub fn check_raw(targets: &[Target]) -> Result<(), String> {
-    check_raw_with(targets, &Environment::current()?)
+    check_raw_cancellable(targets, &AtomicBool::new(false))
+}
+
+pub(crate) fn check_raw_cancellable(
+    targets: &[Target],
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    check_raw_with_cancel(targets, &Environment::current()?, cancel)
 }
 
 /// The same inspection, with a result for each mark.
@@ -104,11 +113,19 @@ pub fn inspect_raw_cancellable(
     }
 }
 
+#[cfg(test)]
 fn check_raw_with(
     targets: &[Target],
     environment: &Environment,
 ) -> Result<(), String> {
-    let cancel = AtomicBool::new(false);
+    check_raw_with_cancel(targets, environment, &AtomicBool::new(false))
+}
+
+fn check_raw_with_cancel(
+    targets: &[Target],
+    environment: &Environment,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let metrics = WalkMetrics::new();
     // A worker refuses the entire run on the first error, so later marks
     // must not be walked while preparing a refusal it already knows.
@@ -116,7 +133,7 @@ fn check_raw_with(
         targets,
         environment,
         RAW_PREFLIGHT_ENTRIES,
-        &cancel,
+        cancel,
         &metrics,
         false,
     )
@@ -414,138 +431,121 @@ fn inspect_raw_tree_portable_in_pool(
         return Ok(());
     }
     budget.claim(1)?;
-    let first_error = std::sync::OnceLock::new();
-    rayon::scope(|scope| {
-        walk_dir_portable(
-            scope,
-            path.to_owned(),
-            target_roots,
-            budget,
-            metrics,
-            &first_error,
-        );
-    });
-    if let Some(error) = first_error.into_inner() {
-        return Err(error);
-    }
-    if budget.externally_cancelled() {
-        return Err(WalkError::Cancelled);
-    }
-    Ok(())
+    let walker = PortableWalk {
+        target_roots,
+        budget,
+        metrics,
+    };
+    walk_bounded(&walker, || walker.begin(path.to_owned()), budget, metrics)
 }
 
 #[cfg(any(not(unix), test))]
-fn walk_dir_portable<'scope>(
-    scope: &rayon::Scope<'scope>,
-    mut current: PathBuf,
-    target_roots: &'scope [(Owner, PathBuf)],
-    budget: &'scope WalkBudget<'scope>,
-    metrics: &'scope WalkMetrics,
-    first_error: &'scope std::sync::OnceLock<WalkError>,
-) {
-    let record = |error: WalkError| {
-        let _ = first_error.set(error);
-        budget.cancel();
-    };
-    loop {
-        if budget.stopped() {
-            return;
-        }
-        if let Some(owner) = recognize::cleanable_direct(&current, target_roots)
-        {
-            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
-            return;
-        }
-        metrics.record_dir_listing();
-        let listing = match std::fs::read_dir(&current) {
-            Ok(listing) => listing,
-            Err(error) => {
-                record(WalkError::Io(error.to_string()));
-                return;
-            }
-        };
-        let mut scan = recognize::ShapeScan::default();
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        let mut pending_entries = 0_usize;
-        let mut flush_at = budget.batch_limit();
-        let mut bound_error: Option<WalkError> = None;
+struct PortableWalk<'a> {
+    target_roots: &'a [(Owner, PathBuf)],
+    budget: &'a WalkBudget<'a>,
+    metrics: &'a WalkMetrics,
+}
 
-        for entry in listing {
-            if budget.stopped() {
-                return;
+#[cfg(any(not(unix), test))]
+struct PortableFrame {
+    path: PathBuf,
+    listing: std::fs::ReadDir,
+    shape: recognize::ShapeScan,
+    progress: ListingProgress<PathBuf>,
+}
+
+#[cfg(any(not(unix), test))]
+impl PortableWalk<'_> {
+    fn begin(&self, path: PathBuf) -> Result<PortableFrame, WalkError> {
+        if let Some(owner) =
+            recognize::cleanable_direct(&path, self.target_roots)
+        {
+            return Err(WalkError::Visitor(raw_cache_refusal(&path, owner)));
+        }
+        self.metrics.record_dir_listing();
+        let listing = std::fs::read_dir(&path)
+            .map_err(|error| WalkError::Io(error.to_string()))?;
+        Ok(PortableFrame {
+            path,
+            listing,
+            shape: recognize::ShapeScan::default(),
+            progress: ListingProgress::new(self.budget),
+        })
+    }
+}
+
+#[cfg(any(not(unix), test))]
+impl DirectoryWalk for PortableWalk<'_> {
+    type Frame = PortableFrame;
+    type Child = PathBuf;
+    type Job = PathBuf;
+
+    fn step(
+        &self,
+        frame: &mut Self::Frame,
+    ) -> Result<DirStep<PathBuf>, WalkError> {
+        let mut bound = Ok(());
+        for entry in frame.listing.by_ref() {
+            if self.budget.stopped() {
+                return Ok(DirStep::Done);
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    record(WalkError::Io(error.to_string()));
-                    return;
-                }
-            };
-            metrics.record_entry_read();
-            let kind = match entry.file_type() {
-                Ok(file_type) => recognize::EntryKind::from_std(file_type),
-                Err(error) => {
-                    record(WalkError::Io(error.to_string()));
-                    return;
-                }
-            };
-            scan.observe(&entry.file_name(), kind);
+            let entry =
+                entry.map_err(|error| WalkError::Io(error.to_string()))?;
+            self.metrics.record_entry_read();
+            let kind = entry
+                .file_type()
+                .map(recognize::EntryKind::from_std)
+                .map_err(|error| WalkError::Io(error.to_string()))?;
+            frame.shape.observe(&entry.file_name(), kind);
+            bound = frame.progress.count(self.budget);
+            if bound.is_err() {
+                break;
+            }
             if kind == recognize::EntryKind::Directory {
-                subdirs.push(entry.path());
-            }
-            pending_entries += 1;
-            if pending_entries >= flush_at {
-                if let Err(error) = budget.claim(pending_entries) {
-                    bound_error = Some(error);
-                    break;
-                }
-                pending_entries = 0;
-                flush_at = budget.batch_limit();
-            }
-        }
-
-        if let Some(owner) = scan.finish_in_path(&current, metrics) {
-            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
-            return;
-        }
-        if let Some(error) = bound_error {
-            record(error);
-            return;
-        }
-        if pending_entries > 0
-            && let Err(error) = budget.claim(pending_entries)
-        {
-            record(error);
-            return;
-        }
-        if budget.stopped() {
-            return;
-        }
-
-        match subdirs.len() {
-            0 => return,
-            1 => {
-                current = subdirs.pop().expect("single child directory");
-            }
-            _ => {
-                for child in subdirs {
-                    if budget.stopped() {
+                match frame.progress.offer(
+                    entry.path(),
+                    self.budget,
+                    self.metrics,
+                ) {
+                    Ok(Some(child)) => return Ok(DirStep::Branch(child)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        bound = Err(error);
                         break;
                     }
-                    scope.spawn(move |scope| {
-                        walk_dir_portable(
-                            scope,
-                            child,
-                            target_roots,
-                            budget,
-                            metrics,
-                            first_error,
-                        );
-                    });
                 }
-                return;
             }
         }
+        let shape = std::mem::take(&mut frame.shape);
+        if let Some(owner) = shape.finish_in_path(&frame.path, self.metrics) {
+            return Err(WalkError::Visitor(raw_cache_refusal(
+                &frame.path,
+                owner,
+            )));
+        }
+        bound?;
+        frame.progress.flush(self.budget)?;
+        Ok(frame.progress.finish())
+    }
+
+    fn descend(
+        &self,
+        _: &Self::Frame,
+        child: PathBuf,
+    ) -> Result<Self::Frame, WalkError> {
+        self.begin(child)
+    }
+
+    fn job(
+        &self,
+        _: &mut Self::Frame,
+        child: PathBuf,
+    ) -> Result<Self::Job, WalkError> {
+        Ok(child)
+    }
+
+    fn resume(&self, child: Self::Job) -> Result<Self::Frame, WalkError> {
+        self.begin(child)
     }
 }
 

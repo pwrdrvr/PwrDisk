@@ -8,9 +8,10 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 #[cfg(unix)]
 use rustix::fs::{AtFlags, CWD, Dir, FileType, Stat, statat};
@@ -61,6 +62,8 @@ pub struct WalkMetrics {
     shape_stats: AtomicUsize,
     entries_read: AtomicUsize,
     ancestor_reads: AtomicUsize,
+    peak_buffered_dirs: AtomicUsize,
+    peak_queued_dirs: AtomicUsize,
     #[cfg(unix)]
     open_dirs: AtomicUsize,
     #[cfg(unix)]
@@ -76,6 +79,8 @@ impl WalkMetrics {
             shape_stats: AtomicUsize::new(0),
             entries_read: AtomicUsize::new(0),
             ancestor_reads: AtomicUsize::new(0),
+            peak_buffered_dirs: AtomicUsize::new(0),
+            peak_queued_dirs: AtomicUsize::new(0),
             #[cfg(unix)]
             open_dirs: AtomicUsize::new(0),
             #[cfg(unix)]
@@ -101,6 +106,22 @@ impl WalkMetrics {
 
     pub fn record_ancestor_read(&self) {
         self.ancestor_reads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_buffered_dirs(&self, count: usize) {
+        self.peak_buffered_dirs.fetch_max(count, Ordering::Relaxed);
+    }
+
+    pub fn peak_buffered_dirs(&self) -> usize {
+        self.peak_buffered_dirs.load(Ordering::Relaxed)
+    }
+
+    fn record_queued_dirs(&self, count: usize) {
+        self.peak_queued_dirs.fetch_max(count, Ordering::Relaxed);
+    }
+
+    pub fn peak_queued_dirs(&self) -> usize {
+        self.peak_queued_dirs.load(Ordering::Relaxed)
     }
 
     #[cfg(unix)]
@@ -168,6 +189,10 @@ impl WalkMetrics {
     pub const fn record_entry_read(&self) {}
 
     pub const fn record_ancestor_read(&self) {}
+
+    pub const fn record_buffered_dirs(&self, _count: usize) {}
+
+    const fn record_queued_dirs(&self, _count: usize) {}
 
     #[cfg(unix)]
     pub const fn record_open_dir(&self) {}
@@ -337,6 +362,215 @@ impl<'a> Budget<'a> {
     }
 }
 
+/// One name of lookahead keeps single-child chains on the tail path. The
+/// other name is dispatched as soon as the listing sees a second child.
+pub struct ListingProgress<T> {
+    child: Option<T>,
+    entries: usize,
+    flush_at: usize,
+}
+
+impl<T> ListingProgress<T> {
+    pub(crate) fn new(budget: &Budget<'_>) -> Self {
+        Self {
+            child: None,
+            entries: 0,
+            flush_at: budget.batch_limit(),
+        }
+    }
+
+    pub(crate) fn count(
+        &mut self,
+        budget: &Budget<'_>,
+    ) -> Result<(), WalkError> {
+        if self.entries == 0 && budget.maximum != usize::MAX {
+            self.flush_at = budget.batch_limit();
+        }
+        self.entries += 1;
+        if self.entries >= self.flush_at {
+            self.flush(budget)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn offer(
+        &mut self,
+        child: T,
+        budget: &Budget<'_>,
+        metrics: &WalkMetrics,
+    ) -> Result<Option<T>, WalkError> {
+        let previous = self.child.replace(child);
+        metrics.record_buffered_dirs(1 + usize::from(previous.is_some()));
+        // An admitted child can start another listing immediately. With a
+        // finite budget, charge the parent's entries before that can happen.
+        if previous.is_some() && budget.maximum != usize::MAX {
+            self.flush(budget)?;
+        }
+        Ok(previous)
+    }
+
+    pub(crate) fn flush(
+        &mut self,
+        budget: &Budget<'_>,
+    ) -> Result<(), WalkError> {
+        budget.claim(std::mem::take(&mut self.entries))
+    }
+
+    pub(crate) fn finish(&mut self) -> DirStep<T> {
+        self.child.take().map_or(DirStep::Done, DirStep::Last)
+    }
+}
+
+pub enum DirStep<T> {
+    Branch(T),
+    Last(T),
+    Done,
+}
+
+/// Backend-specific listing and boundary checks. A job is a child that can
+/// be opened by another worker without sharing the parent's listing cursor.
+pub trait DirectoryWalk: Sync {
+    type Frame;
+    type Child;
+    type Job: Send;
+
+    fn step(
+        &self,
+        frame: &mut Self::Frame,
+    ) -> Result<DirStep<Self::Child>, WalkError>;
+    fn descend(
+        &self,
+        frame: &Self::Frame,
+        child: Self::Child,
+    ) -> Result<Self::Frame, WalkError>;
+    fn job(
+        &self,
+        frame: &mut Self::Frame,
+        child: Self::Child,
+    ) -> Result<Self::Job, WalkError>;
+    fn resume(&self, job: Self::Job) -> Result<Self::Frame, WalkError>;
+}
+
+struct DirQueue {
+    pending: AtomicUsize,
+    maximum: usize,
+}
+
+impl DirQueue {
+    fn reserve(&self, metrics: &WalkMetrics) -> Option<QueuedDir<'_>> {
+        let old = self
+            .pending
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |pending| {
+                (pending < self.maximum).then_some(pending + 1)
+            })
+            .ok()?;
+        metrics.record_queued_dirs(old + 1);
+        Some(QueuedDir(self))
+    }
+}
+
+struct QueuedDir<'a>(&'a DirQueue);
+
+impl Drop for QueuedDir<'_> {
+    fn drop(&mut self) {
+        self.0.pending.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+struct Traversal<'a> {
+    budget: &'a Budget<'a>,
+    metrics: &'a WalkMetrics,
+    queue: DirQueue,
+    first_error: OnceLock<WalkError>,
+}
+
+impl Traversal<'_> {
+    fn record(&self, error: WalkError) {
+        let _ = self.first_error.set(error);
+        self.budget.cancel();
+    }
+
+    fn walk<'scope, W: DirectoryWalk>(
+        &'scope self,
+        scope: &rayon::Scope<'scope>,
+        walker: &'scope W,
+        mut frame: W::Frame,
+    ) -> Result<(), WalkError> {
+        let mut parents = Vec::new();
+        loop {
+            if self.budget.stopped() {
+                return Ok(());
+            }
+            match walker.step(&mut frame)? {
+                DirStep::Branch(child) => {
+                    if let Some(queued) = self.queue.reserve(self.metrics) {
+                        let job = walker.job(&mut frame, child)?;
+                        scope.spawn(move |scope| {
+                            drop(queued);
+                            if !self.budget.stopped()
+                                && let Err(error) =
+                                    walker.resume(job).and_then(|frame| {
+                                        self.walk(scope, walker, frame)
+                                    })
+                            {
+                                self.record(error);
+                            }
+                        });
+                    } else {
+                        let child = walker.descend(&frame, child)?;
+                        parents.push(std::mem::replace(&mut frame, child));
+                    }
+                }
+                DirStep::Last(child) => {
+                    frame = walker.descend(&frame, child)?;
+                }
+                DirStep::Done => {
+                    let Some(parent) = parents.pop() else {
+                        return Ok(());
+                    };
+                    frame = parent;
+                }
+            }
+        }
+    }
+}
+
+/// Bound waiting Rayon jobs independently of tree size. A worker with no
+/// slot walks a branch itself using a heap stack, so it never waits for a
+/// slot while holding a listing. Last children replace their parent frame.
+pub fn walk_bounded<W: DirectoryWalk>(
+    walker: &W,
+    root: impl FnOnce() -> Result<W::Frame, WalkError> + Send,
+    budget: &Budget<'_>,
+    metrics: &WalkMetrics,
+) -> Result<(), WalkError> {
+    let traversal = Traversal {
+        budget,
+        metrics,
+        queue: DirQueue {
+            pending: AtomicUsize::new(0),
+            // Two waiting jobs per other worker keep work available for
+            // stealing without queuing every sibling in a wide listing.
+            maximum: rayon::current_num_threads().saturating_sub(1) * 2,
+        },
+        first_error: OnceLock::new(),
+    };
+    rayon::scope(|scope| {
+        if let Err(error) =
+            root().and_then(|frame| traversal.walk(scope, walker, frame))
+        {
+            traversal.record(error);
+        }
+    });
+    if let Some(error) = traversal.first_error.into_inner() {
+        return Err(error);
+    }
+    if budget.externally_cancelled() {
+        return Err(WalkError::Cancelled);
+    }
+    Ok(())
+}
+
 /// Single-pass directory observer driven by [`inspect`].
 #[cfg(unix)]
 pub trait Visitor: Sync {
@@ -401,25 +635,9 @@ fn open_child<'m>(
     Ok(dir)
 }
 
-#[cfg(unix)]
-fn record_error(
-    budget: &Budget<'_>,
-    first_error: &OnceLock<WalkError>,
-    error: WalkError,
-) {
-    let _ = first_error.set(error);
-    budget.cancel();
-}
-
-/// Inspect every entry without giving descendant paths to the kernel.
-///
-/// Full paths can exceed `PATH_MAX` even though each component is legal.
-/// Each directory is listed once via `d_type`, falling back to `statat` only
-/// when the filesystem reports `FileType::Unknown`. Single-child chains loop
-/// in place with one descriptor, and branching directories spawn children onto
-/// `rayon::scope` with one shared `Arc<DirFd>` parent descriptor so neither
-/// worker call stacks nor open descriptors grow with directory width or
-/// branching depth.
+/// Inspect each directory once, without handing descendant paths to the
+/// kernel. Relative opens preserve the removal boundary and support paths
+/// beyond `PATH_MAX`. Only unknown entry types require a metadata lookup.
 #[cfg(unix)]
 pub fn inspect<V: Visitor>(
     path: &Path,
@@ -431,8 +649,6 @@ pub fn inspect<V: Visitor>(
         .install(|| inspect_in_current_pool(path, budget, visitor, metrics))
 }
 
-/// Same traversal as [`inspect`], using whichever Rayon pool the caller is
-/// installed on (for deterministic single-worker and differential tests).
 #[cfg(unix)]
 pub fn inspect_in_current_pool<V: Visitor>(
     path: &Path,
@@ -459,273 +675,199 @@ pub fn inspect_in_current_pool<V: Visitor>(
         WalkError::Io(format!("Cannot inspect {}: {error}", path.display()))
     })?;
     budget.claim(1)?;
-    let first_error = OnceLock::new();
-    rayon::scope(|scope| {
-        walk_dir(
-            scope,
-            dir,
-            path.to_owned(),
-            &top,
-            budget,
-            visitor,
-            metrics,
-            &first_error,
-        );
-    });
-    if let Some(error) = first_error.into_inner() {
-        return Err(error);
-    }
-    if budget.externally_cancelled() {
-        return Err(WalkError::Cancelled);
-    }
-    Ok(())
+    let walker = UnixWalk {
+        visitor,
+        top,
+        budget,
+        metrics,
+    };
+    walk_bounded(
+        &walker,
+        || walker.begin(path.to_owned(), dir),
+        budget,
+        metrics,
+    )
 }
 
 #[cfg(unix)]
-#[allow(
-    clippy::too_many_arguments,
-    reason = "Scoped worker references stay flat instead of boxing a context"
-)]
-fn walk_dir<'scope, V: Visitor>(
-    scope: &rayon::Scope<'scope>,
-    mut dir: DirFd<'scope>,
-    mut current: PathBuf,
-    top: &'scope Volume,
-    budget: &'scope Budget<'scope>,
-    visitor: &'scope V,
-    metrics: &'scope WalkMetrics,
-    first_error: &'scope OnceLock<WalkError>,
-) {
-    loop {
-        if budget.stopped() {
-            return;
-        }
-        let mut state = match visitor.enter_dir(&current) {
-            Ok(state) => state,
-            Err(error) => {
-                record_error(budget, first_error, WalkError::Visitor(error));
-                return;
-            }
-        };
-        let mut listing = match dir.into_listing() {
-            Ok(listing) => listing,
-            Err(error) => {
-                record_error(
-                    budget,
-                    first_error,
-                    WalkError::Io(format!(
-                        "Cannot list {}: {error}",
-                        current.display()
-                    )),
-                );
-                return;
-            }
-        };
-        let mut subdirs: Vec<CString> = Vec::new();
-        let mut pending_entries = 0_usize;
-        let mut flush_at = budget.batch_limit();
-        let mut bound_error: Option<WalkError> = None;
+struct UnixWalk<'a, V> {
+    visitor: &'a V,
+    top: Volume,
+    budget: &'a Budget<'a>,
+    metrics: &'a WalkMetrics,
+}
 
-        while let Some(entry) = listing.dir.next() {
-            if budget.stopped() {
-                return;
+#[cfg(unix)]
+struct UnixFrame<'a, S> {
+    path: PathBuf,
+    listing: TrackedDir<'a>,
+    state: Option<S>,
+    progress: ListingProgress<CString>,
+    shared_parent: Option<Arc<UnixParent<'a>>>,
+}
+
+#[cfg(unix)]
+struct UnixParent<'a> {
+    path: PathBuf,
+    fd: DirFd<'a>,
+}
+
+#[cfg(unix)]
+impl<'a, V: Visitor> UnixWalk<'a, V> {
+    fn begin(
+        &self,
+        path: PathBuf,
+        dir: DirFd<'a>,
+    ) -> Result<UnixFrame<'a, V::DirState>, WalkError> {
+        let state =
+            self.visitor.enter_dir(&path).map_err(WalkError::Visitor)?;
+        let listing = dir.into_listing().map_err(|error| {
+            WalkError::Io(format!("Cannot list {}: {error}", path.display()))
+        })?;
+        Ok(UnixFrame {
+            path,
+            listing,
+            state: Some(state),
+            progress: ListingProgress::new(self.budget),
+            shared_parent: None,
+        })
+    }
+
+    fn open(
+        &self,
+        parent: BorrowedFd<'_>,
+        path: &Path,
+        name: &CStr,
+    ) -> Result<UnixFrame<'a, V::DirState>, WalkError> {
+        let child = path.join(OsStr::from_bytes(name.to_bytes()));
+        let dir = open_child(parent, name, &child, &self.top, self.metrics)?;
+        self.begin(child, dir)
+    }
+}
+
+#[cfg(unix)]
+impl<S> UnixFrame<'_, S> {
+    fn fd(&self) -> Result<BorrowedFd<'_>, WalkError> {
+        self.listing.dir.fd().map_err(|error| {
+            WalkError::Io(format!(
+                "Cannot inspect {}: {error}",
+                self.path.display()
+            ))
+        })
+    }
+}
+
+#[cfg(unix)]
+impl<'a, V: Visitor> DirectoryWalk for UnixWalk<'a, V> {
+    type Frame = UnixFrame<'a, V::DirState>;
+    type Child = CString;
+    type Job = (Arc<UnixParent<'a>>, CString);
+
+    fn step(
+        &self,
+        frame: &mut Self::Frame,
+    ) -> Result<DirStep<CString>, WalkError> {
+        let mut bound = Ok(());
+        while let Some(entry) = frame.listing.dir.next() {
+            if self.budget.stopped() {
+                return Ok(DirStep::Done);
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    record_error(
-                        budget,
-                        first_error,
-                        WalkError::Io(format!(
-                            "Cannot list {}: {error}",
-                            current.display()
-                        )),
-                    );
-                    return;
-                }
-            };
+            let entry = entry.map_err(|error| {
+                WalkError::Io(format!(
+                    "Cannot list {}: {error}",
+                    frame.path.display()
+                ))
+            })?;
             let name = entry.file_name();
             if name == c"." || name == c".." {
                 continue;
             }
-            metrics.record_entry_read();
+            self.metrics.record_entry_read();
             let mut kind = entry.file_type();
             if kind == FileType::Unknown {
-                let parent = match listing.dir.fd() {
-                    Ok(fd) => fd,
-                    Err(error) => {
-                        record_error(
-                            budget,
-                            first_error,
-                            WalkError::Io(format!(
-                                "Cannot inspect {}: {error}",
-                                current.display()
-                            )),
-                        );
-                        return;
-                    }
-                };
-                let stat = match entry_stat(parent, name, metrics) {
-                    Ok(stat) => stat,
-                    Err(error) => {
-                        let entry_path =
-                            current.join(OsStr::from_bytes(name.to_bytes()));
-                        record_error(
-                            budget,
-                            first_error,
-                            WalkError::Io(format!(
-                                "Cannot inspect {}: {error}",
-                                entry_path.display()
-                            )),
-                        );
-                        return;
-                    }
-                };
+                let stat = entry_stat(frame.fd()?, name, self.metrics)
+                    .map_err(|error| {
+                        let path =
+                            frame.path.join(OsStr::from_bytes(name.to_bytes()));
+                        WalkError::Io(format!(
+                            "Cannot inspect {}: {error}",
+                            path.display()
+                        ))
+                    })?;
                 kind = FileType::from_raw_mode(stat.st_mode);
             }
-            let os_name = OsStr::from_bytes(name.to_bytes());
-            visitor.see_child(&mut state, &current, os_name, kind);
+            self.visitor.see_child(
+                frame.state.as_mut().expect("listing state"),
+                &frame.path,
+                OsStr::from_bytes(name.to_bytes()),
+                kind,
+            );
+            bound = frame.progress.count(self.budget);
+            if bound.is_err() {
+                break;
+            }
             if kind == FileType::Directory {
-                subdirs.push(name.to_owned());
-            }
-            // Reserve both files and subdirectories against the selection
-            // budget during listing so a wide tree of subdirectories cannot
-            // drain an unbounded directory stream or grow `subdirs` past the
-            // cap. Each child directory is therefore already accounted for
-            // before its own `walk_dir` begins.
-            pending_entries += 1;
-            if pending_entries >= flush_at {
-                if let Err(error) = budget.claim(pending_entries) {
-                    bound_error = Some(error);
-                    break;
-                }
-                pending_entries = 0;
-                flush_at = budget.batch_limit();
-            }
-        }
-
-        let dir_fd = match listing.dir.fd() {
-            Ok(fd) => fd,
-            Err(error) => {
-                record_error(
-                    budget,
-                    first_error,
-                    WalkError::Io(format!(
-                        "Cannot inspect {}: {error}",
-                        current.display()
-                    )),
-                );
-                return;
-            }
-        };
-        // Check this directory's own shape before failing on children's budget
-        // so a relocated cache root is still recognized even if it holds more
-        // entries than the selection bound.
-        if let Err(error) = visitor.finish_dir(&current, dir_fd, state, metrics)
-        {
-            record_error(budget, first_error, WalkError::Visitor(error));
-            return;
-        }
-        if let Some(error) = bound_error {
-            record_error(budget, first_error, error);
-            return;
-        }
-        if pending_entries > 0
-            && let Err(error) = budget.claim(pending_entries)
-        {
-            record_error(budget, first_error, error);
-            return;
-        }
-        if budget.stopped() {
-            return;
-        }
-
-        match subdirs.len() {
-            0 => return,
-            1 => {
-                let child_name = &subdirs[0];
-                let child_path =
-                    current.join(OsStr::from_bytes(child_name.as_bytes()));
-                let child_dir = match open_child(
-                    dir_fd,
-                    child_name,
-                    &child_path,
-                    top,
-                    metrics,
+                match frame.progress.offer(
+                    name.to_owned(),
+                    self.budget,
+                    self.metrics,
                 ) {
-                    Ok(fd) => fd,
+                    Ok(Some(child)) => return Ok(DirStep::Branch(child)),
+                    Ok(None) => {}
                     Err(error) => {
-                        record_error(budget, first_error, error);
-                        return;
-                    }
-                };
-                drop(listing);
-                dir = child_dir;
-                current = child_path;
-            }
-            _ => {
-                // Keep one shared parent fd while dropping `Dir` (`!Sync`),
-                // then spawn each child onto `scope` so branching trees never
-                // recurse on the worker stack and release `parent_fd` as soon
-                // as their direct children are opened.
-                let parent_fd = match DirFd::dup(dir_fd, metrics) {
-                    Ok(fd) => Arc::new(fd),
-                    Err(error) => {
-                        record_error(
-                            budget,
-                            first_error,
-                            WalkError::Io(format!(
-                                "Cannot inspect {}: {error}",
-                                current.display()
-                            )),
-                        );
-                        return;
-                    }
-                };
-                drop(listing);
-                let parent_path = Arc::new(current);
-                for child_name in subdirs {
-                    if budget.stopped() {
+                        bound = Err(error);
                         break;
                     }
-                    let parent_fd = Arc::clone(&parent_fd);
-                    let parent_path = Arc::clone(&parent_path);
-                    scope.spawn(move |scope| {
-                        if budget.stopped() {
-                            return;
-                        }
-                        let child_path = parent_path
-                            .join(OsStr::from_bytes(child_name.as_bytes()));
-                        let child_dir = match open_child(
-                            parent_fd.as_fd(),
-                            &child_name,
-                            &child_path,
-                            top,
-                            metrics,
-                        ) {
-                            Ok(fd) => fd,
-                            Err(error) => {
-                                record_error(budget, first_error, error);
-                                return;
-                            }
-                        };
-                        drop(parent_fd);
-                        drop(parent_path);
-                        walk_dir(
-                            scope,
-                            child_dir,
-                            child_path,
-                            top,
-                            budget,
-                            visitor,
-                            metrics,
-                            first_error,
-                        );
-                    });
                 }
-                return;
             }
         }
+        // Finish shape recognition before returning a listing-budget error.
+        let state = frame.state.take().expect("listing state");
+        self.visitor
+            .finish_dir(&frame.path, frame.fd()?, state, self.metrics)
+            .map_err(WalkError::Visitor)?;
+        bound?;
+        frame.progress.flush(self.budget)?;
+        Ok(frame.progress.finish())
+    }
+
+    fn descend(
+        &self,
+        frame: &Self::Frame,
+        child: CString,
+    ) -> Result<Self::Frame, WalkError> {
+        self.open(frame.fd()?, &frame.path, &child)
+    }
+
+    fn job(
+        &self,
+        frame: &mut Self::Frame,
+        child: CString,
+    ) -> Result<Self::Job, WalkError> {
+        if frame.shared_parent.is_none() {
+            let fd =
+                DirFd::dup(frame.fd()?, self.metrics).map_err(|error| {
+                    WalkError::Io(format!(
+                        "Cannot inspect {}: {error}",
+                        frame.path.display()
+                    ))
+                })?;
+            frame.shared_parent = Some(Arc::new(UnixParent {
+                path: frame.path.clone(),
+                fd,
+            }));
+        }
+        Ok((
+            Arc::clone(frame.shared_parent.as_ref().expect("shared parent")),
+            child,
+        ))
+    }
+
+    fn resume(
+        &self,
+        (parent, child): Self::Job,
+    ) -> Result<Self::Frame, WalkError> {
+        self.open(parent.fd.as_fd(), &parent.path, &child)
     }
 }
 
@@ -1119,7 +1261,7 @@ mod tests {
 
     /// A wide directory of files OR subdirectories must stop reading entries
     /// once the selection budget is crossed, rather than draining the entire
-    /// directory stream or queuing unbounded subdirectory names.
+    /// directory stream or descending into an entry past the bound.
     #[test]
     fn listing_stops_at_selection_bound_for_both_files_and_subdirectories() {
         for subdirs in [false, true] {
@@ -1151,11 +1293,14 @@ mod tests {
                     "subdirs={subdirs}, maximum={maximum}: {error:?}"
                 );
                 assert_eq!(metrics.open_dirs(), 0);
-                assert_eq!(
-                    metrics.dir_listings(),
-                    1,
-                    "subdirs={subdirs}, maximum={maximum}: must not descend past bound"
-                );
+                if subdirs {
+                    // An earlier admitted child may already have been listed
+                    // when the parent runs out of budget. No child beyond
+                    // that prefix can be opened.
+                    assert!(metrics.dir_listings() <= maximum);
+                } else {
+                    assert_eq!(metrics.dir_listings(), 1);
+                }
                 // Root claims 1, so listing must break on entry `maximum`
                 // rather than draining all `total_children` entries.
                 assert_eq!(
@@ -1166,6 +1311,95 @@ mod tests {
                 );
                 assert!(visited.load(Ordering::Relaxed) > maximum);
             }
+        }
+    }
+
+    /// Buffered parent entries must spend their budget before a branch
+    /// starts, including when neither parent nor child fills a batch.
+    #[test]
+    fn streaming_charges_parent_entries_before_descending() {
+        let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+        let mut parents = vec![temp.path().to_owned()];
+        for _ in 0..4 {
+            parents = parents
+                .iter()
+                .flat_map(|parent| [parent.join("a"), parent.join("b")])
+                .collect();
+            for path in &parents {
+                std::fs::create_dir(path).expect("branch");
+            }
+        }
+        let visited = AtomicUsize::new(0);
+        let budget = Budget::new(&visited, 3);
+        let metrics = WalkMetrics::new();
+        let recorder = Recorder::new();
+        let result = pool(1).install(|| {
+            inspect_in_current_pool(temp.path(), &budget, &recorder, &metrics)
+        });
+        assert!(matches!(result, Err(WalkError::Bound(_))), "{result:?}");
+        assert_eq!(
+            metrics.entries_read(),
+            3,
+            "the first entry past the bound stops the walk"
+        );
+    }
+
+    #[test]
+    fn external_stop_interrupts_an_active_listing() {
+        struct StopAt<'a> {
+            flag: &'a AtomicBool,
+            entries: AtomicUsize,
+            at: usize,
+        }
+
+        impl Visitor for StopAt<'_> {
+            type DirState = ();
+
+            fn enter_dir(&self, _: &Path) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn see_child(&self, (): &mut (), _: &Path, _: &OsStr, _: FileType) {
+                if self.entries.fetch_add(1, Ordering::Relaxed) + 1 == self.at {
+                    self.flag.store(true, Ordering::Relaxed);
+                }
+            }
+
+            fn finish_dir(
+                &self,
+                _: &Path,
+                _: BorrowedFd<'_>,
+                (): (),
+                _: &WalkMetrics,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+        }
+
+        let temp = tempfile::tempdir_in("/tmp").expect("fixture");
+        for index in 0..64 {
+            std::fs::write(
+                temp.path().join(format!("file-{index}")),
+                b"payload",
+            )
+            .unwrap();
+        }
+        for at in [1, 9, 63] {
+            let flag = AtomicBool::new(false);
+            let visited = AtomicUsize::new(0);
+            let budget = Budget::with_cancel(&visited, usize::MAX, &flag);
+            let visitor = StopAt {
+                flag: &flag,
+                entries: AtomicUsize::new(0),
+                at,
+            };
+            let metrics = WalkMetrics::new();
+            assert_eq!(
+                inspect(temp.path(), &budget, &visitor, &metrics),
+                Err(WalkError::Cancelled)
+            );
+            assert_eq!(metrics.entries_read(), at);
+            assert_eq!(metrics.open_dirs(), 0);
         }
     }
 

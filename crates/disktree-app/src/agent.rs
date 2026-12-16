@@ -750,8 +750,10 @@ impl Disktree {
         let Some(crumbs) = self.crumbs_for_path(path) else {
             return false;
         };
-        if matches!(self.screen, Screen::Review | Screen::Done) {
-            self.screen = Screen::Explore;
+        match self.screen {
+            Screen::Review => self.leave_review(cx),
+            Screen::Done => self.screen = Screen::Explore,
+            _ => {}
         }
         let is_dir = self.node_at(&crumbs).is_some_and(Node::is_dir);
         if is_dir {

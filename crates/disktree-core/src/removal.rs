@@ -29,6 +29,8 @@ mod walk;
 #[cfg(all(test, unix))]
 pub(crate) use walk::inspect_in_current_pool;
 pub(crate) use walk::{Budget as WalkBudget, WalkError, WalkMetrics};
+#[cfg(any(not(unix), test))]
+pub(crate) use walk::{DirStep, DirectoryWalk, ListingProgress, walk_bounded};
 #[cfg(unix)]
 pub(crate) use walk::{Visitor as WalkVisitor, inspect};
 
@@ -1728,10 +1730,21 @@ fn start(
                             approved.admit(limit.as_ref().unwrap_or(&default))
                         })
                 } else {
-                    missing = preflight_raw(&plan, limit.as_ref())?;
+                    missing =
+                        preflight_raw(&plan, limit.as_ref(), &worker_cancel)?;
                     Ok(Vec::new())
                 }
             });
+            if mode != RemovalMode::OwnerCleanup
+                && worker_cancel.load(Ordering::Relaxed)
+            {
+                let _ = sender.send(RemovalEvent::Done {
+                    removed: 0,
+                    bytes: 0,
+                    failed: 0,
+                });
+                return;
+            }
             let refusals = match checked {
                 Ok(refusals) => refusals,
                 Err(reason) => {
@@ -1785,19 +1798,35 @@ fn start(
 fn preflight_raw(
     plan: &Plan,
     limit: Option<&crate::removal_limit::Ceilings>,
+    cancel: &AtomicBool,
 ) -> Result<BTreeSet<usize>, String> {
+    let stopped = || {
+        if cancel.load(Ordering::Relaxed) {
+            Err(WalkError::Cancelled.into_message())
+        } else {
+            Ok(())
+        }
+    };
+    stopped()?;
     let mut missing = BTreeSet::new();
     let find_missing = |missing: &mut BTreeSet<usize>| {
         let before = missing.len();
         if plan.approval_scope.is_none() {
-            missing.extend(plan.targets.iter().enumerate().filter_map(
-                |(index, target)| is_missing(&target.path).then_some(index),
-            ));
+            missing.extend(
+                plan.targets
+                    .iter()
+                    .enumerate()
+                    .take_while(|_| !cancel.load(Ordering::Relaxed))
+                    .filter_map(|(index, target)| {
+                        is_missing(&target.path).then_some(index)
+                    }),
+            );
         }
         missing.len() != before
     };
     find_missing(&mut missing);
     loop {
+        stopped()?;
         let targets: Vec<_> = plan
             .targets
             .iter()
@@ -1805,16 +1834,19 @@ fn preflight_raw(
             .filter(|(index, _)| !missing.contains(index))
             .map(|(_, target)| target.clone())
             .collect();
-        let result = crate::cleanup::check_raw(&targets).and_then(|()| {
+        let result = crate::cleanup::check_raw_cancellable(&targets, cancel).and_then(|()| {
+            stopped()?;
             if let Some(limit) = limit {
                 let fresh = self::plan(&targets, &plan.root);
                 if !fresh.blocked.is_empty() {
                     return Err("Removal guards changed before preflight; nothing was removed".into());
                 }
+                stopped()?;
                 limit.check_fresh(&targets, &plan.scan_options)?;
             }
             Ok(())
         });
+        stopped()?;
         // Retry only when a newly absent mark shrinks the selection.
         if result.is_ok() || !find_missing(&mut missing) {
             return result.map(|()| missing);
@@ -2802,6 +2834,45 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
     use tempfile::TempDir;
+
+    /// Stop before the worker enters preflight produces only the terminal
+    /// event, even if the fresh cache guard would otherwise refuse the plan.
+    #[test]
+    fn stopped_raw_preflight_does_not_announce_dispatch_or_refusal() {
+        for (mode, cache) in [
+            (RemovalMode::Permanent, false),
+            (RemovalMode::Trash, false),
+            (RemovalMode::Permanent, true),
+        ] {
+            let temp = removable_tempdir();
+            let selected = temp.path().join("selected");
+            let contents =
+                selected.join(if cache { "_cacache" } else { "build" });
+            fs::create_dir_all(&contents).expect("fixture");
+            let planned = plan(&[target(&selected, 1)], temp.path());
+            assert_eq!(planned.targets.len(), 1);
+            let mut worker = None;
+            let handle = start(planned, mode, None, None, |work| {
+                worker = Some(work);
+                Ok(())
+            });
+            handle.cancel();
+            worker.expect("worker")();
+            let events: Vec<_> = std::iter::from_fn(|| handle.poll()).collect();
+            assert!(
+                matches!(
+                    &events[..],
+                    [RemovalEvent::Done {
+                        removed: 0,
+                        bytes: 0,
+                        failed: 0
+                    }]
+                ),
+                "{mode:?}, cache: {cache}: {events:?}"
+            );
+            assert!(contents.is_dir());
+        }
+    }
 
     #[cfg(unix)]
     #[test]
