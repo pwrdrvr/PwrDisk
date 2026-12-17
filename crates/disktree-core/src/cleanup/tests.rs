@@ -49,7 +49,7 @@ fn raw_worker_refusal_does_not_inspect_later_marks() {
         "a refusal ends the worker check"
     );
     let (results, visited) = trace_raw_targets(|| {
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES)
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES)
     });
     assert_eq!(visited, [cache, sibling]);
     assert!(results[0].is_err());
@@ -64,7 +64,7 @@ fn raw_inspection_accepts_descendants_beyond_path_max() {
     let targets = [target(&tree.selected)];
     check_raw_with(&targets, &fixture.env).expect("worker inspection");
     assert_eq!(
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES),
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES),
         [Ok(())],
         "Review uses the same inspection"
     );
@@ -89,7 +89,7 @@ fn raw_inspection_recognizes_relocated_caches_beyond_path_max() {
     let targets = [target(&tree.selected)];
     for result in [
         check_raw_with(&targets, &fixture.env),
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES)
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES)
             .remove(0),
     ] {
         let reason = result.expect_err("cache remains protected");

@@ -19,7 +19,7 @@ cleanup, wherever they are: marked themselves, under a marked path, or
 inside a marked folder. Deleting their files happens only as a Delete
 files decision.
 
-Review checks each planned mark with the worker's bounded recursive
+Review checks each planned mark with the worker's recursive
 inspection in the background, including relocated cache names and layouts.
 Trash and Permanent confirmation wait for that check. Results belong to
 the exact scan and marks; a changed selection or scan is checked again.

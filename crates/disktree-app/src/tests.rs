@@ -12633,6 +12633,79 @@ fn review_inspection_agrees_with_worker_for_relocated_layouts(
     }
 }
 
+/// Leaving Review cancels an abandoned walk. A completed inspection for
+/// the same marks stays reusable when Review reopens.
+#[gpui_kit::test]
+fn leaving_review_cancels_pending_inspection_and_keeps_completed_result(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let escape = gpui_kit::KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        for attempt in 0..3 {
+            app.open_review(cx);
+            assert!(app.raw_inspection.is_some());
+            app.on_key_down(&escape, cx);
+            assert_eq!(app.screen, Screen::Explore);
+            assert!(app.raw_inspection.is_none(), "abandoned walk {attempt}");
+        }
+    });
+    cx.run_until_parked();
+    update(&view, cx, Disktree::open_review);
+    cx.run_until_parked();
+    update(&view, cx, |app, cx| {
+        assert!(app.raw_inspection_hint().is_none());
+        app.on_key_down(&escape, cx);
+        assert_eq!(app.screen, Screen::Explore);
+        app.open_review(cx);
+        assert!(app.raw_inspection_hint().is_none(), "reuse the result");
+        assert!(app.run.is_none());
+    });
+}
+
+/// A successful linked Show exits Review and cancels its unfinished walk.
+/// A missing path leaves Review and its pending inspection intact.
+#[gpui_kit::test]
+fn linked_show_cancels_pending_review_inspection(cx: &mut TestAppContext) {
+    use disktree_link::{Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        app.open_review(cx);
+        let root = app.root_path.clone();
+        let missing = Request::Show {
+            path: root.join("absent"),
+            root: root.clone(),
+        };
+        assert!(matches!(
+            app.answer_agent(&missing, cx),
+            Response::Error { .. }
+        ));
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.raw_inspection.is_some());
+        let known = Request::Show {
+            path: root.join("keep"),
+            root,
+        };
+        assert!(matches!(app.answer_agent(&known, cx), Response::Ok));
+        assert_eq!(app.screen, Screen::Explore);
+        assert_eq!(app.marks.len(), 1);
+        assert!(app.raw_inspection.is_none());
+    });
+}
+
 /// A result from an old selection or tree cannot change the mode, permit
 /// confirmation or authorize removal of a later selection.
 #[gpui_kit::test]
