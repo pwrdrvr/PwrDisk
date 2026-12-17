@@ -916,6 +916,18 @@ pub struct Disktree {
     pub scanned_at: i64,
     /// The agent link, once a listener is attached; see [`crate::agent`].
     pub agent: Option<crate::agent::AgentLink>,
+    /// Test-only sink for OS file-manager calls (`reveal_path` /
+    /// `open_with_system`), which GPUI's `TestPlatform` leaves unimplemented.
+    #[cfg(test)]
+    pub recorded_file_manager: Option<Vec<FileManagerAction>>,
+}
+
+/// How the app asked the OS file manager to present a path.
+#[cfg(test)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FileManagerAction {
+    OpenDirectory(PathBuf),
+    Reveal(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1277,6 +1289,8 @@ impl Disktree {
             scan_elapsed: None,
             scanned_at: now_seconds(),
             agent: None,
+            #[cfg(test)]
+            recorded_file_manager: None,
             quitting: false,
             // GPUI runs quit hooks before it drops the windows, so the flag
             // is set by the time `Drop` reads it.
@@ -5914,25 +5928,79 @@ impl Disktree {
 
     /// Show the tile a key acts on in Finder (or the file manager), selected.
     pub fn reveal_target(&mut self, cx: &mut Context<'_, Self>) {
-        if self.remote.is_some() {
-            return;
-        }
         let crumbs =
             self.action_target().unwrap_or_else(|| self.crumbs.clone());
-        let Some(path) = self.path_at(&crumbs) else {
+        if let Some((path, _)) = self.target_on_disk(&crumbs, cx) {
+            #[cfg(test)]
+            if let Some(log) = &mut self.recorded_file_manager {
+                log.push(FileManagerAction::Reveal(path));
+                return;
+            }
+            cx.reveal_path(&path);
+        }
+    }
+
+    /// Right-click: open a directory in the file manager, since what is in
+    /// it is what was asked about. A file, symlink, or macOS package (such
+    /// as a `.app` bundle) is shown selected in its directory instead, as
+    /// `o` shows either. Only a plain directory is ever opened: opening a
+    /// file or macOS package would run or launch it.
+    #[cfg(test)]
+    pub fn open_target(&mut self, cx: &mut Context<'_, Self>) {
+        let crumbs =
+            self.action_target().unwrap_or_else(|| self.crumbs.clone());
+        self.open_crumbs(&crumbs, cx);
+    }
+
+    /// Open `crumbs` directly when it is a plain local directory, or reveal
+    /// it selected in its parent otherwise.
+    fn open_crumbs(&mut self, crumbs: &[usize], cx: &mut Context<'_, Self>) {
+        let Some((path, metadata)) = self.target_on_disk(crumbs, cx) else {
             return;
         };
-        // GPUI's reveal cannot report failure, so check what it can't.
-        if std::fs::symlink_metadata(&path).is_err() {
+        if is_openable_directory(&path, &metadata) {
+            #[cfg(test)]
+            if let Some(log) = &mut self.recorded_file_manager {
+                log.push(FileManagerAction::OpenDirectory(path));
+                return;
+            }
+            cx.open_with_system(&path);
+        } else {
+            #[cfg(test)]
+            if let Some(log) = &mut self.recorded_file_manager {
+                log.push(FileManagerAction::Reveal(path));
+                return;
+            }
+            cx.reveal_path(&path);
+        }
+    }
+
+    /// The path at `crumbs` and its `symlink_metadata`, or a notice that it
+    /// has gone. A link is not followed: callers inspect the link itself. A
+    /// remote scan's paths are another machine's, so there is none.
+    fn target_on_disk(
+        &mut self,
+        crumbs: &[usize],
+        cx: &mut Context<'_, Self>,
+    ) -> Option<(PathBuf, std::fs::Metadata)> {
+        if self.remote.is_some() {
+            return None;
+        }
+        let path = self.path_at(crumbs)?;
+        // GPUI's reveal and open cannot report failure, so check what they
+        // can't.
+        #[cfg(test)]
+        file_manager_work::STATS.with(|c| c.set(c.get() + 1));
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             self.say(
                 format!("{} is no longer on disk", self.display_path(&path)),
                 Status::Warning,
                 cx,
             );
             cx.notify();
-            return;
-        }
-        cx.reveal_path(&path);
+            return None;
+        };
+        Some((path, metadata))
     }
 
     /// Every binding, in reading order of the hint bar, so the keys and the
@@ -6382,6 +6450,12 @@ impl Disktree {
         let x = (event.position.x - origin.x).as_f32();
         let y = (event.position.y - origin.y).as_f32();
         let crumbs = self.tile_at(x, y);
+        // Keep hover aligned with the click location so a click arriving
+        // without a preceding mouse move (e.g. an unfocused window or a
+        // layout shift) never leaves `hovered` or the panel on a stale tile.
+        if self.pointer_active {
+            self.hovered.clone_from(&crumbs);
+        }
         // The panel describes what was clicked at once, not after a rest.
         self.settle_hover_now();
 
@@ -6439,12 +6513,12 @@ impl Disktree {
                     self.toggle_mark(&crumbs, cx);
                 }
             }
-            // What `o` does, for the tile under the pointer: select it, then
-            // show it in Finder, File Explorer or the file manager.
+            // Select the tile under the pointer, then open it in Finder,
+            // File Explorer or the file manager; a file is shown there.
             MouseButton::Right => {
                 if let Some(crumbs) = crumbs {
-                    self.select(Some(crumbs), cx);
-                    self.reveal_target(cx);
+                    self.select(Some(crumbs.clone()), cx);
+                    self.open_crumbs(&crumbs, cx);
                 }
             }
             // Buttons 8 and 9. gpui-pre maps them on X11, Wayland and
@@ -7154,6 +7228,65 @@ impl Render for Disktree {
 
 #[cfg(test)]
 mod removal_tests;
+
+/// Whether `path` is a plain directory that can be opened directly in the
+/// file manager without executing a file or launching a macOS package.
+///
+/// `metadata` must come from `std::fs::symlink_metadata` so symlinks are
+/// never followed. On macOS, file packages (`.app`, `.workflow`, `.scptd`,
+/// `.xcodeproj`, `.photoslibrary`, `.rtfd`, etc.) are directories on disk
+/// that `open -- <path>` launches or opens in their registered app instead
+/// of a Finder folder window, so they are treated as non-openable.
+fn is_openable_directory(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    if !metadata.is_dir() {
+        return false;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        !is_macos_file_package(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = path;
+        true
+    }
+}
+
+#[cfg(test)]
+pub mod file_manager_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        pub static STATS: Cell<usize> = const { Cell::new(0) };
+        pub static PACKAGE_QUERIES: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub fn reset() {
+        STATS.with(|c| c.set(0));
+        PACKAGE_QUERIES.with(|c| c.set(0));
+    }
+
+    pub fn stats() -> usize {
+        STATS.with(Cell::get)
+    }
+
+    pub fn package_queries() -> usize {
+        PACKAGE_QUERIES.with(Cell::get)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_file_package(path: &Path) -> bool {
+    #[cfg(test)]
+    file_manager_work::PACKAGE_QUERIES.with(|c| c.set(c.get() + 1));
+    // Non-UTF-8 paths cannot be queried via `NSString`; fail closed so an
+    // uncertain directory is revealed in Finder rather than launched.
+    let Some(path_str) = path.to_str() else {
+        return true;
+    };
+    objc2_app_kit::NSWorkspace::sharedWorkspace()
+        .isFilePackageAtPath(&objc2_foundation::NSString::from_str(path_str))
+}
 
 #[cfg(test)]
 mod tests {

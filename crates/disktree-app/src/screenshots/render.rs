@@ -789,6 +789,23 @@ fn setup(
                     app.volume_highlight = 0;
                     app.volumes_open = true;
                 }
+                State::ScanFailed => {
+                    ensure!(
+                        contrived_image(root),
+                        "scan_failed pictures require a contrived fixture image"
+                    );
+                    if let Some(scan) = app.scan.take() {
+                        scan.cancel();
+                    }
+                    app.remote_scan = None;
+                    app.tree = None;
+                    app.insights.clear();
+                    app.progress.cancelled = false;
+                    app.scan_error = Some(
+                        "Permission denied: /Volumes/Fixtures/Demo/Restricted"
+                            .into(),
+                    );
+                }
             }
             cx.notify();
             Ok(())

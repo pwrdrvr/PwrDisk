@@ -277,7 +277,7 @@ until the next scan.
 | `g` | the whole disk |
 | `p` | show or hide the selection line |
 | `o` | show it in Finder, File Explorer or the file manager |
-| right-click | show that tile in Finder, File Explorer or the file manager |
+| right-click | open that directory in Finder, File Explorer or the file manager; a file is shown selected in its own |
 | `shift u` | updates: the version, the release channel, check now |
 | `?` | every key |
 | `q` | quit, on Linux; ⌘Q on macOS and Alt+F4 on Windows |
