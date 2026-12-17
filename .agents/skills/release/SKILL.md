@@ -100,12 +100,12 @@ include measured results only when supported. Avoid PR-number lists and
 internal implementation notes. This section supplies the GitHub release notes
 and the notes Velopack displays beside an update.
 
-## Verify and push main
+## Validate metadata and push main
 
-Run the repository gates and inspect their actual results. Use native
-headless checks and the relevant platform CI; report any platform checks
-that could not run. If corrections are needed, amend the unpublished
-release commit and verify its final tree.
+For release metadata preparation, run the two checks below and inspect
+the release diff. GitHub Actions runs the application lint, test, and
+package builds. Use local app builds or headless tests only for a separately
+requested verification or to diagnose a specific issue.
 
 The former [remote verification process](../../../docs/sandboxer.md) is
 retained as reference and dormant while another provider is evaluated.
@@ -114,16 +114,14 @@ Do not run its provider operations.
 ```bash
 cargo xtask release-check --tag vX.Y.Z
 cargo xtask licenses --check
-cargo xtask lint
-cargo xtask test
 ```
 
 The notices check must report `THIRD_PARTY_LICENSES is current`, using the
 same CI-pinned `cargo-about` commit as regeneration.
 The metadata gate must report `release metadata agrees for vX.Y.Z`. Also
 inspect workspace package versions in `Cargo.lock`; the gate checks the root
-version, tag and nonempty changelog section. Report unavailable or failed
-checks; do not claim the release is verified while the lint gate is red.
+version, tag and nonempty changelog section. Fix any metadata or notice
+check failure before pushing.
 
 Commit the release files together as `chore(release): vX.Y.Z`. For a
 preparation-only request, hand off the verified local commit here.
@@ -144,7 +142,10 @@ The ancestor check must succeed and the count must be exactly `1`. Push that
 commit as a normal fast-forward update with `git push origin HEAD:main`.
 Do not force-push, add a merge commit, or fall back to a PR if repository
 policy rejects the push; report the rejection and stop. Verify remote main
-holds the exact release commit before tagging it.
+holds the exact release commit after the push. Find that commit's `main` CI
+run and require all jobs and steps selected by the workflow to pass before
+tagging. In PwrAgent, use a `ci_run` dependency with `job_failed` and
+`finished` to resume on the run's outcome.
 
 Report the commit and verification results.
 

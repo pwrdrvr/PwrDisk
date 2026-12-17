@@ -6,9 +6,11 @@
    to install the pinned generator, run `cargo xtask licenses`, review the
    workspace version changes and verify with `cargo xtask licenses --check`.
    `cargo xtask release-check --tag vX.Y.Z` checks the two agree.
-2. Verify all preparation, commit it as one `chore(release): vX.Y.Z`
+2. Review the metadata diff, commit it as one `chore(release): vX.Y.Z`
    commit, and push directly to `main` as a fast-forward update. Do not
-   open a release-prep PR. Push the `vX.Y.Z` tag on that exact commit.
+   open a release-prep PR. GitHub Actions runs application lint, tests, and
+   package builds. After all selected checks pass for the release commit on
+   `main`, push the `vX.Y.Z` tag on that exact commit.
 3. Approve the `apple-signing` and `windows-signing` deployments in the
    Actions tab when the run pauses for them.
 4. The run creates a GitHub **Pre-release** with every asset once all
