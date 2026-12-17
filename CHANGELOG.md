@@ -7,6 +7,13 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.32.1
+
+- Review and removal - Let cache inspection finish for large Trash and
+  Permanent selections, including those with more than two million entries.
+  Leaving Review cancels an inspection in progress. Recognized caches still
+  route to Cache cleanup, and removal rechecks the selection before starting.
+
 ## v0.32.0
 
 - Scan memory - PwrDisk now automatically spills scan data to temporary
