@@ -641,8 +641,9 @@ pub struct Disktree {
     pub cleanup_results: Vec<disktree_core::cleanup::Report>,
     /// What each step of the running cleanup does, in run-list order.
     pub cleanup_actions: Vec<disktree_core::cleanup::Action>,
-    /// Where owners are looked for instead of PwrDisk's PATH. Only tests
-    /// set it, so their checks find fixture executables and nothing else.
+    /// Where owners are looked for instead of PwrDisk's PATH, by Review's
+    /// checks and the removal worker. Only tests set it, so they find
+    /// fixture executables and nothing else.
     pub cleanup_path: Option<String>,
     pub trash_backend: TrashBackend,
     /// The permanent-deletion alert dialog is open. Trash needs no dialog: it
@@ -1164,7 +1165,8 @@ impl Disktree {
             cleanup_review: None,
             cleanup_results: vec![],
             cleanup_actions: vec![],
-            cleanup_path: None,
+            // No test asks this machine's real tools about their caches.
+            cleanup_path: cfg!(test).then(String::new),
             confirm_open: false,
             confirm_plan: None,
             review_paths: None,
@@ -4846,6 +4848,7 @@ impl Disktree {
             cx.notify();
             return;
         }
+        plan.owner_path.clone_from(&self.cleanup_path);
         let limit = match by {
             Remover::Person => self.removal_limit(&plan, cx),
             Remover::Agent => self.agent_removal_limit(&plan),
@@ -5825,12 +5828,19 @@ impl Disktree {
                 plan.targets.len(),
             ));
         }
+        // Review's inspection asked the owners. Before it finishes, only
+        // the cheap hint is known, and a script waits on the safe side.
+        let holds_cache = || {
+            self.raw_inspection_found_cache(&plan.targets)
+                .unwrap_or_else(|| {
+                    plan.targets.iter().any(|target| {
+                        disktree_core::cleanup::inspection_reason(&target.path)
+                            .is_some()
+                    })
+                })
+        };
         if self.removal_mode == RemovalMode::OwnerCleanup
-            || (self.remote.is_none()
-                && plan.targets.iter().any(|target| {
-                    disktree_core::cleanup::inspection_reason(&target.path)
-                        .is_some()
-                }))
+            || (self.remote.is_none() && holds_cache())
         {
             return Err("Cache selections require owner cleanup or inspection; a raw deletion script cannot replace owner cleanup".into());
         }

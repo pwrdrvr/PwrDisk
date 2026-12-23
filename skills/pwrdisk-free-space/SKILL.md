@@ -318,10 +318,10 @@ marking and removal-confirmation rules still apply.
    Every mode may return preparing while inspection runs on a worker;
    retry only the read-only preview. Exports contain marked paths, never
    expanded owner scopes; a refused raw script is not a deletion fallback.
-   A cleanable cache under or inside a marked path holds it to
-   `owner_cleanup`; a cache name or tag alone never does.
-   Unknown,
-   unsupported, unavailable or failed owners never fall back to raw deletion.
+   A cache its installed owner would clean, under or inside a marked path,
+   holds it to `owner_cleanup`; a cache name, tag or stray copy never does.
+   Inside an `owner_cleanup`, an unknown, unsupported, unavailable or failed
+   owner never falls back to raw deletion.
    Show every returned actual-scope path and
    the consequences, then call
    `pwrdisk_remove` to request human confirmation through the MCP client with the exact preview ID, ordered paths, mode and required

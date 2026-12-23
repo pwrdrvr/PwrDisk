@@ -2793,11 +2793,14 @@ impl Session {
         // otherwise deletes; the agent has to say which before the user
         // presses Enter.
         let backend = detect_trash_backend();
-        let how = if self.marks.iter().any(|target| {
+        let caches = if self.marks.iter().any(|target| {
             disktree_core::cleanup::inspection_reason(&target.path).is_some()
         }) {
-            "Caches go through Cache cleanup: after Check owners the user chooses, for each path, Skip, the owner's exact command, or Delete files, which has its own tick in the confirmation. Unavailable or unsupported owners are reported per path and never fall back to deleting files".into()
-        } else if backend.is_available() {
+            "Marks that look like tool caches are checked with their owners first. If an installed, supported owner would clean one, the review goes to Cache cleanup: after Check owners the user chooses, for each path, Skip, the owner's exact command, or Delete files, which has its own tick in the confirmation. Unavailable or unsupported owners are reported per path and never fall back to deleting files. Otherwise they are ordinary marks: "
+        } else {
+            ""
+        };
+        let how = if backend.is_available() {
             format!(
                 "Enter moves the marks to {}, where they can be recovered \
                  and their space comes back only once it is emptied; \
@@ -2811,7 +2814,7 @@ impl Session {
         };
         Ok(format!(
             "The review screen is open in PwrDisk: {} marked. \
-             The user decides there. {how}. Afterwards pwrdisk_status \
+             The user decides there. {caches}{how}. Afterwards pwrdisk_status \
              reports what was actually freed.\n{}",
             self.marks.len(),
             self.plan_report()

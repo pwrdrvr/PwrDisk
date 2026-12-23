@@ -1,13 +1,13 @@
-//! Cheap recognition of tool caches. A path goes to Cache cleanup only
-//! when it is positively one PwrDisk can clean better than by deleting
-//! it: a cache whose owner command has an adapter here. A name such as
-//! `cache`, a cache tag or a regenerable hatch is not that, and never
-//! holds a removal back. The owner's own query must still confirm a root
-//! before a command can act on it.
+//! Cheap recognition of tool caches: which owner to ask about a path. A
+//! name such as `cache`, a cache tag or a regenerable hatch names none,
+//! and an owner without an adapter here has nothing better to offer.
+//! Recognition alone neither holds a removal back nor lets a command act:
+//! the owner's own query must first confirm the cache is the one its
+//! command cleans (`Caches`).
 
 use std::path::{Path, PathBuf};
 
-use super::{Environment, Owner};
+use super::{Caches, Environment, Owner};
 
 /// Where each owner keeps its cache by default or as configured.
 pub(super) fn roots(env: &Environment) -> Vec<(Owner, PathBuf)> {
@@ -269,16 +269,18 @@ impl EntryKind {
 }
 
 /// Cleanable cache identified by configured root or unique directory name
-/// before listing `directory`.
+/// before listing `directory`, among the owners `cleans` accepts.
 pub(super) fn cleanable_direct(
     directory: &Path,
     roots: &[(Owner, PathBuf)],
+    cleans: impl Fn(Owner) -> bool,
 ) -> Option<Owner> {
     roots
         .iter()
-        .find(|(owner, root)| owner.has_cleanup() && root == directory)
+        .filter(|(_, root)| root == directory)
         .map(|(owner, _)| *owner)
-        .or_else(|| named_owner(directory).filter(|owner| owner.has_cleanup()))
+        .chain(named_owner(directory))
+        .find(|owner| owner.has_cleanup() && cleans(*owner))
 }
 
 /// Single-pass layout detector for cleanable caches (`Pip`, `Uv`, `Cypress`).
@@ -348,12 +350,13 @@ impl ShapeScan {
         self,
         dir: std::os::fd::BorrowedFd<'_>,
         metrics: &crate::removal::WalkMetrics,
+        cleans: impl Fn(Owner) -> bool,
     ) -> Option<Owner> {
         use rustix::fs::{AtFlags, FileType, statat};
 
         // Metadata probes describe the layout only; traversal itself never
         // follows a link. Match the path-based recognition used by proposals.
-        self.finish_with(|path| {
+        self.finish_with(cleans, |path| {
             metrics.record_shape_stat();
             statat(dir, path, AtFlags::empty()).ok().map(|stat| {
                 EntryKind::from_unix(FileType::from_raw_mode(stat.st_mode))
@@ -365,8 +368,9 @@ impl ShapeScan {
         self,
         dir: &Path,
         metrics: &crate::removal::WalkMetrics,
+        cleans: impl Fn(Owner) -> bool,
     ) -> Option<Owner> {
-        self.finish_with(|path| {
+        self.finish_with(cleans, |path| {
             metrics.record_shape_stat();
             std::fs::metadata(dir.join(path))
                 .ok()
@@ -374,8 +378,11 @@ impl ShapeScan {
         })
     }
 
+    /// The first owner whose layout this is and that `cleans` accepts. It
+    /// is asked last, as it can run the owner's CLI.
     fn finish_with(
         self,
+        cleans: impl Fn(Owner) -> bool,
         probe: impl Fn(&Path) -> Option<EntryKind>,
     ) -> Option<Owner> {
         let is_dir = |name: &Path, kind: EntryKind| match kind {
@@ -402,6 +409,7 @@ impl ShapeScan {
                 || self
                     .http
                     .is_some_and(|kind| is_dir(Path::new("http"), kind)))
+            && cleans(Owner::Pip)
         {
             return Some(Owner::Pip);
         }
@@ -413,15 +421,17 @@ impl ShapeScan {
                 || self.uv_links.iter().any(|name| {
                     probe(Path::new(name)) == Some(EntryKind::Directory)
                 }))
+            && cleans(Owner::Uv)
         {
             return Some(Owner::Uv);
         }
 
         for version in &self.cypress {
             let path = Path::new(version);
-            if probe(&path.join("Cypress.app")) == Some(EntryKind::Directory)
+            if (probe(&path.join("Cypress.app")) == Some(EntryKind::Directory)
                 || probe(&path.join("Cypress/Cypress"))
-                    == Some(EntryKind::RegularFile)
+                    == Some(EntryKind::RegularFile))
+                && cleans(Owner::Cypress)
             {
                 return Some(Owner::Cypress);
             }
@@ -434,14 +444,16 @@ impl ShapeScan {
 /// The cleanable owner whose cache starts at `directory` by its name or
 /// its layout, wherever it was moved.
 fn cleanable_here(directory: &Path) -> Option<Owner> {
-    cleanable_here_with(directory, &crate::removal::WalkMetrics::new())
+    let metrics = crate::removal::WalkMetrics::new();
+    cleanable_here_with(directory, &metrics, |_| true)
 }
 
 fn cleanable_here_with(
     directory: &Path,
     metrics: &crate::removal::WalkMetrics,
+    cleans: impl Fn(Owner) -> bool,
 ) -> Option<Owner> {
-    if let Some(owner) = named_owner(directory).filter(|o| o.has_cleanup()) {
+    if let Some(owner) = cleanable_direct(directory, &[], &cleans) {
         return Some(owner);
     }
     metrics.record_ancestor_read();
@@ -482,15 +494,14 @@ fn cleanable_here_with(
             scan.tag = Some(EntryKind::RegularFile);
         }
     }
-    scan.finish_in_path(directory, metrics)
+    scan.finish_in_path(directory, metrics, cleans)
 }
 
-/// Why `path` should go through Cache cleanup rather than plain removal.
+/// Why `path` may belong in Cache cleanup rather than a plain removal.
 ///
-/// It should when it is in, or holds, a cache PwrDisk recognizes and has
-/// the owner's command for. Review switches to Cache cleanup for it, and
-/// Trash and Permanent leave it to Cache cleanup. Everything else is an
-/// ordinary removal, cache-like or not.
+/// It may when it is in, or holds, a cache PwrDisk recognizes and has the
+/// owner's command for. This is a cheap hint that asks no owner: whether a
+/// removal is held back is [`super::inspect_raw_cancellable`]'s answer.
 pub fn inspection_reason(path: &Path) -> Option<String> {
     let env = Environment::current().ok()?;
     inspection_with(path, &env)
@@ -508,30 +519,40 @@ pub(super) fn inspection_with(
             owner.command_label()
         ));
     }
-    wrapper_reason(path, &roots)
+    wrapper_reason(path, &roots, |_, _| true)
 }
 
-/// Pre-walk check for raw removal inspection: configured/named ownership on
+/// Pre-walk check for raw removal inspection: caches their owner would
+/// clean, by configured/named ownership on
 /// `path`, strict ancestors cached across the selection so shared prefixes
 /// are read once, and configured roots nested beneath `path`. `path`'s own
 /// layout is checked in the single-pass tree walk that follows.
 pub(super) fn inspection_ancestors_with(
     path: &Path,
-    roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     ancestor_cache: &mut rustc_hash::FxHashMap<PathBuf, Option<Owner>>,
     metrics: &crate::removal::WalkMetrics,
 ) -> Option<String> {
+    let roots = &caches.roots;
     let owner = roots
         .iter()
-        .find(|(owner, root)| owner.has_cleanup() && path.starts_with(root))
+        .find(|(owner, root)| {
+            owner.has_cleanup()
+                && path.starts_with(root)
+                && caches.cleans(*owner, root)
+        })
         .map(|(owner, _)| *owner)
-        .or_else(|| named_owner(path).filter(|owner| owner.has_cleanup()))
+        .or_else(|| {
+            cleanable_direct(path, &[], |owner| caches.cleans(owner, path))
+        })
         .or_else(|| {
             path.ancestors().skip(1).find_map(|ancestor| {
                 if let Some(&cached) = ancestor_cache.get(ancestor) {
                     return cached;
                 }
-                let found = cleanable_here_with(ancestor, metrics);
+                let found = cleanable_here_with(ancestor, metrics, |owner| {
+                    caches.cleans(owner, ancestor)
+                });
                 ancestor_cache.insert(ancestor.to_owned(), found);
                 found
             })
@@ -543,10 +564,14 @@ pub(super) fn inspection_ancestors_with(
             owner.command_label()
         ));
     }
-    wrapper_reason(path, roots)
+    wrapper_reason(path, roots, |owner, root| caches.cleans(owner, root))
 }
 
-fn wrapper_reason(path: &Path, roots: &[(Owner, PathBuf)]) -> Option<String> {
+fn wrapper_reason(
+    path: &Path,
+    roots: &[(Owner, PathBuf)],
+    cleans: impl Fn(Owner, &Path) -> bool,
+) -> Option<String> {
     // A wrapper such as ~/.cache or ~/Library/Caches, marked whole. Only
     // the roots where owners keep their caches are looked for here, so
     // Review stays cheap; the removal worker's walk finds the rest.
@@ -559,6 +584,7 @@ fn wrapper_reason(path: &Path, roots: &[(Owner, PathBuf)]) -> Option<String> {
                 && root.starts_with(path)
                 && std::fs::symlink_metadata(root)
                     .is_ok_and(|meta| meta.is_dir())
+                && cleans(*owner, root)
         })
         .map(|(owner, root)| {
             format!(

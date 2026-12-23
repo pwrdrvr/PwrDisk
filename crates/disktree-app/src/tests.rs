@@ -12421,6 +12421,7 @@ fn the_marked_total_is_pinned_above_the_disk_with_the_review(
 
 /// Preparation yields to the window; confirmation leaves fresh recursive
 /// inspection to the removal worker, which must still refuse new caches.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn raw_inspection_prepares_off_thread_and_execution_rechecks(
     cx: &mut TestAppContext,
@@ -12430,6 +12431,10 @@ fn raw_inspection_prepares_off_thread_and_execution_rechecks(
     cx.update(init);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
+    let bin = mock_uv(&temp.path().join("junk/deeper"));
+    update(&view, cx, |app, _| {
+        app.cleanup_path = Some(bin.path().display().to_string());
+    });
     let sockets = socket_dir();
     #[cfg(not(windows))]
     let socket = sockets.path().join("inspection.sock");
@@ -12509,6 +12514,7 @@ fn raw_inspection_prepares_off_thread_and_execution_rechecks(
 /// Review must agree with the worker's recursive oracle before consent.
 /// Unmarking a relocated cache must leave unrelated marks removable on
 /// every platform, including those without cleanup's Delete files option.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
     cx: &mut TestAppContext,
@@ -12519,6 +12525,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
     std::fs::create_dir_all(cache.parent().expect("parent")).unwrap();
     std::fs::write(&cache, b"cache payload").unwrap();
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join("project/vendor"));
     update(&view, cx, |app, cx| {
         for name in ["project", "junk"] {
             let crumbs = child_crumbs(app, &[], name);
@@ -12526,9 +12533,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
         }
         app.removal_mode = RemovalMode::Permanent;
         // Differential oracle: this is the check the worker would run.
-        assert!(
-            disktree_core::cleanup::check_raw(&app.plan().targets).is_err()
-        );
+        assert!(owner_would_clean(app));
         app.open_review(cx);
     });
     cx.run_until_parked();
@@ -12579,6 +12584,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
 /// Differential oracle: Review and the worker agree across names, layouts,
 /// nesting depths and ordinary build output. Pending inspection grants no
 /// confirmation, even if commit is called without the disabled button.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_inspection_agrees_with_worker_for_relocated_layouts(
     cx: &mut TestAppContext,
@@ -12604,13 +12610,16 @@ fn review_inspection_agrees_with_worker_for_relocated_layouts(
         }
     }
     let (view, cx) = view_over(temp.path(), cx);
+    // Only npm is installed, and its configured cache is that one copy:
+    // everything else that looks like a cache is an ordinary removal.
+    let _npm = npm_cleans(&view, cx, &temp.path().join("npm"));
     for (name, _) in layouts {
         let refused = update(&view, cx, |app, cx| {
             app.clear_marks(cx);
             let crumbs = child_crumbs(app, &[], name);
             app.toggle_mark(&crumbs, cx);
-            let refused =
-                disktree_core::cleanup::check_raw(&app.plan().targets).is_err();
+            let refused = owner_would_clean(app);
+            assert_eq!(refused, *name == "npm", "{name}");
             app.removal_mode = RemovalMode::Permanent;
             app.open_review(cx);
             app.commit(false, cx);
@@ -12708,6 +12717,7 @@ fn linked_show_cancels_pending_review_inspection(cx: &mut TestAppContext) {
 
 /// A result from an old selection or tree cannot change the mode, permit
 /// confirmation or authorize removal of a later selection.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_inspection_discards_replaced_selection_and_scan(
     cx: &mut TestAppContext,
@@ -12716,6 +12726,7 @@ fn review_inspection_discards_replaced_selection_and_scan(
     let temp = fixture();
     npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let cache = child_crumbs(app, &[], ".npm");
         app.toggle_mark(&cache, cx);
@@ -12887,12 +12898,14 @@ fn review_keeps_raw_mode_when_inspection_fails_for_non_cache_reason(
 }
 
 /// Exporting a cache selection cannot substitute raw deletion for its owner.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn cache_exports_keep_marks_and_refuse_raw_scripts(cx: &mut TestAppContext) {
     cx.update(init);
     let temp = fixture();
     let selected = npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let file = app
             .crumbs_for_path(
@@ -12937,6 +12950,7 @@ fn cache_exports_keep_marks_and_refuse_raw_scripts(cx: &mut TestAppContext) {
 }
 
 /// Cache classification steers review, but grants no generic deletion.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     cx: &mut TestAppContext,
@@ -12945,6 +12959,7 @@ fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     let temp = fixture();
     let blob = npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let cache = app
             .crumbs_for_path(&npm_cache_dir(&app.root_path))
@@ -12982,6 +12997,63 @@ fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     });
     draw(cx);
     assert!(blob.exists());
+    assert!(temp.path().join("junk/blob.bin").exists());
+}
+
+/// Worktrees whose runs left copies of tool caches under a fake home: no
+/// installed owner would clean those, so Review keeps the person's mode,
+/// exports a script, and Permanent deletes them.
+#[gpui_kit::test]
+fn a_worktree_with_a_copied_cache_is_deleted_like_any_other(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let home = temp.path().join("project/.eval/runs/stage1/profile/home");
+    for path in [
+        ".cache/pip/wheels/blob",
+        ".cache/pip/http-v2/blob",
+        ".npm/_cacache/content-v2/blob",
+    ] {
+        let file = home.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).unwrap();
+        std::fs::write(file, vec![b'x'; 10_000]).unwrap();
+    }
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        let project = child_crumbs(app, &[], "project");
+        app.toggle_mark(&project, cx);
+        app.removal_mode = RemovalMode::Permanent;
+        app.open_review(cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let epoch = update(&view, cx, |app, cx| {
+        assert_eq!(app.raw_inspection_hint(), None);
+        assert_eq!(app.removal_mode, RemovalMode::Permanent);
+        app.export_text(true).expect("an ordinary script");
+        app.commit(false, cx);
+        assert!(app.confirm_open, "{:?}", app.notice());
+        app.confirm_delete(cx);
+        assert_eq!(app.screen, Screen::Running, "{:?}", app.notice());
+        app.run_epoch
+    });
+    let mut done = false;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done = update(&view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            app.screen == Screen::Done
+        });
+        if done {
+            break;
+        }
+    }
+    assert!(done, "the removal finished");
+    read(&view, cx, |app| {
+        assert_eq!(app.run_list.totals().failed, 0, "{:?}", app.notice());
+    });
+    assert!(!temp.path().join("project").exists());
     assert!(temp.path().join("junk/blob.bin").exists());
 }
 
@@ -15141,6 +15213,49 @@ fn uv_layout(root: &Path) {
         "Signature: 8a477f597d28d172789f06886806bc55",
     )
     .expect("uv tag");
+}
+
+/// Install a fixture npm for `view` whose configured cache is `root`, so
+/// npm would clean `root/_cacache`. Keep the result while it is needed.
+#[cfg(unix)]
+fn npm_cleans(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    root: &Path,
+) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = tempfile::TempDir::new().expect("fixture bin");
+    // PwrDisk runs npm only through its own npm-cli.js.
+    let cli = bin.path().join("npm-cli.js");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\nhere=${0%/*}\ncase \"$1 $2\" in\n  '--version ') printf '%s\\n' '11.6.2';;\n  'config get') /bin/cat \"$here/cache-root\";;\n  *) exit 97;;\nesac\n",
+    )
+    .expect("mock npm");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+        .expect("executable");
+    std::os::unix::fs::symlink(&cli, bin.path().join("npm")).expect("npm");
+    std::fs::write(
+        bin.path().join("cache-root"),
+        format!("{}\n", root.display()),
+    )
+    .expect("cache root");
+    update(view, cx, |app, _| {
+        app.cleanup_path = Some(bin.path().display().to_string());
+    });
+    bin
+}
+
+/// The removal worker's own answer for the current marks.
+#[cfg(unix)]
+fn owner_would_clean(app: &Disktree) -> bool {
+    disktree_core::cleanup::inspect_raw_cancellable(
+        &app.plan().targets,
+        app.cleanup_path.as_deref(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .iter()
+    .any(Result::is_err)
 }
 
 /// Where `npm_cache` puts npm's package cache under `root`, joined part by

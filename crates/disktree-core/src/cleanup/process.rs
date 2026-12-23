@@ -33,9 +33,19 @@ impl Identity {
     }
 }
 
-pub(super) struct SystemProbe;
+pub(super) struct SystemProbe<'a> {
+    pub(super) cancel: &'a AtomicBool,
+}
 
-impl Probe for SystemProbe {
+impl SystemProbe<'static> {
+    /// A probe that only its timeout stops.
+    pub(super) const fn new() -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        Self { cancel: &NEVER }
+    }
+}
+
+impl Probe for SystemProbe<'_> {
     fn executable(
         &mut self,
         name: &str,
@@ -49,13 +59,8 @@ impl Probe for SystemProbe {
         command: &Command,
         env: &Environment,
     ) -> Result<String, String> {
-        let output = run(
-            command,
-            env,
-            &AtomicBool::new(false),
-            Duration::from_secs(10),
-        )
-        .map_err(|issue| issue.detail)?;
+        let output = run(command, env, self.cancel, Duration::from_secs(10))
+            .map_err(|issue| issue.detail)?;
         if output.len() as u64 >= OUTPUT_LIMIT {
             Err("Owner probe output exceeded its bound".into())
         } else {

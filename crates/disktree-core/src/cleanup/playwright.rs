@@ -29,17 +29,21 @@ pub(super) fn cache_root(
             "Playwright's pinned dry-run did not reproduce its configured cache exactly".into(),
         ));
     }
-    match std::fs::symlink_metadata(Path::new(root).join("__dirlock")) {
-        Ok(_) => {
-            return Err(Issue::new(
-                Problem::InUse,
-                "Playwright's __dirlock exists; stop installers and inspect the lock before preparing a new preview. PwrDisk never removes it",
-            ));
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(config(error.to_string())),
-    }
     Ok(root.into())
+}
+
+/// Uninstall takes no lock of its own, so an installer's is respected.
+pub(super) fn check_lock(root: &Path) -> Result<(), Issue> {
+    match std::fs::symlink_metadata(root.join("__dirlock")) {
+        Ok(_) => Err(Issue::new(
+            Problem::InUse,
+            "Playwright's __dirlock exists; stop installers and inspect the lock before preparing a new preview. PwrDisk never removes it",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => {
+            Err(Issue::new(Problem::ConfigCheckFailed, error.to_string()))
+        }
+    }
 }
 
 fn printed_root(output: &str) -> Result<&Path, &'static str> {

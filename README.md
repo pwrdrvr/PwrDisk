@@ -320,7 +320,7 @@ MIT. See [LICENSE](LICENSE) and
 
 ### Cache cleanup
 
-Marked caches that PwrDisk can clean with their owner's own command (npm,
+Marked caches that their installed owner's own command would clean (npm,
 npx, uv, pip, Cypress, Playwright) go to **Cache cleanup** in Review, or
 MCP's `pwrdisk_removal_preview` with `mode: "owner_cleanup"`; anything
 else, cache-like or not, is an ordinary removal. Check owners shows,
