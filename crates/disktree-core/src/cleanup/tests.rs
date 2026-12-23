@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use Decision::{DeleteFiles, Owner as Run, Skip};
 
+mod agreement;
 mod candidates;
 #[cfg(unix)]
 mod playwright;

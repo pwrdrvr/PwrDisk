@@ -665,6 +665,16 @@ impl Owner {
     /// How many owners there are, for a table indexed by one.
     const COUNT: usize = Self::Puppeteer as usize + 1;
 
+    /// The owners with a command here; see [`Self::has_cleanup`].
+    const CLEANABLE: [Self; 6] = [
+        Self::Npm,
+        Self::Npx,
+        Self::Uv,
+        Self::Pip,
+        Self::Cypress,
+        Self::Playwright,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Npm => "npm package cache",
@@ -1224,6 +1234,7 @@ fn prepare_with(
     let selection = crate::removal::plan(targets, root);
     let mut operations: Vec<Operation> = Vec::new();
     let mut proposals = Vec::with_capacity(targets.len());
+    let mut answers = Answers::default();
     for target in targets {
         let hinted = recognize::hinted(&target.path, &environment);
         let mut proposal = Proposal {
@@ -1248,10 +1259,19 @@ fn prepare_with(
             proposals.push(proposal);
             continue;
         }
-        match resolve(&target.path, hinted.as_ref(), &environment, probe) {
+        match resolve(
+            &target.path,
+            hinted.as_ref(),
+            &environment,
+            probe,
+            &mut answers,
+        ) {
             Ok(found) => {
+                // The owner whose command is offered, over the hinted one.
+                if let Some(operation) = found.first() {
+                    proposal.owner = Some(operation.owner);
+                }
                 for operation in found {
-                    proposal.owner.get_or_insert(operation.owner);
                     let index = if let Some(index) = operations
                         .iter()
                         .position(|existing| existing.scope == operation.scope)
@@ -1399,6 +1419,24 @@ fn disclose(
     })
 }
 
+/// Each owner's answer, asked for at most once per check however many paths
+/// are marked: asking starts its CLI two or three times.
+#[derive(Default)]
+struct Answers([Option<Result<Configured, Issue>>; Owner::COUNT]);
+
+impl Answers {
+    fn get(
+        &mut self,
+        owner: Owner,
+        env: &Environment,
+        probe: &mut impl Probe,
+    ) -> Result<Configured, Issue> {
+        self.0[owner as usize]
+            .get_or_insert_with(|| configured(owner, env, probe))
+            .clone()
+    }
+}
+
 #[allow(
     clippy::unnecessary_debug_formatting,
     reason = "Safety errors quote selected paths including controls"
@@ -1408,35 +1446,42 @@ fn resolve(
     hint: Option<&(Owner, PathBuf)>,
     env: &Environment,
     probe: &mut impl Probe,
+    answers: &mut Answers,
 ) -> Result<Vec<Operation>, Issue> {
-    if let Some(reason) = hint.and_then(|(owner, _)| owner.unsupported()) {
-        return Err(Issue::new(Problem::NoCommand, reason));
-    }
-    // Probe all supported owners for nonstandard roots configured in user
-    // settings. A name is insufficient, and a default path is not authority.
-    let owners = hint.map_or_else(
-        || {
-            vec![
-                Owner::Npm,
-                Owner::Npx,
-                Owner::Uv,
-                Owner::Pip,
-                Owner::Cypress,
-                Owner::Playwright,
-            ]
-        },
-        |(owner, _)| vec![*owner],
-    );
-    let mut failures = Vec::new();
     let mut found = Vec::new();
     let mut inside = Vec::new();
-    for owner in owners {
-        let resolved = configured(owner, env, probe).and_then(|configured| {
+    let mut failures = Vec::new();
+    // The recognized owner first: when its command is for this path, no
+    // other needs asking. Otherwise ask them all, for roots configured in
+    // user settings and for a cache around or inside the recognized one.
+    // A name is insufficient, and a default path is not authority.
+    let hinted = hint.map(|(owner, _)| *owner);
+    // An inspection-only owner is hinted only when no cleanable cache was
+    // recognized around the path. Start no CLI for it, not even another
+    // owner's, unless there is a cleanable cache inside to name.
+    let ask_rest = hinted.is_none_or(|owner| {
+        owner.unsupported().is_none()
+            || recognize::contained(path, env)
+                .is_ok_and(|inside| !inside.is_empty())
+    });
+    let rest = Owner::CLEANABLE
+        .into_iter()
+        .filter(|owner| ask_rest && Some(*owner) != hinted);
+    for owner in hinted.into_iter().chain(rest) {
+        let resolved = answers.get(owner, env, probe).and_then(|configured| {
             let scope = configured.scope.clone();
             Ok((scope, offer(configured, path, env)?))
         });
         match resolved {
-            Ok((_, Some(operation))) => found.push(operation),
+            Ok((scope, Some(operation))) => {
+                found.push(operation);
+                // Not for another owner's command, nor npm's for its whole
+                // root: npx's half of that, or a cache nearer the path,
+                // may still be to come.
+                if hinted == Some(owner) && path.starts_with(&scope) {
+                    break;
+                }
+            }
             Ok((scope, None)) => {
                 if scope.starts_with(path)
                     && std::fs::symlink_metadata(&scope)
@@ -1449,12 +1494,23 @@ fn resolve(
                     ));
                 }
             }
-            Err(issue) => failures.push(Issue::new(
-                issue.problem,
-                format!("{}: {}", owner.label(), issue.detail),
+            Err(issue) if owner.has_cleanup() => failures.push((
+                owner,
+                Issue::new(
+                    issue.problem,
+                    format!("{}: {}", owner.label(), issue.detail),
+                ),
             )),
+            Err(issue) => failures.push((owner, issue)),
         }
     }
+    let failed = || {
+        failures
+            .iter()
+            .map(|(_, issue)| issue.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     if !found.is_empty() {
         if found.iter().any(|operation| {
             operation.owner == Owner::Npm
@@ -1466,28 +1522,22 @@ fn resolve(
                 Problem::NoCommand,
                 format!(
                     "The npm wrapper also contains an npx cache without a supported cleanup command. Select _cacache explicitly or inspect with a supported npm version. {}",
-                    failures
-                        .iter()
-                        .map(|issue| issue.detail.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
+                    failed()
                 ),
             ));
         }
+        // Around one path, scopes nest: npx's cache can hold a project
+        // with its own. The innermost is the least beyond what was marked.
+        let scopes: Vec<_> = found
+            .iter()
+            .map(|operation| operation.scope.clone())
+            .collect();
+        found.retain(|operation| {
+            !scopes.iter().any(|scope| {
+                *scope != operation.scope && scope.starts_with(&operation.scope)
+            })
+        });
         return Ok(found);
-    }
-    if let Some((owner, _)) = hint {
-        // The one owner asked either failed, which says why, or reported
-        // a configured cache elsewhere, which is never redirected to.
-        return Err(failures.into_iter().next().unwrap_or_else(|| {
-            Issue::new(
-                Problem::NotConfiguredCache,
-                format!(
-                    "The {}'s configured cache is elsewhere, so its command would not clean {path:?}. Inspect it.",
-                    owner.label()
-                ),
-            )
-        }));
     }
     if !inside.is_empty() {
         // An owner command never stands in for a wider mark, so say which
@@ -1500,16 +1550,31 @@ fn resolve(
             ),
         ));
     }
+    if let Some(owner) = hinted {
+        // The recognized owner either failed, which says why, or reported
+        // a configured cache elsewhere, which is never redirected to.
+        return Err(failures
+            .into_iter()
+            .find(|(failed, _)| *failed == owner)
+            .map_or_else(
+                || {
+                    Issue::new(
+                        Problem::NotConfiguredCache,
+                        format!(
+                            "The {}'s configured cache is elsewhere, so its command would not clean {path:?}. Inspect it.",
+                            owner.label()
+                        ),
+                    )
+                },
+                |(_, issue)| issue,
+            ));
+    }
     Err(Issue::new(
         Problem::UnknownOwner,
         format!(
             "PwrDisk has no owner command for {:?}. Skip it, or choose Delete files to remove it like any other marked path. {}",
             path,
-            failures
-                .iter()
-                .map(|issue| issue.detail.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
+            failed()
         ),
     ))
 }
@@ -1524,6 +1589,7 @@ fn resolve_owner(
 }
 
 /// An installed, supported owner and the cache its command would clean.
+#[derive(Clone)]
 struct Configured {
     owner: Owner,
     version: String,
@@ -1657,6 +1723,14 @@ fn offer(
         scope,
         mut command,
     } = configured;
+    // Never redirect an old/default cache selection into the active cache
+    // elsewhere. Also never interpret the npm wrapper as just one cache.
+    let npm_wrapper = matches!(owner, Owner::Npm | Owner::Npx)
+        && selected == cache_root
+        && scope.is_dir();
+    if !selected.starts_with(&scope) && !npm_wrapper {
+        return Ok(None);
+    }
     if owner == Owner::Uv
         && env
             .variables
@@ -1670,14 +1744,6 @@ fn offer(
     }
     if owner == Owner::Playwright {
         playwright::check_lock(&cache_root)?;
-    }
-    // Never redirect an old/default cache selection into the active cache
-    // elsewhere. Also never interpret the npm wrapper as just one cache.
-    let npm_wrapper = matches!(owner, Owner::Npm | Owner::Npx)
-        && selected == cache_root
-        && scope.is_dir();
-    if !selected.starts_with(&scope) && !npm_wrapper {
-        return Ok(None);
     }
     let root_arg = cache_root
         .to_str()

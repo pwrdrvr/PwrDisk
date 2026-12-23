@@ -115,6 +115,14 @@ not match the queried root is refused, rather than redirected to a different
 cache. Selecting a subtree expands to the owner's complete scope. Selecting
 the npm wrapper previews its supported sibling caches separately.
 
+Check owners asks each owner once, however many paths are marked. The owner
+a path looks like is asked first. If its command is not for that path, the
+other supported owners are asked too, because caches nest: npx's cache can
+hold a project with its own pip cache. When more than one command fits, the
+innermost cache is offered. A folder that looks like an inspection-only
+owner's starts no CLI unless a supported owner's cache is recognized in the
+top three levels inside it.
+
 | Inspection-only owner | Why automatic cleanup is unavailable |
 | --- | --- |
 | pnpm | `store prune` can also affect metadata, dlx/runtime caches and global virtual-store state outside a selected store; these scopes are not modeled here |

@@ -12642,6 +12642,94 @@ fn review_inspection_agrees_with_worker_for_relocated_layouts(
     }
 }
 
+/// Random sequences of what a person does around Review, with background
+/// inspections finishing at different points between the steps. The model
+/// is one fact per mark: only `.npm` is a cache npm would clean. No order
+/// lets a held mark reach a confirmation, and once the inspection is in,
+/// the hint and the script export agree with the model.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn review_never_confirms_a_held_cache_under_any_order_of_steps(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    npm_cache(temp.path());
+    npm_cache(&temp.path().join("project/run/home"));
+    let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
+    let seed = std::env::var("PWRDISK_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+    // A linear congruential step is random enough to pick the next one.
+    let mut state: u64 = seed;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    // In Trash mode a commit is already the removal.
+    update(&view, cx, |app, _| {
+        app.removal_mode = RemovalMode::Permanent;
+    });
+    let (mut confirmed, mut held) = (0, 0);
+    for step in 0..300 {
+        let action = next(8);
+        let name = [".npm", "project", "junk"]
+            [usize::try_from(next(3)).expect("index")];
+        update(&view, cx, |app, cx| match action {
+            0..=2 => {
+                app.cancel_delete(cx);
+                let crumbs = child_crumbs(app, &[], name);
+                app.toggle_mark(&crumbs, cx);
+            }
+            3 => app.open_review(cx),
+            4 => app.removal_mode = RemovalMode::Permanent,
+            5 => app.prepare_raw_inspection(cx),
+            _ => app.commit(false, cx),
+        });
+        // Half the steps leave the inspection running into the next one.
+        let settled = next(2) == 0;
+        if settled {
+            cx.run_until_parked();
+        }
+        update(&view, cx, |app, _| {
+            let at = format!("seed {seed}, step {step}, action {action}");
+            let marks = app.marks.items();
+            let holds = marks.iter().any(|mark| mark.path.ends_with(".npm"));
+            assert!(app.run.is_none(), "{at}: nothing was confirmed");
+            if app.confirm_open && app.removal_mode == RemovalMode::Permanent {
+                confirmed += 1;
+                assert!(!holds, "{at}: a held cache can be confirmed");
+            }
+            let Some(found) =
+                app.raw_inspection_found_cache(&app.plan().targets)
+            else {
+                return;
+            };
+            if marks.is_empty() {
+                return;
+            }
+            held += usize::from(found);
+            assert_eq!(found, holds, "{at}");
+            assert_eq!(app.raw_inspection_hint().is_some(), holds, "{at}");
+            if app.removal_mode == RemovalMode::Permanent {
+                assert_eq!(app.export_text(true).is_err(), holds, "{at}");
+            }
+        });
+    }
+    assert!(confirmed > 0, "seed {seed}: never confirmed anything");
+    assert!(held > 0, "seed {seed}: never held anything back");
+    assert!(temp.path().join("junk/blob.bin").exists());
+}
+
 /// Leaving Review cancels an abandoned walk. A completed inspection for
 /// the same marks stays reusable when Review reopens.
 #[gpui_kit::test]

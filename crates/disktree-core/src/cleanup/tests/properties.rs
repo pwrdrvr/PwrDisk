@@ -11,7 +11,7 @@ use crate::test_rng::Rng;
 /// This run's seeds, `runs` of them. They start at `PWRDISK_SEED` to
 /// replay a failure, at the clock otherwise, so every run tries cases no
 /// earlier run tried.
-fn seeds(runs: u64) -> impl Iterator<Item = u64> {
+pub(super) fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     let first = std::env::var("PWRDISK_SEED")
         .ok()
         .and_then(|seed| seed.parse().ok())
@@ -25,7 +25,7 @@ fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     (0..runs).map(move |run| first.wrapping_add(run))
 }
 
-fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
+pub(super) fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
     &items[usize::try_from(rng.below(items.len() as u64)).expect("index")]
 }
 
