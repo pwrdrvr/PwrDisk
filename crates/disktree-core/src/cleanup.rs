@@ -1451,7 +1451,7 @@ fn resolve(
     let mut found = Vec::new();
     let mut inside = Vec::new();
     let mut failures = Vec::new();
-    // The recognized owner first: when its command is for this path, no
+    // The recognized owner first: when its command is for that cache, no
     // other needs asking. Otherwise ask them all, for roots configured in
     // user settings and for a cache around or inside the recognized one.
     // A name is insufficient, and a default path is not authority.
@@ -1468,17 +1468,29 @@ fn resolve(
         .into_iter()
         .filter(|owner| ask_rest && Some(*owner) != hinted);
     for owner in hinted.into_iter().chain(rest) {
-        let resolved = answers.get(owner, env, probe).and_then(|configured| {
-            let scope = configured.scope.clone();
-            Ok((scope, offer(configured, path, env)?))
-        });
+        let labelled = |issue: Issue| {
+            Issue::new(
+                issue.problem,
+                format!("{}: {}", owner.label(), issue.detail),
+            )
+        };
+        let resolved = match answers.get(owner, env, probe) {
+            Ok(configured) => {
+                let scope = configured.scope.clone();
+                // Only the owner of a cache around the path refuses here.
+                // Another owner's wider command would clean it regardless.
+                let offered = offer(configured, path, env).map_err(labelled)?;
+                Ok((scope, offered))
+            }
+            Err(issue) => Err(issue),
+        };
         match resolved {
             Ok((scope, Some(operation))) => {
                 found.push(operation);
-                // Not for another owner's command, nor npm's for its whole
-                // root: npx's half of that, or a cache nearer the path,
-                // may still be to come.
-                if hinted == Some(owner) && path.starts_with(&scope) {
+                // Done only when the nearest recognized cache is the one
+                // cleaned. Otherwise it may be a copy, with a nearer cache
+                // still to come, or npm's whole root, with npx's half.
+                if hint.is_some_and(|hint| *hint == (owner, scope)) {
                     break;
                 }
             }
@@ -1494,13 +1506,9 @@ fn resolve(
                     ));
                 }
             }
-            Err(issue) if owner.has_cleanup() => failures.push((
-                owner,
-                Issue::new(
-                    issue.problem,
-                    format!("{}: {}", owner.label(), issue.detail),
-                ),
-            )),
+            Err(issue) if owner.has_cleanup() => {
+                failures.push((owner, labelled(issue)));
+            }
             Err(issue) => failures.push((owner, issue)),
         }
     }

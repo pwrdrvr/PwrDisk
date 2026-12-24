@@ -80,9 +80,17 @@ impl Generated {
     fn new(seed: u64) -> Self {
         let rng = &mut Rng::new(seed);
         let fixture = Fixture::new();
-        let base = fixture.dir("base");
-        let mut folders = vec![base];
         let mut caches = Vec::new();
+        // Half of them all sit in npx's default cache, recognized by where
+        // it is as well as by its name.
+        let base = if rng.percent(50) {
+            let npx = fixture.dir(".npm/_npx");
+            caches.push((Owner::Npx, npx.clone()));
+            npx
+        } else {
+            fixture.dir("base")
+        };
+        let mut folders = vec![base];
         for index in 0..10 {
             let parent = pick(rng, &folders).clone();
             let owner = *pick(
@@ -275,6 +283,14 @@ fn cleanup_offers_something_for_every_held_mark_in_nested_caches() {
                                 || scope.ends_with("_npx")))),
                     "{at}: {scopes:?} is not around the mark"
                 );
+                let innermost = around
+                    .iter()
+                    .max_by_key(|cache| cache.components().count())
+                    .expect("around");
+                assert!(
+                    scopes.iter().all(|scope| scope.starts_with(innermost)),
+                    "{at}: {scopes:?} is wider than {innermost:?}"
+                );
                 let owners = &prepared.operations[proposal.operations[0]];
                 assert_eq!(proposal.owner, Some(owners.owner), "{at}");
             } else if deep && scopes.is_empty() {
@@ -368,6 +384,38 @@ fn a_refusal_about_another_cache_is_not_a_marks_answer() {
         ));
         assert_eq!(issue.problem, problem, "{marked:?}: {}", issue.detail);
     }
+}
+
+/// uv's cache is in npx's, and uv will not clean it while environments
+/// link into it. npx's command would, so it is no way around that.
+#[test]
+fn a_refusal_is_not_answered_with_a_wider_command() {
+    let mut fixture = Fixture::new();
+    fixture
+        .env
+        .variables
+        .insert("UV_LINK_MODE".into(), "symlink".into());
+    let uv = fixture.dir("npm/_npx/project/uv");
+    lay_out(&uv, Owner::Uv);
+    let mut installed = Installed {
+        executable: fixture.executable.clone(),
+        owners: [
+            ("npm", ("11.6.2", fixture.env.home.join("npm"))),
+            ("uv", ("uv 0.11.0", uv.clone())),
+        ]
+        .into(),
+        ..Installed::default()
+    };
+    let prepared = prepare_with(
+        &[target(&uv)],
+        &fixture.root,
+        fixture.env.clone(),
+        &mut installed,
+    )
+    .expect("proposal");
+    assert!(prepared.operations.is_empty(), "{:?}", prepared.operations);
+    let issue = prepared.proposals[0].issue.as_ref().expect("uv refuses");
+    assert_eq!(issue.problem, Problem::Refused, "{}", issue.detail);
 }
 
 /// Every order of the owner's answer and a cancellation, with workers

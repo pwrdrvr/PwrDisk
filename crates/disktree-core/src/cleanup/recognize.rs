@@ -597,23 +597,23 @@ fn wrapper_reason(
         .next()
 }
 
-/// The cleanable cache holding `path`, and its root. Any cleanable cache
-/// above, not only the nearest owner: npm's npx cache can hold a pnpm
-/// store, which has no command of its own.
+/// The nearest cleanable cache holding `path`, and its root: npm's npx
+/// cache can hold a project with its own pip cache. An owner without a
+/// command is passed over, such as a pnpm store in that project.
 fn cleanable_owner(
     path: &Path,
     roots: &[(Owner, PathBuf)],
 ) -> Option<(Owner, PathBuf)> {
-    roots
+    let root = roots
         .iter()
-        .find(|(owner, root)| owner.has_cleanup() && path.starts_with(root))
-        .cloned()
-        .or_else(|| {
-            path.ancestors().find_map(|ancestor| {
-                cleanable_here(ancestor)
-                    .map(|owner| (owner, ancestor.to_owned()))
-            })
+        .filter(|(owner, root)| owner.has_cleanup() && path.starts_with(root))
+        .max_by_key(|(_, root)| root.components().count());
+    path.ancestors()
+        .take_while(|ancestor| root.is_none_or(|(_, root)| root != ancestor))
+        .find_map(|ancestor| {
+            cleanable_here(ancestor).map(|owner| (owner, ancestor.to_owned()))
         })
+        .or_else(|| root.cloned())
 }
 
 /// The cleanable cache rooted exactly at `directory`, for the walk below a

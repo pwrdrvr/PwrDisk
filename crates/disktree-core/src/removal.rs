@@ -1837,7 +1837,12 @@ fn preflight_raw(
             .filter(|(index, _)| !missing.contains(index))
             .map(|(_, target)| target.clone())
             .collect();
-        let result = crate::cleanup::check_raw_cancellable(&targets, plan.owner_path.as_deref(), cancel).and_then(|()| {
+        let inspected = crate::cleanup::check_raw_cancellable(
+            &targets,
+            plan.owner_path.as_deref(),
+            cancel,
+        );
+        let result = inspected.and_then(|()| {
             stopped()?;
             if let Some(limit) = limit {
                 let fresh = self::plan(&targets, &plan.root);

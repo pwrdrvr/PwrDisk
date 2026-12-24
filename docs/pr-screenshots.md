@@ -167,9 +167,10 @@ captures it.
 `permanent_review` opens Review with Permanent selected without confirming
 removal, for pictures of that mode independent of the host's Trash backend.
 
-`cleanup_review` opens the marked fixture paths' cache cleanup proposals
-with an empty CLI search path. It never probes installed owners or chooses
-an action; every path stays on Skip. Environment hints for a screenshot
+Every picture has an empty CLI search path, so Review never runs this
+machine's npm, pip or other cache owners. `cleanup_review` opens the marked
+fixture paths' cache cleanup proposals. It never chooses an action; every
+path stays on Skip. Environment hints for a screenshot
 must point only into the contrived fixture image.
 
 `removed` with a relative fixture `path` simulates a successful removal
