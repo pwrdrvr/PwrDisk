@@ -7,6 +7,14 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.33.0
+
+- Review and removal - Keep Trash and Permanent available for folders that
+  contain stray copies of tool caches. Review routes a selection to Cache
+  cleanup only when a supported tool confirms it would clean that cache.
+- Cache cleanup - Check each tool once across all marked paths and identify
+  the right cache to clean when caches are nested.
+
 ## v0.32.1
 
 - Review and removal - Let cache inspection finish for large Trash and
