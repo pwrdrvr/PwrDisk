@@ -4,6 +4,7 @@
 //! number of owner queries grows. `PWRDISK_SEED=<seed>` replays a tree.
 
 use std::sync::mpsc;
+use std::time::Duration;
 
 use super::properties::{pick, seeds};
 use super::*;
