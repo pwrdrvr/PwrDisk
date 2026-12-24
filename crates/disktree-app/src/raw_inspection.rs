@@ -134,9 +134,11 @@ impl Disktree {
             cancel,
             result: None,
         });
+        let path = self.cleanup_path.clone();
         let task = cx.background_executor().spawn(async move {
             let result = disktree_core::cleanup::inspect_raw_cancellable(
                 &targets,
+                path.as_deref(),
                 &worker_cancel,
             );
             (result, Instant::now())
@@ -177,6 +179,24 @@ impl Disktree {
             }
         }
         Ok(())
+    }
+
+    /// Whether an owner would clean a cache in `targets`, once a current
+    /// inspection has asked.
+    pub(crate) fn raw_inspection_found_cache(
+        &self,
+        targets: &[Target],
+    ) -> Option<bool> {
+        self.raw_inspection
+            .as_ref()
+            .filter(|check| {
+                check.result.is_some()
+                    && check.matches(self)
+                    && targets
+                        .iter()
+                        .all(|target| check.index_of(target).is_some())
+            })
+            .map(|check| check.has_cache_for(targets))
     }
 
     pub(crate) fn raw_inspection_hint(&self) -> Option<String> {

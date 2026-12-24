@@ -105,6 +105,9 @@ pub struct Plan {
     /// The scan's captured measurement configuration. The worker retains
     /// its accounting parameters and completes any filtered traversal.
     pub scan_options: crate::scan::ScanOptions,
+    /// Where the worker looks for cache owners instead of PATH, so it asks
+    /// the ones Review asked. Fixtures keep a machine's real tools out.
+    pub owner_path: Option<String>,
     /// Bytes the targets free on `root`'s volume; see [`Self::reclaim`].
     reclaim: u64,
     /// Bytes the targets free on other volumes; see [`Self::foreign`].
@@ -1834,7 +1837,12 @@ fn preflight_raw(
             .filter(|(index, _)| !missing.contains(index))
             .map(|(_, target)| target.clone())
             .collect();
-        let result = crate::cleanup::check_raw_cancellable(&targets, cancel).and_then(|()| {
+        let inspected = crate::cleanup::check_raw_cancellable(
+            &targets,
+            plan.owner_path.as_deref(),
+            cancel,
+        );
+        let result = inspected.and_then(|()| {
             stopped()?;
             if let Some(limit) = limit {
                 let fresh = self::plan(&targets, &plan.root);

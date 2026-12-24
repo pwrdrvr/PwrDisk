@@ -87,6 +87,9 @@ fn render(scenario: &Scenario, root: &Path, out: &Path) -> Result<()> {
             // Never persist fixture choices in the operator's settings.
             app.removal_settings_dir = None;
             app.power_settings_path = None;
+            // Review asks owners about marked caches. An empty search path
+            // keeps installed CLIs, proxies and config out of a picture.
+            app.cleanup_path = Some(String::new());
             app.progress.files = scanned_files;
             app
         })
@@ -599,9 +602,6 @@ fn setup(
                     app.open_review(cx);
                 }
                 State::CleanupReview => {
-                    // Proposals only: an empty search path prevents any
-                    // installed CLI, proxy or config from being probed.
-                    app.cleanup_path = Some(String::new());
                     app.open_review(cx);
                     app.removal_mode =
                         disktree_core::removal::RemovalMode::OwnerCleanup;

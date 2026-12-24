@@ -3,8 +3,9 @@
 Cache cleanup exists for caches PwrDisk positively recognizes *and* can
 clean better than by deleting their files: the owners with a command in
 the allowlist below (npm, npx, uv, pip, Cypress, Playwright). A marked
-path in such a cache, or holding one, goes to **Cache cleanup** in Review,
-where the person decides each marked path on its own:
+path in a cache its installed owner would clean, or holding one, goes to
+**Cache cleanup** in Review, where the person decides each marked path on
+its own:
 
 * **Skip** (the default): nothing happens to it.
 * **Run the owner's command**: the exact allowlisted command shown for it,
@@ -19,8 +20,23 @@ cleanup, wherever they are: marked themselves, under a marked path, or
 inside a marked folder. Deleting their files happens only as a Delete
 files decision.
 
+Looking like a cache is not enough. When the inspection sees one, it asks
+its owner with the same read-only version and configuration queries Check
+owners uses, once per owner, and holds the removal back only when that
+owner is installed, supported and reports that very cache as its own. A
+copy elsewhere, such as pip's cache under a test run's fake home in a
+worktree, or any cache whose owner is missing, unsupported or cannot
+answer, is an ordinary removal: there is no better way to offer. An owner
+that reports the cache but refuses to clean it now (uv's symlink mode,
+Playwright's lock) still holds it back, and Cache cleanup says why.
+
+An owner command never stands in for a wider mark. For a marked folder
+that holds such a cache, Cache cleanup names the folder to mark on its own
+for the owner's command, and offers Delete files for the whole mark.
+
 Review checks each planned mark with the worker's recursive
-inspection in the background, including relocated cache names and layouts.
+inspection in the background, including relocated cache names and layouts
+and the owners' answers.
 Trash and Permanent confirmation wait for that check. Results belong to
 the exact scan and marks; a changed selection or scan is checked again.
 The removal worker still inspects afresh before writing, so a cache that
@@ -40,7 +56,7 @@ that owner uses (`_cacache`, `_npx`, `ms-playwright`), or a layout it
 keeps when moved: pip's `wheels` beside `http`, Cypress's version folders,
 and uv's tag beside its versioned buckets (`wheels-v5`, `archive-v0`, …).
 A tag alone is not uv's: Cargo, virtualenv, ruff, pytest and mypy write
-the same tag.
+the same tag. Recognition only picks which owner to ask.
 
 ## How this reconciles with the earlier guard policy
 
@@ -50,7 +66,7 @@ the same tag.
 | Approval meant running every command shown | Each path is decided; Skip is the default and nothing is chosen for the person | An agent cannot decide for the person |
 | Raw deletion of a recognized cache was always refused | Allowed only as an explicit Delete files decision for that exact path, never the owner's wider scope | Removal guards, protected folders, the capacity limit and Review's over-limit confirmation, permissions, and an in-use check |
 | "No raw deletion fallback" | Unchanged: a missing, unsupported, refused, failed or cancelled owner command deletes nothing else | Deleting those files instead needs a new review and its own decision |
-| Anything cache-like was refused: names, tags, unsupported owners | Only caches with an owner command go to Cache cleanup; everything else is an ordinary removal | Removal guards, the capacity limit and the person's confirmation apply to every removal |
+| Anything cache-like was refused: names, tags, unsupported owners | Only caches an installed owner's command would clean go to Cache cleanup; everything else is an ordinary removal | Removal guards, the capacity limit and the person's confirmation apply to every removal |
 | Exports: marked paths only; raw scripts refuse caches | Unchanged | Owner scopes never widen an export |
 
 ## Allowlist
@@ -88,6 +104,8 @@ remains available, but shell-based Windows launchers are unsupported. Delete
 files is not offered on Windows either: it is checked for programs using the
 path right before it runs, and that check exists only on macOS and Linux, so
 it would always be refused.
+With no owner able to answer there, no cache holds an ordinary removal back
+on Windows.
 
 Queries run from the user's home with the app's environment, so user config
 and environment overrides apply. Project-only configuration must be made
@@ -96,6 +114,14 @@ evaluates Puppeteer JavaScript config. A stale/default selection that does
 not match the queried root is refused, rather than redirected to a different
 cache. Selecting a subtree expands to the owner's complete scope. Selecting
 the npm wrapper previews its supported sibling caches separately.
+
+Check owners asks each owner once, however many paths are marked. The owner
+a path looks like is asked first. If its command is not for that path, the
+other supported owners are asked too, because caches nest: npx's cache can
+hold a project with its own pip cache. When more than one command fits, the
+innermost cache is offered. A folder that looks like an inspection-only
+owner's starts no CLI unless a supported owner's cache is recognized in the
+top three levels inside it.
 
 | Inspection-only owner | Why automatic cleanup is unavailable |
 | --- | --- |

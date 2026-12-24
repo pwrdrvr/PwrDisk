@@ -11,7 +11,7 @@ use crate::test_rng::Rng;
 /// This run's seeds, `runs` of them. They start at `PWRDISK_SEED` to
 /// replay a failure, at the clock otherwise, so every run tries cases no
 /// earlier run tried.
-fn seeds(runs: u64) -> impl Iterator<Item = u64> {
+pub(super) fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     let first = std::env::var("PWRDISK_SEED")
         .ok()
         .and_then(|seed| seed.parse().ok())
@@ -25,7 +25,7 @@ fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     (0..runs).map(move |run| first.wrapping_add(run))
 }
 
-fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
+pub(super) fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
     &items[usize::try_from(rng.below(items.len() as u64)).expect("index")]
 }
 
@@ -161,7 +161,7 @@ fn raw_preflight_accepts_ordinary_tree_past_old_cutoff() {
     let fixture = Fixture::new();
     let path = fixture.dir("ordinary-project");
     std::fs::write(path.join("build-output"), b"data").expect("ordinary file");
-    let roots = recognize::roots(&fixture.env);
+    let caches = Caches::all_configured(&fixture.env);
     let mut ancestor_cache = FxHashMap::default();
     let visited = AtomicUsize::new(2_000_000);
     let cancel = AtomicBool::new(false);
@@ -169,7 +169,7 @@ fn raw_preflight_accepts_ordinary_tree_past_old_cutoff() {
     assert_eq!(
         inspect_raw_target(
             &target(&path),
-            &roots,
+            &caches,
             &mut ancestor_cache,
             &visited,
             RAW_PREFLIGHT_ENTRIES,
@@ -187,7 +187,7 @@ fn raw_preflight_accepts_ordinary_tree_past_old_cutoff() {
     assert!(matches!(
         inspect_raw_target(
             &target(&cache_project),
-            &roots,
+            &caches,
             &mut ancestor_cache,
             &visited,
             RAW_PREFLIGHT_ENTRIES,
@@ -885,8 +885,12 @@ fn probing_never_runs_a_launcher_that_could_install() {
             "seed {seed}: {name} reached {reach:?}, run by {interpreter:?}, \
              linked to {target_name}"
         );
-        let resolved =
-            resolve_owner(owner, &cache, &env, &mut process::SystemProbe);
+        let resolved = resolve_owner(
+            owner,
+            &cache,
+            &env,
+            &mut process::SystemProbe::new(),
+        );
         let ran = std::fs::read_to_string(root.join("ran")).unwrap_or_default();
         let issue = resolved.expect_err(&case);
         if unsafe_launcher {
@@ -1877,7 +1881,7 @@ fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
 fn raw_inspection_bounds_pending_directories_as_width_grows() {
     type Inspect = fn(
         &Target,
-        &[(Owner, PathBuf)],
+        &Caches<'_>,
         &AtomicUsize,
         usize,
         &AtomicBool,
@@ -1904,13 +1908,13 @@ fn raw_inspection_bounds_pending_directories_as_width_grows() {
                 std::fs::write(child.join("payload"), b"ordinary").unwrap();
             }
             let directories = 1 + std::fs::read_dir(&root).unwrap().count();
-            let roots = recognize::roots(&fixture.env);
+            let caches = Caches::all_configured(&fixture.env);
             for (backend, inspect) in backends {
                 let metrics = WalkMetrics::new();
                 pool.install(|| {
                     inspect(
                         &target(&root),
-                        &roots,
+                        &caches,
                         &AtomicUsize::new(0),
                         RAW_PREFLIGHT_ENTRIES,
                         &AtomicBool::new(false),
@@ -1956,7 +1960,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let fixture = Fixture::new();
         let selected = fixture.env.home.join("portable");
         std::fs::create_dir(&selected).expect("selected");
-        let roots = recognize::roots(&fixture.env);
+        let caches = Caches::all_configured(&fixture.env);
         let mut expected_cache = false;
 
         for branch in 0..count(&mut rng, 2, 6) {
@@ -2001,7 +2005,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let result = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
                 RAW_PREFLIGHT_ENTRIES,
                 &cancel,
@@ -2038,7 +2042,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let bounded = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
                 2,
                 &cancel,
@@ -2063,7 +2067,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let cancelled = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
                 RAW_PREFLIGHT_ENTRIES,
                 &cancel,
@@ -2073,5 +2077,74 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         });
         assert_eq!(cancelled, Err(WalkError::Cancelled));
         assert_eq!(metrics.dir_listings(), 0);
+    }
+}
+
+/// A removal is held back exactly when Cache cleanup has something better:
+/// the owner's command for that mark, or the folder inside it to mark for
+/// one. The model is where the owner's configured cache really is.
+#[test]
+fn a_held_removal_always_has_an_owner_command_to_go_to() {
+    const PLACES: [&str; 3] = [
+        ".cache/pip",
+        "project/run/home/.cache/pip",
+        "project/vendor/relocated",
+    ];
+    const SELECTED: [&str; 7] = [
+        ".cache",
+        ".cache/pip",
+        ".cache/pip/wheels",
+        "project",
+        "project/run/home/.cache/pip",
+        "project/vendor/relocated/http-v2",
+        "project/src",
+    ];
+    let fixture = Fixture::new();
+    for place in PLACES {
+        for name in ["wheels", "http-v2"] {
+            fixture.dir(&format!("{place}/{name}"));
+        }
+    }
+    fixture.dir("project/src");
+    let elsewhere = fixture.dir("elsewhere");
+    let places = PLACES.map(|place| fixture.env.home.join(place));
+    for cache in places.iter().chain([&elsewhere]) {
+        for (name, version) in [
+            ("pip", "pip 25.0"),
+            ("pip", "pip 21.2.4"),
+            ("missing", "pip 25.0"),
+        ] {
+            let usable = name == "pip" && version == "pip 25.0";
+            let probe = fixture.probe(name, version, cache);
+            for selected in SELECTED {
+                let at = format!("{selected}, {name} {version}, {cache:?}");
+                let selected = fixture.env.home.join(selected);
+                let marked = [target(&selected)];
+                let held = check_raw_asking(&marked, &fixture, &probe);
+                let expected = usable
+                    && (selected.starts_with(cache)
+                        || cache.starts_with(&selected));
+                assert_eq!(held.is_err(), expected, "{at}: {held:?}");
+                let prepared = prepare_with(
+                    &marked,
+                    &fixture.root,
+                    fixture.env.clone(),
+                    &mut probe.clone(),
+                )
+                .expect("proposals");
+                let proposal = &prepared.proposals[0];
+                let names_folder =
+                    proposal.issue.as_ref().is_some_and(|issue| {
+                        issue.problem == Problem::NoCommand
+                            && issue.detail.contains(&format!("{cache:?}"))
+                    });
+                assert_eq!(
+                    !proposal.operations.is_empty() || names_folder,
+                    expected,
+                    "{at}: {:?}",
+                    proposal.issue
+                );
+            }
+        }
     }
 }

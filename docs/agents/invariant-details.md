@@ -133,10 +133,14 @@ the view, and guidance requires the user to request that behavior.
 ### 12. Cache cleanup
 
 Cache cleanup is for caches PwrDisk positively recognizes *and* can
-clean better than by deleting them: an owner with a command here.
-Nothing is held back for only looking like a cache (a name, a
-`CACHEDIR.TAG`, a hatch, an owner without a command); that is an
-ordinary removal. `cleanup/recognize.rs` holds the rule.
+clean better than by deleting them: an installed, supported owner whose
+command would clean that very cache. The raw inspection asks the owner
+with the lookup Cache cleanup itself uses (`configured` in `cleanup.rs`),
+so a removal is never held back for a command that is then not offered.
+Nothing is held back for only looking like a cache (a name, a layout, a
+`CACHEDIR.TAG`, a hatch, a copy the owner is not configured for, an owner
+without a command); that is an ordinary removal. `cleanup/recognize.rs`
+only picks which owner to ask.
 A cache cleanup is decided per marked path (Skip by default, the
 owner's exact command, or Delete files); owner approval never approves
 deleting files, which has its own consent, and a failed owner command

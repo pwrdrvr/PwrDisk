@@ -150,11 +150,13 @@ destination.
 ## Owner-managed caches
 
 Cache cleanup is for caches PwrDisk can clean with their owner's own
-command (npm, npx, uv, pip, Cypress, Playwright): a marked path in one, or
-holding one, is refused for `trash` and `permanent` and goes through
-`owner_cleanup`. Anything else (a folder named `cache` or `Caches`, a
-`regenerable` hatch, a cache tag, a Cargo `target`, a `.venv`, or a cache
-whose owner has no command here, such as pnpm or Homebrew) is an ordinary
+command (npm, npx, uv, pip, Cypress, Playwright). When that owner is
+installed, supported and reports the cache as its configured one, a marked
+path in it, or holding it, is refused for `trash` and `permanent` and goes
+through `owner_cleanup`. Anything else (a copy of such a cache elsewhere,
+one whose owner is missing or unsupported, a folder named `cache` or
+`Caches`, a `regenerable` hatch, a cache tag, a Cargo `target`, a `.venv`,
+or a cache whose owner has no command here, such as pnpm or Homebrew) is an ordinary
 `trash` or `permanent` removal, proposed, agreed and confirmed like any
 other path. Cache cleanup is decided path by path. Call
 `pwrdisk_removal_preview` with `owner_cleanup` and no decisions: it returns
