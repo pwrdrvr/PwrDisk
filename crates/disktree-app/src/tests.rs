@@ -1269,6 +1269,67 @@ fn remote_review_never_deletes_even_through_direct_actions(
     assert!(temp.path().join("keep/notes.txt").exists());
 }
 
+/// A scan that failed or was stopped leaves no walk and no tree, so "Worth
+/// a look" must not go on waiting for one that is not coming.
+#[gpui_kit::test]
+fn a_scan_that_ended_without_a_tree_is_not_waited_for(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let saved_tree = read(&view, cx, |app| app.tree.clone());
+
+    update(&view, cx, |app, _| {
+        app.tree = None;
+        app.insights.clear();
+        app.scan = Some(disktree_core::scan::ScanHandle::spawn(
+            temp.path().into(),
+            options(),
+        ));
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-waiting").is_some());
+    assert!(cx.debug_bounds("insights-unscanned").is_none());
+    assert!(cx.debug_bounds("insights-none").is_none());
+
+    // Failed scan with no tree.
+    update(&view, cx, |app, _| {
+        if let Some(scan) = app.scan.take() {
+            scan.cancel();
+        }
+        app.scan_error = Some("fixture scan failed".into());
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("scan-error").is_some(), "it says so");
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(
+        cx.debug_bounds("insights-unscanned").is_some(),
+        "no scan is left to wait for"
+    );
+
+    // Stopped/cancelled scan with no tree.
+    update(&view, cx, |app, _| {
+        app.scan_error = None;
+        app.progress.cancelled = true;
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(
+        cx.debug_bounds("insights-unscanned").is_some(),
+        "stopped scan with no tree is not waited for"
+    );
+
+    // Completed scan with a tree and no suggestions.
+    update(&view, cx, |app, _| {
+        app.progress.cancelled = false;
+        app.tree = saved_tree;
+        app.insights.clear();
+    });
+    draw(cx);
+    assert!(cx.debug_bounds("insights-none").is_some());
+    assert!(cx.debug_bounds("insights-waiting").is_none());
+    assert!(cx.debug_bounds("insights-unscanned").is_none());
+}
+
 #[gpui_kit::test]
 fn a_failed_remote_scan_stops_showing_the_reading_screen(
     cx: &mut TestAppContext,
@@ -1978,7 +2039,114 @@ fn a_click_on_a_file_at_the_top_selects_it_and_opens_nothing(
 }
 
 #[gpui_kit::test]
-fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
+fn right_click_opens_a_directory_and_reveals_a_file(cx: &mut TestAppContext) {
+    use crate::state::FileManagerAction;
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("inner.bin"), vec![b'a'; 200_000]).expect("write");
+    let file = root.join("standalone.bin");
+    std::fs::write(&file, vec![b'b'; 200_000]).expect("write");
+
+    let (view, cx) = view_over(root, cx);
+    update(&view, cx, |app, _| {
+        app.recorded_file_manager = Some(Vec::new());
+    });
+    draw(cx);
+
+    let (dir_crumbs, dir_point, file_crumbs, file_point) =
+        update(&view, cx, |app, _| {
+            let dir_crumbs = app.crumbs_for_path(&dir).expect("dir crumbs");
+            let file_crumbs = app.crumbs_for_path(&file).expect("file crumbs");
+            let origin = app.treemap_origin.get();
+            let dir_tile = app
+                .layout()
+                .expect("layout")
+                .iter()
+                .find(|tile| tile.crumbs() == dir_crumbs.as_slice())
+                .expect("dir tile");
+            // Click the directory header band so hit testing lands on the
+            // directory tile itself rather than its child file.
+            let band = dir_tile.header.expect("dir header");
+            let screen = app.view.project(band);
+            let dir_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            let file_rect = app.tile_rect(&file_crumbs).expect("file rect");
+            let screen = app.view.project(file_rect);
+            let file_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            (dir_crumbs, dir_point, file_crumbs, file_point)
+        });
+
+    // Right-clicking a directory opens it directly in the file manager.
+    cx.simulate_mouse_down(
+        dir_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        dir_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(dir_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::OpenDirectory(dir.clone())]);
+
+    // Pressing `o` on the same directory still reveals it in its parent.
+    press(cx, "o");
+    let actions = update(&view, cx, |app, _| {
+        app.recorded_file_manager
+            .as_mut()
+            .map(std::mem::take)
+            .unwrap_or_default()
+    });
+    assert_eq!(actions, vec![FileManagerAction::Reveal(dir)]);
+
+    // Right-clicking a file reveals it selected in its parent, never opening
+    // (which would execute it).
+    cx.simulate_mouse_down(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(file_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::Reveal(file)]);
+}
+
+#[gpui_kit::test]
+fn right_click_selects_the_tile_and_opens_it(cx: &mut TestAppContext) {
     cx.update(init);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
@@ -2007,7 +2175,7 @@ fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
     });
 
     // The test platform cannot open a file manager, so take the path away
-    // first: the reveal then reports it instead of reaching the platform.
+    // first: the click then reports it instead of reaching the platform.
     if path.is_dir() {
         std::fs::remove_dir_all(&path).expect("remove");
     } else {
@@ -2032,8 +2200,941 @@ fn right_click_selects_the_tile_and_reveals_it(cx: &mut TestAppContext) {
     assert_eq!(selected, Some(target), "the clicked tile is selected");
     assert!(
         notice.is_some_and(|text| text.contains("no longer on disk")),
-        "the reveal ran for it"
+        "the click reached the file manager step"
     );
+}
+
+/// Property oracle: `open_target` opens only a local, still-present plain
+/// directory (`symlink_metadata(&path).is_dir()` and, on macOS, not a file
+/// package such as `.app` or `.rtfd`). Files, every kind of symlink
+/// (including symlinks to directories and dangling symlinks), and macOS
+/// packages are revealed in their parent so nothing is ever executed or
+/// launched and links are never followed. `reveal_target` always reveals
+/// present local paths. Neither acts on a remote scan or a missing path.
+#[gpui_kit::test]
+fn open_target_only_opens_local_real_directories(cx: &mut TestAppContext) {
+    use crate::state::FileManagerAction;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Kind {
+        Dir,
+        File,
+        #[cfg(target_os = "macos")]
+        AppBundle,
+        #[cfg(target_os = "macos")]
+        Package,
+        #[cfg(unix)]
+        SymlinkToDir,
+        #[cfg(unix)]
+        SymlinkToFile,
+        #[cfg(unix)]
+        DanglingSymlink,
+        RemovedDir,
+        RemovedFile,
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+
+    let dir = root.join("real_dir");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("inside.bin"), vec![b'd'; 4096]).expect("write");
+
+    let file = root.join("script.sh");
+    std::fs::write(&file, b"#!/bin/sh\necho never\n").expect("write");
+
+    #[cfg(target_os = "macos")]
+    let (app_bundle, rtfd_package) = {
+        let app_bundle = root.join("Demo.app");
+        let contents = app_bundle.join("Contents");
+        std::fs::create_dir_all(&contents).expect("mkdir app");
+        std::fs::write(
+            contents.join("Info.plist"),
+            b"<?xml version=\"1.0\"?><plist version=\"1.0\"><dict/></plist>",
+        )
+        .expect("write plist");
+        let rtfd_package = root.join("Notes.rtfd");
+        std::fs::create_dir_all(&rtfd_package).expect("mkdir rtfd");
+        std::fs::write(rtfd_package.join("TXT.rtf"), b"{\\rtf1 hi}")
+            .expect("write rtf");
+        (app_bundle, rtfd_package)
+    };
+
+    let removed_dir = root.join("gone_dir");
+    std::fs::create_dir_all(&removed_dir).expect("mkdir");
+    std::fs::write(removed_dir.join("old.bin"), vec![b'g'; 4096])
+        .expect("write");
+
+    let removed_file = root.join("gone.bin");
+    std::fs::write(&removed_file, vec![b'f'; 4096]).expect("write");
+
+    #[cfg(unix)]
+    let (link_to_dir, link_to_file, dangling_link) = {
+        use std::os::unix::fs::symlink;
+        let link_to_dir = root.join("link_to_dir");
+        symlink(&dir, &link_to_dir).expect("symlink dir");
+        let link_to_file = root.join("link_to_file");
+        symlink(&file, &link_to_file).expect("symlink file");
+        let dangling_link = root.join("dangling_link");
+        symlink(root.join("does_not_exist"), &dangling_link)
+            .expect("dangling symlink");
+        (link_to_dir, link_to_file, dangling_link)
+    };
+
+    let (view, cx) = view_over(root, cx);
+    std::fs::remove_dir_all(&removed_dir).expect("remove dir");
+    std::fs::remove_file(&removed_file).expect("remove file");
+
+    let path_for = |kind: Kind| -> PathBuf {
+        match kind {
+            Kind::Dir => dir.clone(),
+            Kind::File => file.clone(),
+            #[cfg(target_os = "macos")]
+            Kind::AppBundle => app_bundle.clone(),
+            #[cfg(target_os = "macos")]
+            Kind::Package => rtfd_package.clone(),
+            #[cfg(unix)]
+            Kind::SymlinkToDir => link_to_dir.clone(),
+            #[cfg(unix)]
+            Kind::SymlinkToFile => link_to_file.clone(),
+            #[cfg(unix)]
+            Kind::DanglingSymlink => dangling_link.clone(),
+            Kind::RemovedDir => removed_dir.clone(),
+            Kind::RemovedFile => removed_file.clone(),
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::AppBundle,
+        Kind::Package,
+        Kind::SymlinkToDir,
+        Kind::SymlinkToFile,
+        Kind::DanglingSymlink,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::SymlinkToDir,
+        Kind::SymlinkToFile,
+        Kind::DanglingSymlink,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+    #[cfg(not(unix))]
+    let kinds = prop::sample::select(vec![
+        Kind::Dir,
+        Kind::File,
+        Kind::RemovedDir,
+        Kind::RemovedFile,
+    ]);
+
+    let cx = std::cell::RefCell::new(cx);
+    let mut runner = TestRunner::new(Config {
+        cases: 64,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(
+            &(kinds, any::<bool>(), any::<bool>()),
+            |(kind, remote, use_open)| {
+                let target = path_for(kind);
+                let mut cx = cx.borrow_mut();
+                let (crumbs_found, actions, notice) =
+                    update(&view, &mut cx, |app, cx| {
+                        // Resolve crumbs under the local native path style
+                        // before toggling `remote`: on Windows, a remote scan
+                        // switches `path_style()` to POSIX, which does not
+                        // split `\` separators in local temp paths.
+                        app.remote = None;
+                        let Some(crumbs) = app.crumbs_for_path(&target) else {
+                            return (false, Vec::new(), None);
+                        };
+                        app.remote = remote.then(|| "dev".into());
+                        app.recorded_file_manager = Some(Vec::new());
+                        app.clear_notice(cx);
+                        app.select(Some(crumbs), cx);
+                        if use_open {
+                            app.open_target(cx);
+                        } else {
+                            app.reveal_target(cx);
+                        }
+                        let actions = app
+                            .recorded_file_manager
+                            .as_mut()
+                            .map(std::mem::take)
+                            .unwrap_or_default();
+                        let notice = app.notice().map(|(text, _)| text);
+                        (true, actions, notice)
+                    });
+                prop_assert!(crumbs_found, "target missing from scanned tree");
+
+                if remote {
+                    prop_assert!(actions.is_empty());
+                    prop_assert!(notice.is_none());
+                    return Ok(());
+                }
+
+                // Filesystem oracle via symlink_metadata (never follows links)
+                // and explicit non-package classification on macOS.
+                if let Ok(meta) = std::fs::symlink_metadata(&target) {
+                    #[cfg(target_os = "macos")]
+                    let is_package =
+                        matches!(kind, Kind::AppBundle | Kind::Package);
+                    #[cfg(not(target_os = "macos"))]
+                    let is_package = false;
+                    let expected = if use_open && meta.is_dir() && !is_package {
+                        FileManagerAction::OpenDirectory(target)
+                    } else {
+                        FileManagerAction::Reveal(target)
+                    };
+                    prop_assert_eq!(actions, vec![expected]);
+                    prop_assert!(notice.is_none());
+                } else {
+                    prop_assert!(actions.is_empty());
+                    let missing_notice = notice
+                        .as_deref()
+                        .is_some_and(|text| text.contains("no longer on disk"));
+                    prop_assert!(missing_notice, "notice: {notice:?}");
+                }
+                Ok(())
+            },
+        )
+        .expect("file manager dispatch invariant");
+}
+
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn right_click_reveals_macos_app_bundle_instead_of_launching_it(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::FileManagerAction;
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+    let app_bundle = root.join("Sample.app");
+    let contents = app_bundle.join("Contents/MacOS");
+    std::fs::create_dir_all(&contents).expect("mkdir app");
+    std::fs::write(contents.join("Sample"), vec![b'x'; 200_000])
+        .expect("write bin");
+
+    let (view, cx) = view_over(root, cx);
+    update(&view, cx, |app, _| {
+        app.recorded_file_manager = Some(Vec::new());
+    });
+    draw(cx);
+
+    let (bundle_crumbs, bundle_point) = update(&view, cx, |app, _| {
+        let crumbs = app.crumbs_for_path(&app_bundle).expect("bundle crumbs");
+        let tile = app
+            .layout()
+            .expect("layout")
+            .iter()
+            .find(|tile| tile.crumbs() == crumbs.as_slice())
+            .expect("bundle tile");
+        let band = tile.header.expect("bundle header");
+        let screen = app.view.project(band);
+        let origin = app.treemap_origin.get();
+        let point = Point::new(
+            origin.x + px(screen.x + screen.w / 2.0),
+            origin.y + px(screen.y + screen.h / 2.0),
+        );
+        (crumbs, point)
+    });
+
+    cx.simulate_mouse_down(
+        bundle_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        bundle_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+
+    let (selected, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(bundle_crumbs));
+    assert_eq!(actions, vec![FileManagerAction::Reveal(app_bundle)]);
+}
+
+/// Regression + model test: right-clicking Tile B while `pointer_active` still
+/// holds a stale `hovered = Some(Tile A)` (for example, clicking an unfocused
+/// window or clicking after a layout shift without an intervening mouse move)
+/// must select, describe, and open/reveal Tile B, never stale Tile A.
+#[gpui_kit::test]
+fn right_click_acts_on_clicked_tile_despite_stale_hover(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::FileManagerAction;
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Step {
+        HoverDir,
+        HoverFile,
+        MouseLeave,
+        RightClickDir,
+        RightClickFile,
+        PressO,
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path();
+    let dir = root.join("folder");
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    std::fs::write(dir.join("inner.bin"), vec![b'a'; 200_000]).expect("write");
+    let file = root.join("standalone.bin");
+    std::fs::write(&file, vec![b'b'; 200_000]).expect("write");
+
+    let (view, cx) = view_over(root, cx);
+    update(&view, cx, |app, _| {
+        app.recorded_file_manager = Some(Vec::new());
+    });
+    draw(cx);
+
+    let (dir_crumbs, dir_point, file_crumbs, file_point) =
+        update(&view, cx, |app, _| {
+            let dir_crumbs = app.crumbs_for_path(&dir).expect("dir crumbs");
+            let file_crumbs = app.crumbs_for_path(&file).expect("file crumbs");
+            let origin = app.treemap_origin.get();
+            let dir_tile = app
+                .layout()
+                .expect("layout")
+                .iter()
+                .find(|tile| tile.crumbs() == dir_crumbs.as_slice())
+                .expect("dir tile");
+            let band = dir_tile.header.expect("dir header");
+            let screen = app.view.project(band);
+            let dir_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            let file_rect = app.tile_rect(&file_crumbs).expect("file rect");
+            let screen = app.view.project(file_rect);
+            let file_point = Point::new(
+                origin.x + px(screen.x + screen.w / 2.0),
+                origin.y + px(screen.y + screen.h / 2.0),
+            );
+            (dir_crumbs, dir_point, file_crumbs, file_point)
+        });
+
+    // Pinned counterexample: hover dir, then right-click file directly without
+    // an intervening mouse move. Must reveal file, not open stale hovered dir.
+    cx.simulate_mouse_move(dir_point, None, gpui_kit::Modifiers::none());
+    draw(cx);
+    cx.simulate_mouse_down(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    cx.simulate_mouse_up(
+        file_point,
+        gpui_kit::MouseButton::Right,
+        gpui_kit::Modifiers::none(),
+    );
+    draw(cx);
+    let (selected, panel, actions) = update(&view, cx, |app, _| {
+        (
+            app.selected.clone(),
+            app.panel_target(),
+            app.recorded_file_manager
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default(),
+        )
+    });
+    assert_eq!(selected, Some(file_crumbs.clone()));
+    assert_eq!(panel, Some(file_crumbs.clone()));
+    assert_eq!(actions, vec![FileManagerAction::Reveal(file.clone())]);
+
+    // Model-based sequence test over arbitrary hover/leave/right-click/`o`
+    // interleavings.
+    let step_strategy = prop::sample::select(vec![
+        Step::HoverDir,
+        Step::HoverFile,
+        Step::MouseLeave,
+        Step::RightClickDir,
+        Step::RightClickFile,
+        Step::PressO,
+    ]);
+    let cx = std::cell::RefCell::new(cx);
+    let mut runner = TestRunner::new(Config {
+        cases: 48,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&prop::collection::vec(step_strategy, 1..12), |steps| {
+            let mut cx = cx.borrow_mut();
+            // Reset baseline state for each sequence.
+            update(&view, &mut cx, |app, cx| {
+                app.forget_hover();
+                app.select(Some(dir_crumbs.clone()), cx);
+                app.recorded_file_manager = Some(Vec::new());
+            });
+            let mut model_selected = dir_crumbs.clone();
+            let mut model_hovered: Option<Vec<usize>> = None;
+            let mut model_pointer_active = false;
+
+            for step in steps {
+                let expected_action = match step {
+                    Step::HoverDir => {
+                        cx.simulate_mouse_move(
+                            dir_point,
+                            None,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        model_pointer_active = true;
+                        model_hovered = Some(dir_crumbs.clone());
+                        None
+                    }
+                    Step::HoverFile => {
+                        cx.simulate_mouse_move(
+                            file_point,
+                            None,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        model_pointer_active = true;
+                        model_hovered = Some(file_crumbs.clone());
+                        None
+                    }
+                    Step::MouseLeave => {
+                        update(&view, &mut cx, |app, cx| {
+                            app.on_mouse_leave(cx);
+                        });
+                        model_pointer_active = false;
+                        model_hovered = None;
+                        None
+                    }
+                    Step::RightClickDir => {
+                        cx.simulate_mouse_down(
+                            dir_point,
+                            gpui_kit::MouseButton::Right,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        cx.simulate_mouse_up(
+                            dir_point,
+                            gpui_kit::MouseButton::Right,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        model_selected.clone_from(&dir_crumbs);
+                        if model_pointer_active {
+                            model_hovered = Some(dir_crumbs.clone());
+                        }
+                        Some(FileManagerAction::OpenDirectory(dir.clone()))
+                    }
+                    Step::RightClickFile => {
+                        cx.simulate_mouse_down(
+                            file_point,
+                            gpui_kit::MouseButton::Right,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        cx.simulate_mouse_up(
+                            file_point,
+                            gpui_kit::MouseButton::Right,
+                            gpui_kit::Modifiers::none(),
+                        );
+                        model_selected.clone_from(&file_crumbs);
+                        if model_pointer_active {
+                            model_hovered = Some(file_crumbs.clone());
+                        }
+                        Some(FileManagerAction::Reveal(file.clone()))
+                    }
+                    Step::PressO => {
+                        let target = if model_pointer_active {
+                            model_hovered.as_ref().unwrap_or(&model_selected)
+                        } else {
+                            &model_selected
+                        };
+                        let path = if target == &dir_crumbs {
+                            dir.clone()
+                        } else {
+                            file.clone()
+                        };
+                        // `o` acts on the current `action_target` first; GPUI
+                        // then flips to keyboard modality on `KeyDown`,
+                        // suppressing hover on repaint and firing
+                        // `on_mouse_leave` if the pointer was hovering.
+                        press(&mut cx, "o");
+                        model_pointer_active = false;
+                        model_hovered = None;
+                        Some(FileManagerAction::Reveal(path))
+                    }
+                };
+                let (selected, panel, pointer_active, hovered, actions) =
+                    update(&view, &mut cx, |app, _| {
+                        (
+                            app.selected.clone(),
+                            app.panel_target(),
+                            app.pointer_active,
+                            app.hovered.clone(),
+                            app.recorded_file_manager
+                                .as_mut()
+                                .map(std::mem::take)
+                                .unwrap_or_default(),
+                        )
+                    });
+                let expected_panel = if model_pointer_active {
+                    model_hovered
+                        .clone()
+                        .unwrap_or_else(|| model_selected.clone())
+                } else {
+                    model_selected.clone()
+                };
+                prop_assert_eq!(selected, Some(model_selected.clone()));
+                prop_assert_eq!(
+                    panel,
+                    Some(expected_panel),
+                    "step={:?} pointer_active={} hovered={:?}",
+                    step,
+                    pointer_active,
+                    hovered,
+                );
+                prop_assert_eq!(
+                    actions,
+                    expected_action.into_iter().collect::<Vec<_>>()
+                );
+            }
+            Ok(())
+        })
+        .expect("right-click and hover model");
+}
+
+/// Scaling probe: file-manager dispatch (`open_target` / `reveal_target`) does
+/// strictly O(1) stat and package queries per invocation regardless of sibling
+/// fan-out (`n`, `2n`, `4n`) or directory chain depth (`d`, `2d`, `4d`), and
+/// `reveal_target` (`o`) never invokes the macOS package query at all.
+#[gpui_kit::test]
+fn file_manager_actions_scale_constantly_and_reveal_skips_package_probe(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::{FileManagerAction, file_manager_work};
+
+    cx.update(init);
+
+    // Wide trees at n, 2n, 4n siblings + deep chains at d, 2d, 4d.
+    for (siblings, depth) in [(8_usize, 4_usize), (16, 8), (32, 16)] {
+        let temp = removable_tempdir();
+        let root = temp.path();
+        for i in 0..siblings {
+            let dir = root.join(format!("sib_{i:02}"));
+            std::fs::create_dir_all(&dir).expect("mkdir sibling");
+            std::fs::write(dir.join("data.bin"), vec![b's'; 4096])
+                .expect("write");
+        }
+        let mut deep = root.to_path_buf();
+        for level in 0..depth {
+            deep = deep.join(format!("lvl_{level:02}"));
+        }
+        std::fs::create_dir_all(&deep).expect("mkdir deep");
+        let deep_file = deep.join("leaf.bin");
+        std::fs::write(&deep_file, vec![b'l'; 4096]).expect("write leaf");
+
+        let (view, cx) = view_over(root, cx);
+        let dir_crumbs = read(&view, cx, |app| {
+            app.crumbs_for_path(&deep).expect("deep dir crumbs")
+        });
+        let file_crumbs = read(&view, cx, |app| {
+            app.crumbs_for_path(&deep_file).expect("deep file crumbs")
+        });
+
+        let calls = 8_usize;
+        // 1. `reveal_target` (`o`) on a directory: 1 stat/call, 0 package
+        // queries/call (never needs package classification).
+        file_manager_work::reset();
+        let actions = update(&view, cx, |app, cx| {
+            app.recorded_file_manager = Some(Vec::new());
+            app.select(Some(dir_crumbs.clone()), cx);
+            for _ in 0..calls {
+                app.reveal_target(cx);
+            }
+            app.recorded_file_manager.take().unwrap_or_default()
+        });
+        assert_eq!(actions.len(), calls);
+        assert!(
+            actions
+                .iter()
+                .all(|a| *a == FileManagerAction::Reveal(deep.clone()))
+        );
+        assert_eq!(
+            file_manager_work::stats(),
+            calls,
+            "reveal_target stats at siblings={siblings}, depth={depth}"
+        );
+        assert_eq!(
+            file_manager_work::package_queries(),
+            0,
+            "reveal_target must not run macOS package queries"
+        );
+
+        // 2. `open_target` (right-click) on a file: 1 stat/call, 0 package
+        // queries/call.
+        file_manager_work::reset();
+        let actions = update(&view, cx, |app, cx| {
+            app.recorded_file_manager = Some(Vec::new());
+            app.select(Some(file_crumbs.clone()), cx);
+            for _ in 0..calls {
+                app.open_target(cx);
+            }
+            app.recorded_file_manager.take().unwrap_or_default()
+        });
+        assert_eq!(actions.len(), calls);
+        assert!(
+            actions
+                .iter()
+                .all(|a| *a == FileManagerAction::Reveal(deep_file.clone()))
+        );
+        assert_eq!(file_manager_work::stats(), calls);
+        assert_eq!(file_manager_work::package_queries(), 0);
+
+        // 3. `open_target` (right-click) on a directory: 1 stat/call and at
+        // most 1 package query/call (1 on macOS, 0 elsewhere), O(1) across
+        // tree size and depth.
+        file_manager_work::reset();
+        let actions = update(&view, cx, |app, cx| {
+            app.recorded_file_manager = Some(Vec::new());
+            app.select(Some(dir_crumbs.clone()), cx);
+            for _ in 0..calls {
+                app.open_target(cx);
+            }
+            app.recorded_file_manager.take().unwrap_or_default()
+        });
+        assert_eq!(actions.len(), calls);
+        assert!(
+            actions
+                .iter()
+                .all(|a| *a == FileManagerAction::OpenDirectory(deep.clone()))
+        );
+        assert_eq!(file_manager_work::stats(), calls);
+        let expected_pkg = if cfg!(target_os = "macos") { calls } else { 0 };
+        assert_eq!(file_manager_work::package_queries(), expected_pkg);
+
+        // 4. Remote scan: 0 stats, 0 package queries, 0 actions.
+        file_manager_work::reset();
+        let actions = update(&view, cx, |app, cx| {
+            app.remote = Some("dev".into());
+            app.recorded_file_manager = Some(Vec::new());
+            app.select(Some(dir_crumbs), cx);
+            for _ in 0..calls {
+                app.open_target(cx);
+                app.reveal_target(cx);
+            }
+            app.recorded_file_manager.take().unwrap_or_default()
+        });
+        assert!(actions.is_empty());
+        assert_eq!(file_manager_work::stats(), 0);
+        assert_eq!(file_manager_work::package_queries(), 0);
+    }
+}
+
+/// Edge-case macOS package oracle: empty `.app`, uppercase `.APP`, `.workflow`,
+/// `.bundle`, unreadable (`chmod 000`) `.app`, and symlinked `/tmp` vs
+/// `/private/tmp` ancestor spellings must all reveal in Finder rather than
+/// launch, while a plain folder nested inside a `.app` opens as a directory.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn macos_package_edge_cases_never_launch_on_right_click(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::FileManagerAction;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    cx.update(init);
+    // Create fixture under `/tmp` (symlink to `/private/tmp` on macOS) so we
+    // can check both spellings of the exact same `.app` bundle.
+    let temp = tempfile::tempdir_in("/tmp").expect("tmp fixture");
+    let raw_root = temp.path().to_path_buf();
+    let canonical_root =
+        std::fs::canonicalize(&raw_root).expect("canonical tmp");
+
+    let bare_app = raw_root.join("Bare.app");
+    std::fs::create_dir_all(&bare_app).expect("bare app");
+
+    let upper_app = raw_root.join("UPPER.APP");
+    std::fs::create_dir_all(&upper_app).expect("upper app");
+
+    let workflow = raw_root.join("Auto.workflow");
+    std::fs::create_dir_all(workflow.join("Contents")).expect("workflow");
+
+    let bundle = raw_root.join("Plugin.bundle");
+    std::fs::create_dir_all(bundle.join("Contents")).expect("bundle");
+
+    let full_app = raw_root.join("Full.app");
+    let nested_resources = full_app.join("Contents/Resources");
+    std::fs::create_dir_all(&nested_resources).expect("nested resources");
+    std::fs::write(nested_resources.join("data.bin"), vec![b'r'; 4096])
+        .expect("write resource");
+
+    let locked_app = raw_root.join("Locked.app");
+    std::fs::create_dir_all(&locked_app).expect("locked app");
+
+    // Check both the symlinked `/tmp/...` spelling and the canonical
+    // `/private/tmp/...` spelling.
+    for root in [&raw_root, &canonical_root] {
+        let (view, cx) = view_over(root, cx);
+        let locked = root.join("Locked.app");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o0))
+            .expect("chmod 000");
+
+        let cases = [
+            (root.join("Bare.app"), false),
+            (root.join("UPPER.APP"), false),
+            (root.join("Auto.workflow"), false),
+            (root.join("Plugin.bundle"), false),
+            (root.join("Full.app"), false),
+            (locked.clone(), false),
+            (root.join("Full.app/Contents/Resources"), true),
+        ];
+
+        for (target, expect_open) in cases {
+            let actions = update(&view, cx, |app, cx| {
+                app.recorded_file_manager = Some(Vec::new());
+                let crumbs =
+                    app.crumbs_for_path(&target).expect("target in tree");
+                app.select(Some(crumbs), cx);
+                app.open_target(cx);
+                app.recorded_file_manager.take().unwrap_or_default()
+            });
+            let expected = if expect_open {
+                FileManagerAction::OpenDirectory(target.clone())
+            } else {
+                FileManagerAction::Reveal(target.clone())
+            };
+            assert_eq!(
+                actions,
+                vec![expected],
+                "root={} target={}",
+                root.display(),
+                target.display()
+            );
+        }
+
+        // Restore permissions so tempdir cleanup succeeds cleanly.
+        std::fs::set_permissions(
+            &locked,
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .expect("restore perms");
+    }
+}
+
+/// Stateful model test for `worth_head` across scan lifecycles: starting a
+/// scan, cancelling, failing, widening (keeping an existing tree while
+/// indexing), completing with or without suggestions, and awaiting a root.
+#[gpui_kit::test]
+fn worth_head_state_machine_matches_scan_model(cx: &mut TestAppContext) {
+    use proptest::prelude::*;
+    use proptest::test_runner::{Config, TestRunner};
+
+    #[derive(Clone, Copy, Debug)]
+    enum Op {
+        StartScan,
+        CancelScan,
+        FailScan,
+        WidenStart,
+        CompleteNoInsights,
+        CompleteWithInsights,
+        AwaitRoot,
+    }
+
+    cx.update(init);
+    let temp = fixture();
+    let root = temp.path().to_path_buf();
+    let (view, cx) = view_over(&root, cx);
+    let saved_tree = read(&view, cx, |app| app.tree.clone()).expect("tree");
+    let cache_crumbs = read(&view, cx, |app| {
+        app.crumbs_for_path(&root.join(".cache")).expect(".cache")
+    });
+    let saved_insights = vec![disktree_core::insights::Candidate {
+        crumbs: cache_crumbs,
+        bytes: 128 * 1024 * 1024,
+        private: 128 * 1024 * 1024,
+        finding: disktree_core::insights::Finding::StaleExperiments {
+            count: 1,
+        },
+    }];
+
+    let op_strategy = prop::sample::select(vec![
+        Op::StartScan,
+        Op::CancelScan,
+        Op::FailScan,
+        Op::WidenStart,
+        Op::CompleteNoInsights,
+        Op::CompleteWithInsights,
+        Op::AwaitRoot,
+    ]);
+
+    let cx = std::cell::RefCell::new(cx);
+    let mut runner = TestRunner::new(Config {
+        cases: 40,
+        failure_persistence: None,
+        ..Config::default()
+    });
+    runner
+        .run(&prop::collection::vec(op_strategy, 1..10), |ops| {
+            let mut cx = cx.borrow_mut();
+            let mut has_tree = true;
+            let mut is_indexing = false;
+            let mut has_insights = true;
+            let mut awaiting_root = false;
+
+            update(&view, &mut cx, |app, _| {
+                if let Some(scan) = app.scan.take() {
+                    scan.cancel();
+                }
+                app.remote_scan = None;
+                app.tree = Some(saved_tree.clone());
+                app.insights.clone_from(&saved_insights);
+                app.scan_error = None;
+                app.progress.cancelled = false;
+                app.awaiting_root = false;
+            });
+
+            for op in ops {
+                update(&view, &mut cx, |app, cx| match op {
+                    Op::StartScan => {
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.tree = None;
+                        app.insights.clear();
+                        app.scan_error = None;
+                        app.progress.cancelled = false;
+                        app.awaiting_root = false;
+                        app.scan =
+                            Some(disktree_core::scan::ScanHandle::spawn(
+                                root.clone(),
+                                options(),
+                            ));
+                        has_tree = false;
+                        is_indexing = true;
+                        has_insights = false;
+                        awaiting_root = false;
+                    }
+                    Op::CancelScan => {
+                        app.cancel_scan(cx);
+                        is_indexing = false;
+                    }
+                    Op::FailScan => {
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.remote_scan = None;
+                        app.scan_error = Some("simulated scan error".into());
+                        is_indexing = false;
+                    }
+                    Op::WidenStart => {
+                        // Widening keeps an existing tree on screen while a
+                        // new scan runs in the background.
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.scan_error = None;
+                        app.progress.cancelled = false;
+                        app.awaiting_root = false;
+                        app.scan =
+                            Some(disktree_core::scan::ScanHandle::spawn(
+                                root.clone(),
+                                options(),
+                            ));
+                        is_indexing = true;
+                        awaiting_root = false;
+                    }
+                    Op::CompleteNoInsights => {
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.scan_error = None;
+                        app.progress.cancelled = false;
+                        app.awaiting_root = false;
+                        app.tree = Some(saved_tree.clone());
+                        app.insights.clear();
+                        has_tree = true;
+                        is_indexing = false;
+                        has_insights = false;
+                        awaiting_root = false;
+                    }
+                    Op::CompleteWithInsights => {
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.scan_error = None;
+                        app.progress.cancelled = false;
+                        app.awaiting_root = false;
+                        app.tree = Some(saved_tree.clone());
+                        app.insights.clone_from(&saved_insights);
+                        has_tree = true;
+                        is_indexing = false;
+                        has_insights = true;
+                        awaiting_root = false;
+                    }
+                    Op::AwaitRoot => {
+                        if let Some(scan) = app.scan.take() {
+                            scan.cancel();
+                        }
+                        app.tree = None;
+                        app.insights.clear();
+                        app.scan_error = None;
+                        app.progress.cancelled = false;
+                        app.awaiting_root = true;
+                        has_tree = false;
+                        is_indexing = false;
+                        has_insights = false;
+                        awaiting_root = true;
+                    }
+                });
+                draw(&mut cx);
+
+                let none = cx.debug_bounds("insights-none").is_some();
+                let waiting = cx.debug_bounds("insights-waiting").is_some();
+                let unscanned = cx.debug_bounds("insights-unscanned").is_some();
+
+                if awaiting_root {
+                    // The idle source-chooser screen has no side panel yet.
+                    prop_assert!(cx.debug_bounds("choose-root-idle").is_some());
+                    prop_assert!(!none && !waiting && !unscanned);
+                } else if has_insights {
+                    prop_assert!(!none && !waiting && !unscanned);
+                } else if has_tree {
+                    prop_assert!(none && !waiting && !unscanned);
+                } else if is_indexing {
+                    prop_assert!(!none && waiting && !unscanned);
+                } else {
+                    prop_assert!(!none && !waiting && unscanned);
+                }
+            }
+
+            // Ensure no background scan handle outlives the test iteration.
+            update(&view, &mut cx, |app, _| {
+                if let Some(scan) = app.scan.take() {
+                    scan.cancel();
+                }
+            });
+            Ok(())
+        })
+        .expect("worth_head state machine model");
 }
 
 #[gpui_kit::test]
