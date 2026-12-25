@@ -16,8 +16,9 @@ use disktree_core::filter::{Keep, Matches, filter_with, find_ignoring_case};
 use disktree_core::insights::{Candidate, Weighing, worth_a_look};
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{
-    Plan, RemovalEvent, RemovalHandle, RemovalMode, Target, TrashBackend,
-    detect_trash_backend, plan, plan_for_review,
+    Plan, ReadOnlyDecision, ReadOnlyPolicy, RemovalEvent, RemovalHandle,
+    RemovalMode, Target, TrashBackend, detect_trash_backend, plan,
+    plan_for_review,
 };
 use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
@@ -476,6 +477,17 @@ struct KindCache {
     >,
 }
 
+/// A paused permanent removal asking whether to restore owner write
+/// permission on owned read-only directories inside the selected target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyPrompt {
+    /// The marked target being removed.
+    pub target: PathBuf,
+    /// The first read-only directory encountered inside `target` (or `target`
+    /// itself).
+    pub path: PathBuf,
+}
+
 /// Everything the app knows and everything it can do.
 pub struct Disktree {
     /// The directory the tree was scanned from.
@@ -681,6 +693,9 @@ pub struct Disktree {
     /// to follow interface zoom like the rest of the interface.
     pub rem: f32,
     pub run: Option<RemovalHandle>,
+    /// Permanent removal paused at an owned read-only directory, waiting for
+    /// the person to choose Stop (default) or Remove read-only directories.
+    pub read_only_prompt: Option<ReadOnlyPrompt>,
     /// Stop was asked for: the removal ends after the current item.
     pub stop_requested: bool,
     pub run_epoch: u64,
@@ -1183,6 +1198,7 @@ impl Disktree {
             content_edges: gpui_kit::Edges::default(),
             rem: crate::ui::BASE_REM,
             run: None,
+            read_only_prompt: None,
             stop_requested: false,
             run_epoch: 0,
             run_list: crate::run_list::RunList::default(),
@@ -3824,6 +3840,9 @@ impl Disktree {
             return;
         };
         run.cancel();
+        if self.read_only_prompt.take().is_some() {
+            self.focus_request = Some(FocusTarget::Root);
+        }
         self.stop_requested = true;
         self.say(
             if self.removal_mode == RemovalMode::OwnerCleanup {
@@ -3834,6 +3853,25 @@ impl Disktree {
             Status::Warning,
             cx,
         );
+        cx.notify();
+    }
+
+    /// Answer the read-only directory prompt during permanent removal.
+    pub fn respond_read_only(
+        &mut self,
+        decision: ReadOnlyDecision,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.read_only_prompt.take().is_none() {
+            return;
+        }
+        if decision == ReadOnlyDecision::Stop {
+            self.stop_requested = true;
+        }
+        if let Some(run) = &self.run {
+            run.respond_read_only(decision);
+        }
+        self.focus_request = Some(FocusTarget::Root);
         cx.notify();
     }
 
@@ -4916,18 +4954,30 @@ impl Disktree {
                     .collect()
             });
         self.stop_requested = false;
+        self.read_only_prompt = None;
         // A confirmation is for this removal only: the next one past the
         // limit asks again, even for the same share and mode.
         self.over_phrase = None;
         self.over_ticked = None;
         self.screen = Screen::Running;
-        self.run = Some(if let Some(approved) = cleanup {
-            disktree_core::removal::spawn_cleanup(approved, limit)
+        // Only an interactive person-initiated removal may ask to restore
+        // permissions on owned read-only directories; an MCP agent removal
+        // stops at the first read-only directory without escalating.
+        let read_only = if by == Remover::Person {
+            ReadOnlyPolicy::Ask
         } else {
-            disktree_core::removal::spawn_limited(
+            ReadOnlyPolicy::Stop
+        };
+        self.run = Some(if let Some(approved) = cleanup {
+            disktree_core::removal::spawn_cleanup_with_policy(
+                approved, limit, read_only,
+            )
+        } else {
+            disktree_core::removal::spawn_limited_with_policy(
                 plan,
                 self.removal_mode,
                 limit,
+                read_only,
             )
         });
         Self::poll_removal(epoch, cx);
@@ -4984,7 +5034,23 @@ impl Disktree {
                 RemovalEvent::Progress { entries } => {
                     self.run_list.note_progress(entries);
                 }
+                // Stop was pressed as the worker reached it: that answers
+                // the question, and the worker already has the answer.
+                RemovalEvent::ReadOnlyDir { .. } if self.stop_requested => {}
+                RemovalEvent::ReadOnlyDir { target, path } => {
+                    // It opens by itself, over whatever is open. Those
+                    // share its focus handle, so they close first.
+                    self.show_help = false;
+                    self.app_menu_open = false;
+                    self.confirm_scroll.set_offset(gpui_kit::Point::default());
+                    self.read_only_prompt =
+                        Some(ReadOnlyPrompt { target, path });
+                    self.focus_request = Some(FocusTarget::Dialog);
+                }
                 RemovalEvent::Item { path, outcome, .. } => {
+                    if self.read_only_prompt.take().is_some() {
+                        self.focus_request = Some(FocusTarget::Root);
+                    }
                     if self.run_list.settle(&path, &outcome).is_some() {
                         self.scroll_to_focus();
                     }
@@ -5024,6 +5090,7 @@ impl Disktree {
         }
         if finished {
             self.run = None;
+            self.read_only_prompt = None;
             let removed = self.record_cohort();
             self.record_removal();
             self.marks.clear();
@@ -5250,6 +5317,7 @@ impl Disktree {
                             .min(target.bytes)
                     }),
                     entries: node.map(|node| node.files + u64::from(node.dirs)),
+                    partial: 0,
                     status: crate::run_list::Status::Waiting,
                 }
             })
@@ -5647,7 +5715,10 @@ impl Disktree {
     }
 
     pub const fn has_modal(&self) -> bool {
-        self.confirm_open || self.volumes_open || self.show_help
+        self.confirm_open
+            || self.volumes_open
+            || self.show_help
+            || self.read_only_prompt.is_some()
     }
 
     /// The popover Tab and Shift-Tab keep focus inside, if any.
@@ -5959,7 +6030,7 @@ impl Disktree {
 
         // The alert dialog owns Enter and Escape while it is open; a key that
         // bubbles up to here must not also act on the screen behind it.
-        if self.confirm_open {
+        if self.confirm_open || self.read_only_prompt.is_some() {
             return;
         }
 

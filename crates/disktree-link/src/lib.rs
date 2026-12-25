@@ -788,6 +788,23 @@ pub struct Removal {
     /// Unix seconds when it finished.
     pub at: i64,
     pub cleanup: Vec<disktree_core::cleanup::Report>,
+    /// Why items failed, the first [`MAX_REMOVAL_FAILURES`] of them;
+    /// `failed` counts them all.
+    #[serde(default)]
+    pub failures: Vec<RemovalFailure>,
+}
+
+/// How many failures [`Removal`] explains, so a long run's report stays
+/// short.
+pub const MAX_REMOVAL_FAILURES: usize = 8;
+
+/// One listed item a removal could not finish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemovalFailure {
+    pub path: PathBuf,
+    pub reason: String,
+    /// Files and folders already deleted from it before it stopped.
+    pub partial: u64,
 }
 
 /// A marked selection that takes a disk past the agent limit. No agent can

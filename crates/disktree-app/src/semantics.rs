@@ -72,6 +72,9 @@ impl crate::state::Disktree {
             Screen::Running if !self.run_checked => {
                 "Checking selection; nothing removed yet"
             }
+            Screen::Running if self.read_only_prompt.is_some() => {
+                "Removal paused at read-only directory"
+            }
             Screen::Running => "Removal running",
             Screen::Done => "Removal finished",
         };
