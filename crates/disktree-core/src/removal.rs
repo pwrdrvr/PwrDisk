@@ -1499,6 +1499,32 @@ fn home_trash_dir() -> Option<PathBuf> {
     Some(data.join("Trash"))
 }
 
+/// How permanent removal handles user-owned read-only directories inside a
+/// marked target (such as Go module caches with mode `0555`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadOnlyPolicy {
+    /// Stop at the first read-only directory without changing permissions.
+    #[default]
+    Stop,
+    /// Pause, emit [`RemovalEvent::ReadOnlyDir`], and wait for
+    /// [`RemovalHandle::respond_read_only`].
+    Ask,
+    /// Restore owner permissions on owned read-only directories inside the
+    /// marked target so permanent removal can delete them.
+    Remove,
+}
+
+/// The person's answer to [`RemovalEvent::ReadOnlyDir`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReadOnlyDecision {
+    /// Leave read-only directories in place and stop the removal run.
+    #[default]
+    Stop,
+    /// Restore owner permissions on owned read-only directories inside the
+    /// selected targets for this run and continue removing them.
+    Remove,
+}
+
 /// What a running removal reports.
 #[derive(Clone, Debug)]
 pub enum RemovalEvent {
@@ -1512,6 +1538,13 @@ pub enum RemovalEvent {
     /// never after that target's `Item`.
     Progress {
         entries: u64,
+    },
+    /// Permanent removal encountered an owned read-only directory inside
+    /// `target`, starting at `path`, and is paused waiting for
+    /// [`RemovalHandle::respond_read_only`].
+    ReadOnlyDir {
+        target: PathBuf,
+        path: PathBuf,
     },
     Item {
         path: PathBuf,
@@ -1591,6 +1624,7 @@ impl<'s> Progress<'s> {
 pub struct RemovalHandle {
     events: Receiver<RemovalEvent>,
     cancel: Arc<AtomicBool>,
+    decisions: mpsc::Sender<ReadOnlyDecision>,
 }
 
 impl RemovalHandle {
@@ -1601,9 +1635,16 @@ impl RemovalHandle {
         self.events.try_recv().ok()
     }
 
-    /// Stop before the next target starts.
+    /// Answer a [`RemovalEvent::ReadOnlyDir`] prompt.
+    pub fn respond_read_only(&self, decision: ReadOnlyDecision) {
+        let _ = self.decisions.send(decision);
+    }
+
+    /// Stop before the next target starts (or immediately if paused at a
+    /// read-only directory prompt).
     pub fn cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
+        let _ = self.decisions.send(ReadOnlyDecision::Stop);
     }
 }
 
@@ -1615,20 +1656,41 @@ pub fn spawn_limited(
     mode: RemovalMode,
     limit: crate::removal_limit::Ceilings,
 ) -> RemovalHandle {
-    spawn_checked(plan, mode, Some(limit))
+    spawn_checked(plan, mode, Some(limit), ReadOnlyPolicy::Stop)
+}
+
+/// Like [`spawn_limited`], with an explicit policy for owned read-only
+/// directories encountered during permanent removal.
+pub fn spawn_limited_with_policy(
+    plan: Plan,
+    mode: RemovalMode,
+    limit: crate::removal_limit::Ceilings,
+    read_only: ReadOnlyPolicy,
+) -> RemovalHandle {
+    spawn_checked(plan, mode, Some(limit), read_only)
 }
 
 /// Start removing the plan's targets on a worker thread.
 pub fn spawn(plan: Plan, mode: RemovalMode) -> RemovalHandle {
-    spawn_checked(plan, mode, None)
+    spawn_checked(plan, mode, None, ReadOnlyPolicy::Stop)
+}
+
+/// Like [`spawn`], with an explicit policy for owned read-only directories.
+pub fn spawn_with_policy(
+    plan: Plan,
+    mode: RemovalMode,
+    read_only: ReadOnlyPolicy,
+) -> RemovalHandle {
+    spawn_checked(plan, mode, None, read_only)
 }
 
 fn spawn_checked(
     plan: Plan,
     mode: RemovalMode,
     limit: Option<crate::removal_limit::Ceilings>,
+    read_only: ReadOnlyPolicy,
 ) -> RemovalHandle {
-    start(plan, mode, limit, None, |work| {
+    start(plan, mode, limit, None, read_only, |work| {
         thread::Builder::new()
             .name("disktree-remove".into())
             .spawn(work)
@@ -1642,11 +1704,22 @@ pub fn spawn_cleanup(
     approved: crate::cleanup::Approved,
     limit: crate::removal_limit::Ceilings,
 ) -> RemovalHandle {
+    spawn_cleanup_with_policy(approved, limit, ReadOnlyPolicy::Stop)
+}
+
+/// Like [`spawn_cleanup`], with an explicit policy for owned read-only
+/// directories encountered during permanent file-deletion steps.
+pub fn spawn_cleanup_with_policy(
+    approved: crate::cleanup::Approved,
+    limit: crate::removal_limit::Ceilings,
+    read_only: ReadOnlyPolicy,
+) -> RemovalHandle {
     start(
         approved.plan.clone(),
         RemovalMode::OwnerCleanup,
         Some(limit),
         Some(approved),
+        read_only,
         |work| {
             thread::Builder::new()
                 .name("disktree-cleanup".into())
@@ -1691,9 +1764,11 @@ fn start(
     mode: RemovalMode,
     limit: Option<crate::removal_limit::Ceilings>,
     cleanup: Option<crate::cleanup::Approved>,
+    read_only: ReadOnlyPolicy,
     spawn: impl FnOnce(Work) -> io::Result<()>,
 ) -> RemovalHandle {
     let (sender, events) = mpsc::channel();
+    let (decisions, decision_rx) = mpsc::channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let worker_cancel = Arc::clone(&cancel);
     let backend = backend_for(mode, cleanup.as_ref());
@@ -1775,6 +1850,8 @@ fn start(
                     .as_ref()
                     .map(|approved| (approved, refusals.as_slice())),
                 &missing,
+                read_only,
+                &decision_rx,
                 &worker_cancel,
                 &sender,
             );
@@ -1790,7 +1867,11 @@ fn start(
         );
     }
 
-    RemovalHandle { events, cancel }
+    RemovalHandle {
+        events,
+        cancel,
+        decisions,
+    }
 }
 
 /// Measure the same surviving selection that will be dispatched. Once
@@ -1875,6 +1956,10 @@ fn fail_all(
     });
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "worker dispatch carries plan, policy, channels and cancel state"
+)]
 fn run(
     plan: &Plan,
     mode: RemovalMode,
@@ -1884,6 +1969,8 @@ fn run(
         &[Option<crate::cleanup::Issue>],
     )>,
     missing: &BTreeSet<usize>,
+    read_only_policy: ReadOnlyPolicy,
+    decision_rx: &Receiver<ReadOnlyDecision>,
     cancel: &AtomicBool,
     sender: &mpsc::Sender<RemovalEvent>,
 ) {
@@ -1894,6 +1981,7 @@ fn run(
     let mut removed = 0_u64;
     let mut bytes = 0_u64;
     let mut failed = 0_usize;
+    let mut allow_read_only = read_only_policy == ReadOnlyPolicy::Remove;
     // The plan was judged against a mount table up to `MOUNTS_FRESH` old,
     // or, right after start, not read yet. Judged again against a fresh
     // read, here on the worker, before anything is touched.
@@ -1928,19 +2016,22 @@ fn run(
         }
         // The /run/media exception must still hold when removal starts;
         // a disk may have been unmounted since the review was displayed.
-        let reason = judge(
-            &target.path,
-            &plan.root,
-            real_root.as_deref(),
-            home.as_ref(),
-            &mounts,
-        )
-        .or_else(|| mounted(&target.path, &mounts.points))
-        .or_else(|| {
-            plan.approval_scope
-                .as_ref()
-                .and_then(|scope| scope.check_target(index, target).err())
-        });
+        let check_guards = |mounts: &MountTable| {
+            judge(
+                &target.path,
+                &plan.root,
+                real_root.as_deref(),
+                home.as_ref(),
+                mounts,
+            )
+            .or_else(|| mounted(&target.path, &mounts.points))
+            .or_else(|| {
+                plan.approval_scope
+                    .as_ref()
+                    .and_then(|scope| scope.check_target(index, target).err())
+            })
+        };
+        let reason = check_guards(&mounts);
         // Sample the scope's own volume, including when it differs from
         // the scan's meter. Its parent remains after a cache root is cleared.
         let sample = || {
@@ -1952,16 +2043,64 @@ fn run(
         };
         let before = (mode == RemovalMode::OwnerCleanup).then(sample).flatten();
         let progress = Progress::new(sender, PROGRESS_EVERY);
+        let remove_permanent = |allow: &mut bool| -> io::Result<()> {
+            let attempt = remove_permanently_counting(
+                &target.path,
+                &plan.root,
+                &pool,
+                *allow,
+                &|count| progress.batch(count),
+            );
+            match attempt {
+                Ok(()) => Ok(()),
+                Err(RemoveError::Io(error)) => Err(error),
+                Err(RemoveError::ReadOnlyDir(ro_path)) => {
+                    if read_only_policy == ReadOnlyPolicy::Ask
+                        && !cancel.load(Ordering::Relaxed)
+                    {
+                        let _ = sender.send(RemovalEvent::ReadOnlyDir {
+                            target: target.path.clone(),
+                            path: ro_path.clone(),
+                        });
+                        let decision = decision_rx
+                            .recv()
+                            .unwrap_or(ReadOnlyDecision::Stop);
+                        if decision == ReadOnlyDecision::Remove
+                            && !cancel.load(Ordering::Relaxed)
+                        {
+                            // Re-check guards against a fresh mount read:
+                            // the prompt may have stayed open while mounts
+                            // or links changed.
+                            let fresh_mounts = read_mount_table();
+                            if let Some(reason) = check_guards(&fresh_mounts) {
+                                return Err(io::Error::other(reason));
+                            }
+                            *allow = true;
+                            return remove_permanently_counting(
+                                &target.path,
+                                &plan.root,
+                                &pool,
+                                true,
+                                &|count| progress.batch(count),
+                            )
+                            .map_err(|error| error.into_io(&target.path));
+                        }
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        read_only_stopped_message(&target.path, &ro_path),
+                    ))
+                }
+            }
+        };
         let outcome = if let Some(reason) = reason {
             Err(io::Error::other(reason))
         } else {
             match mode {
-                RemovalMode::Permanent => remove_permanently_counting(
-                    &target.path,
-                    &plan.root,
-                    &pool,
-                    &|count| progress.batch(count),
-                ),
+                RemovalMode::Permanent => {
+                    remove_permanent(&mut allow_read_only)
+                }
                 RemovalMode::Trash => move_to_trash(&target.path, backend),
                 RemovalMode::OwnerCleanup => Ok(()),
             }
@@ -1986,12 +2125,7 @@ fn run(
                             Action::Trash => {
                                 move_to_trash(&target.path, backend)
                             }
-                            _ => remove_permanently_counting(
-                                &target.path,
-                                &plan.root,
-                                &pool,
-                                &|count| progress.batch(count),
-                            ),
+                            _ => remove_permanent(&mut allow_read_only),
                         }
                         .map_err(|error| {
                             Issue::new(
@@ -2047,6 +2181,52 @@ fn run(
     });
 }
 
+/// Explain where permanent removal stopped on a user-owned read-only directory.
+fn read_only_stopped_message(target: &Path, ro_path: &Path) -> String {
+    if ro_path == target {
+        return "stopped at read-only directory (owner write permission is off)"
+            .into();
+    }
+    match ro_path.strip_prefix(target) {
+        Ok(rel) if !rel.as_os_str().is_empty() => {
+            format!("stopped at read-only directory {}", rel.display())
+        }
+        _ => format!("stopped at read-only directory {}", ro_path.display()),
+    }
+}
+
+/// Internal error from permanent removal: either an owned read-only directory
+/// that the user can opt to make writable, or a plain I/O error.
+enum RemoveError {
+    ReadOnlyDir(PathBuf),
+    Io(io::Error),
+}
+
+impl RemoveError {
+    fn into_io(self, target: &Path) -> io::Error {
+        match self {
+            Self::ReadOnlyDir(path) => io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                read_only_stopped_message(target, &path),
+            ),
+            Self::Io(error) => error,
+        }
+    }
+}
+
+impl From<io::Error> for RemoveError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+#[cfg(unix)]
+impl From<rustix::io::Errno> for RemoveError {
+    fn from(error: rustix::io::Errno) -> Self {
+        Self::Io(error.into())
+    }
+}
+
 /// Why `path` would reach into another filesystem, if it would: the
 /// mount-point rules of [`refuse`], asked again at removal time.
 fn mounted(path: &Path, mounts: &[PathBuf]) -> Option<String> {
@@ -2078,12 +2258,27 @@ fn mounted(path: &Path, mounts: &[PathBuf]) -> Option<String> {
 /// see [`open_parent`].
 #[cfg(unix)]
 pub fn remove_permanently(path: &Path, root: &Path) -> io::Result<()> {
+    remove_permanently_with_policy(path, root, ReadOnlyPolicy::Stop)
+}
+
+/// [`remove_permanently`], with an explicit [`ReadOnlyPolicy`].
+///
+/// [`ReadOnlyPolicy::Ask`] has no interactive channel here and behaves as
+/// [`ReadOnlyPolicy::Stop`].
+#[cfg(unix)]
+pub fn remove_permanently_with_policy(
+    path: &Path,
+    root: &Path,
+    policy: ReadOnlyPolicy,
+) -> io::Result<()> {
     remove_permanently_counting(
         path,
         root,
         &SweepPool::new(DEFAULT_SWEEP_THREADS),
+        policy == ReadOnlyPolicy::Remove,
         &|_| {},
     )
+    .map_err(|error| error.into_io(path))
 }
 
 /// [`remove_permanently`], calling `removed` with how many more entries,
@@ -2094,26 +2289,82 @@ pub fn remove_permanently(path: &Path, root: &Path) -> io::Result<()> {
 /// opened and checked exactly as the one-thread walk did. The first error
 /// stops every thread before its next entry, as it stopped that walk.
 #[cfg(unix)]
-pub(crate) fn remove_permanently_counting(
+fn remove_permanently_counting(
     path: &Path,
     root: &Path,
     pool: &SweepPool,
+    allow_read_only: bool,
     removed: &(dyn Fn(u64) + Sync),
-) -> io::Result<()> {
-    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
+) -> Result<(), RemoveError> {
+    use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
+    use rustix::io::Errno;
 
     let (parent, name) = open_parent(path, root)?;
     let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let euid = rustix::process::geteuid();
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
-        unlinkat(&parent, name, AtFlags::empty())?;
+        unlinkat(&parent, name, AtFlags::empty()).map_err(|error| {
+            describe_permission_error(
+                path,
+                path,
+                Some(&parent),
+                Some(&stat),
+                true,
+                error,
+            )
+        })?;
         removed(1);
         return Ok(());
     }
-    let dir = open_dir(&parent, name)?;
-    let sweep = Sweep::new(Volume::of(&dir)?, pool.budget, removed);
-    sweep.run(pool, || remove_contents(&dir, &sweep, path, false))?;
+    let dir = match open_dir(&parent, name) {
+        Ok(dir) => dir,
+        Err(Errno::ACCESS)
+            if !euid.is_root()
+                && is_owned_restricted_dir(&stat, euid)
+                && !is_immutable(&stat)
+                && fstat(&parent).is_ok_and(|p| p.st_dev == stat.st_dev) =>
+        {
+            if !allow_read_only {
+                return Err(RemoveError::ReadOnlyDir(path.to_path_buf()));
+            }
+            make_dir_accessible(&parent, name, &stat, None)?;
+            open_dir(&parent, name)?
+        }
+        Err(error) => {
+            return Err(describe_permission_error(
+                path,
+                path,
+                Some(&parent),
+                Some(&stat),
+                true,
+                error,
+            )
+            .into());
+        }
+    };
+    let top = Volume::of(&dir)?;
+    let top_stat = top.device;
+    let sweep = Sweep::new(
+        top,
+        pool.budget,
+        allow_read_only,
+        path.to_path_buf(),
+        removed,
+    );
+    sweep.run(pool, || {
+        remove_contents(&dir, &top_stat, &sweep, path, false)
+    })?;
     drop(dir);
-    unlinkat(&parent, name, AtFlags::REMOVEDIR)?;
+    unlinkat(&parent, name, AtFlags::REMOVEDIR).map_err(|error| {
+        describe_permission_error(
+            path,
+            path,
+            Some(&parent),
+            Some(&top_stat),
+            true,
+            error,
+        )
+    })?;
     removed(1);
     Ok(())
 }
@@ -2162,10 +2413,10 @@ impl SweepPool {
     }
 
     #[cfg(unix)]
-    fn install(
+    fn install<E: Send>(
         &self,
-        walk: impl FnOnce() -> io::Result<()> + Send,
-    ) -> io::Result<()> {
+        walk: impl FnOnce() -> Result<(), E> + Send,
+    ) -> Result<(), E> {
         // Eight MiB, as a main thread has: each level of the tree nests
         // the walk's frames and the pool's on the same stack.
         const STACK: usize = 8 << 20;
@@ -2215,8 +2466,14 @@ const SWEEP_REPORT_EVERY: u64 = 256;
 #[cfg(unix)]
 struct Sweep<'a> {
     top: Volume,
+    /// The marked target root, for formatting relative failure paths.
+    target: PathBuf,
+    /// Whether the user allowed restoring owner permissions on owned
+    /// read-only directories inside `target`.
+    allow_read_only: bool,
+    euid: rustix::process::Uid,
     /// The first error any thread met: what the removal reports.
-    error: std::sync::Mutex<Option<io::Error>>,
+    error: std::sync::Mutex<Option<RemoveError>>,
     /// Set with `error`: no thread starts another entry after it.
     stopped: AtomicBool,
     removed: &'a (dyn Fn(u64) + Sync),
@@ -2250,12 +2507,17 @@ impl<'a> Sweep<'a> {
     fn new(
         top: Volume,
         budget: usize,
+        allow_read_only: bool,
+        target: PathBuf,
         removed: &'a (dyn Fn(u64) + Sync),
     ) -> Self {
         Self {
             budget,
             lane: std::sync::Mutex::new(()),
             top,
+            target,
+            allow_read_only,
+            euid: rustix::process::geteuid(),
             error: std::sync::Mutex::new(None),
             stopped: AtomicBool::new(false),
             removed,
@@ -2288,8 +2550,8 @@ impl<'a> Sweep<'a> {
     fn run(
         &self,
         pool: &SweepPool,
-        walk: impl FnOnce() -> io::Result<()> + Send,
-    ) -> io::Result<()> {
+        walk: impl FnOnce() -> Result<(), RemoveError> + Send,
+    ) -> Result<(), RemoveError> {
         let result = pool.install(walk);
         let first = self
             .error
@@ -2301,7 +2563,7 @@ impl<'a> Sweep<'a> {
 
     /// Keep `error` if it is the first, and stop the other threads. What
     /// comes back only unwinds the walk: [`Self::run`] reports the first.
-    fn fail(&self, error: io::Error) -> io::Error {
+    fn fail(&self, error: RemoveError) -> RemoveError {
         self.error
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2310,8 +2572,8 @@ impl<'a> Sweep<'a> {
         Self::stop()
     }
 
-    fn stop() -> io::Error {
-        io::Error::other("stopped after another entry failed")
+    fn stop() -> RemoveError {
+        RemoveError::Io(io::Error::other("stopped after another entry failed"))
     }
 
     fn stopped(&self) -> bool {
@@ -2411,11 +2673,21 @@ fn open_step<P: rustix::path::Arg>(
 
 /// No count here: the standard library removes the tree in one call.
 #[cfg(not(unix))]
-pub(crate) fn remove_permanently_counting(
+fn remove_permanently_counting(
     path: &Path,
     root: &Path,
     _pool: &SweepPool,
+    _allow_read_only: bool,
     _removed: &(dyn Fn(u64) + Sync),
+) -> Result<(), RemoveError> {
+    remove_permanently(path, root).map_err(RemoveError::Io)
+}
+
+#[cfg(not(unix))]
+pub fn remove_permanently_with_policy(
+    path: &Path,
+    root: &Path,
+    _policy: ReadOnlyPolicy,
 ) -> io::Result<()> {
     remove_permanently(path, root)
 }
@@ -2495,15 +2767,265 @@ fn open_dir<P: rustix::path::Arg>(
     )
 }
 
+/// Whether `stat` is a directory owned by `euid` that lacks full owner `rwx`.
+#[cfg(unix)]
+fn is_owned_restricted_dir(
+    stat: &rustix::fs::Stat,
+    euid: rustix::process::Uid,
+) -> bool {
+    use rustix::fs::{FileType, Mode};
+    FileType::from_raw_mode(stat.st_mode) == FileType::Directory
+        && stat.st_uid == euid.as_raw()
+        && !Mode::from_raw_mode(stat.st_mode).contains(Mode::RWXU)
+}
+
+/// Whether `stat` is an already-opened directory owned by `euid` that lacks
+/// owner write or search permission, blocking child removal.
+#[cfg(unix)]
+fn is_owned_read_only_dir(
+    stat: &rustix::fs::Stat,
+    euid: rustix::process::Uid,
+) -> bool {
+    use rustix::fs::Mode;
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    stat.st_uid == euid.as_raw() && !(mode.contains(Mode::WUSR | Mode::XUSR))
+}
+
+/// On macOS, immutable or append-only flags reject unlinking and `chmod`
+/// regardless of mode bits.
+#[cfg(target_os = "macos")]
+const fn is_immutable(stat: &rustix::fs::Stat) -> bool {
+    let flags = stat.st_flags;
+    (flags
+        & (libc::UF_IMMUTABLE
+            | libc::SF_IMMUTABLE
+            | libc::UF_APPEND
+            | libc::SF_APPEND))
+        != 0
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+const fn is_immutable(_stat: &rustix::fs::Stat) -> bool {
+    false
+}
+
+/// Restore owner `rwx` on an already-opened directory descriptor, preserving
+/// all other permission bits.
+#[cfg(unix)]
+fn make_fd_writable(
+    dir: &std::os::fd::OwnedFd,
+    stat: &rustix::fs::Stat,
+) -> rustix::io::Result<()> {
+    use rustix::fs::{Mode, fchmod};
+    let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
+    fchmod(dir, mode)
+}
+
+/// Restore owner `rwx` on an unreadable/unsearchable child directory inside
+/// the marked target without following symlinks or crossing mounts.
+#[cfg(unix)]
+fn make_dir_accessible<P: rustix::path::Arg>(
+    parent: &std::os::fd::OwnedFd,
+    name: P,
+    stat: &rustix::fs::Stat,
+    expected_volume: Option<&Volume>,
+) -> Result<(), RemoveError> {
+    use rustix::fs::Mode;
+
+    let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
+
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::fs::{OFlags, chmod, openat};
+        use std::os::fd::AsRawFd as _;
+
+        let path_fd = openat(
+            parent,
+            name,
+            OFlags::PATH
+                | OFlags::DIRECTORY
+                | OFlags::NOFOLLOW
+                | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let vol = Volume::of(&path_fd)?;
+        if let Some(expected) = expected_volume
+            && !expected.contains(&vol)
+        {
+            return Err(io::Error::other(
+                "stopped at another filesystem; nothing on it was touched",
+            )
+            .into());
+        }
+        let proc_path = format!("/proc/self/fd/{}", path_fd.as_raw_fd());
+        chmod(proc_path.as_str(), mode)?;
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        use rustix::fs::{AtFlags, chmodat};
+        let _ = expected_volume;
+        chmodat(parent, name, mode, AtFlags::SYMLINK_NOFOLLOW)?;
+        Ok(())
+    }
+}
+
+/// Turn a permission-denied OS error into an explanation naming the failing
+/// subpath and likely cause, while keeping [`io::ErrorKind::PermissionDenied`].
+#[cfg(unix)]
+fn describe_permission_error(
+    target: &Path,
+    failing: &Path,
+    parent: Option<&std::os::fd::OwnedFd>,
+    entry_stat: Option<&rustix::fs::Stat>,
+    parent_outside_target: bool,
+    error: rustix::io::Errno,
+) -> io::Error {
+    use rustix::fs::{Mode, fstat};
+    use rustix::io::Errno;
+
+    let raw: io::Error = error.into();
+    if !matches!(error, Errno::ACCESS | Errno::PERM) {
+        return raw;
+    }
+
+    let euid = rustix::process::geteuid();
+    let rel = failing
+        .strip_prefix(target)
+        .ok()
+        .filter(|path| !path.as_os_str().is_empty());
+    let where_suffix =
+        rel.map_or_else(String::new, |rel| format!(" at {}", rel.display()));
+
+    if let Some(stat) = entry_stat {
+        if is_immutable(stat) {
+            return io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("locked (immutable flag){where_suffix}"),
+            );
+        }
+        if stat.st_uid != euid.as_raw() {
+            let owner = if stat.st_uid == 0 {
+                "root".to_string()
+            } else {
+                format!("another user (uid {})", stat.st_uid)
+            };
+            return io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("owned by {owner}{where_suffix}"),
+            );
+        }
+    }
+
+    if let Some(parent_fd) = parent
+        && let Ok(pstat) = fstat(parent_fd)
+    {
+        if is_immutable(&pstat) {
+            return io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "parent directory is locked (immutable flag){where_suffix}"
+                ),
+            );
+        }
+        if pstat.st_uid != euid.as_raw() {
+            let owner = if pstat.st_uid == 0 {
+                "root".to_string()
+            } else {
+                format!("another user (uid {})", pstat.st_uid)
+            };
+            return io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("parent directory is owned by {owner}{where_suffix}"),
+            );
+        }
+        if parent_outside_target
+            && !euid.is_root()
+            && !Mode::from_raw_mode(pstat.st_mode).contains(Mode::WUSR)
+        {
+            return io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "parent directory is read-only (outside selection)",
+            );
+        }
+    }
+
+    if let Some(rel) = rel {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("permission denied at {}", rel.display()),
+        )
+    } else {
+        raw
+    }
+}
+
+/// Ensure an owned read-only directory inside the marked target is allowed to
+/// be made writable, or fail/pause the sweep with [`RemoveError::ReadOnlyDir`].
+#[cfg(unix)]
+fn unlock_owned_dir(
+    dir: &std::os::fd::OwnedFd,
+    stat: &rustix::fs::Stat,
+    sweep: &Sweep<'_>,
+    path: &Path,
+) -> Result<(), RemoveError> {
+    if is_immutable(stat) {
+        return Err(sweep.fail(
+            describe_permission_error(
+                &sweep.target,
+                path,
+                None,
+                Some(stat),
+                false,
+                rustix::io::Errno::PERM,
+            )
+            .into(),
+        ));
+    }
+    if !sweep.allow_read_only {
+        return Err(sweep.fail(RemoveError::ReadOnlyDir(path.to_path_buf())));
+    }
+    make_fd_writable(dir, stat).map_err(|error| {
+        sweep.fail(
+            describe_permission_error(
+                &sweep.target,
+                path,
+                None,
+                Some(stat),
+                false,
+                error,
+            )
+            .into(),
+        )
+    })
+}
+
 /// Empty the directory open at `dir`, staying on the sweep's volume.
 #[cfg(unix)]
 fn remove_contents(
     dir: &std::os::fd::OwnedFd,
+    stat: &rustix::fs::Stat,
     sweep: &Sweep<'_>,
     path: &Path,
     in_lane: bool,
-) -> io::Result<()> {
-    use rustix::fs::Dir;
+) -> Result<(), RemoveError> {
+    use rustix::fs::{Dir, Mode};
+
+    let mode = Mode::from_raw_mode(stat.st_mode);
+    let owned_non_root =
+        !sweep.euid.is_root() && stat.st_uid == sweep.euid.as_raw();
+    // On macOS, `getdirentries` rejects a directory that lacks owner search
+    // (`+x`, e.g. `0444`) even though `openat(..., O_RDONLY)` succeeded.
+    // Handle missing `r`/`x` before listing so empty `0444` dirs also follow
+    // the read-only policy cleanly instead of failing with a raw EACCES.
+    let made_writable =
+        if owned_non_root && !mode.contains(Mode::RUSR | Mode::XUSR) {
+            unlock_owned_dir(dir, stat, sweep, path)?;
+            true
+        } else {
+            false
+        };
 
     // Names first, then removal: unlinking while a directory stream is open
     // on the same directory may skip entries.
@@ -2514,6 +3036,14 @@ fn remove_contents(
         if name != c"." && name != c".." {
             entries.push((name.to_owned(), entry.file_type()));
         }
+    }
+
+    if !made_writable
+        && !entries.is_empty()
+        && owned_non_root
+        && is_owned_read_only_dir(stat, sweep.euid)
+    {
+        unlock_owned_dir(dir, stat, sweep, path)?;
     }
 
     remove_listed_children(dir, sweep, path, entries, in_lane)
@@ -2528,9 +3058,11 @@ fn remove_listed_children(
     path: &Path,
     entries: Vec<(std::ffi::CString, rustix::fs::FileType)>,
     in_lane: bool,
-) -> io::Result<()> {
+) -> Result<(), RemoveError> {
     use rayon::iter::{IntoParallelIterator as _, ParallelIterator as _};
     use rustix::fs::{AtFlags, FileType};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
 
     let (dirs, files): (Vec<_>, Vec<_>) =
         entries.into_iter().partition(|(_, kind)| {
@@ -2541,8 +3073,10 @@ fn remove_listed_children(
         if sweep.stopped() {
             return Err(Sweep::stop());
         }
-        unlink_child(dir, &name, AtFlags::empty())
-            .map_err(|error| sweep.fail(error))?;
+        unlink_child(dir, &name, AtFlags::empty(), &sweep.target, || {
+            path.join(OsStr::from_bytes(name.to_bytes()))
+        })
+        .map_err(|error| sweep.fail(error.into()))?;
         unreported += 1;
         if unreported == SWEEP_REPORT_EVERY {
             (sweep.removed)(std::mem::take(&mut unreported));
@@ -2574,8 +3108,8 @@ fn remove_child_directory(
     path: &Path,
     name: &std::ffi::CStr,
     in_lane: bool,
-) -> io::Result<()> {
-    use rustix::fs::AtFlags;
+) -> Result<(), RemoveError> {
+    use rustix::fs::{AtFlags, statat};
     use rustix::io::Errno;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
@@ -2586,33 +3120,94 @@ fn remove_child_directory(
         return Err(Sweep::stop());
     }
     let in_lane = in_lane || lane.is_some();
+    let child_path = || path.join(OsStr::from_bytes(name.to_bytes()));
     let child = match open_dir(dir, name) {
         Ok(child) => child,
         // Not a directory after all: a symlink, or a file on a
         // filesystem that does not report types.
         Err(Errno::NOTDIR | Errno::LOOP) => {
-            unlink_child(dir, name, AtFlags::empty())?;
+            unlink_child(
+                dir,
+                name,
+                AtFlags::empty(),
+                &sweep.target,
+                child_path,
+            )?;
             (sweep.removed)(1);
             return Ok(());
         }
         Err(Errno::NOENT) => return Ok(()),
-        Err(error) => return Err(error.into()),
+        Err(Errno::ACCESS) => {
+            let failing = child_path();
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+            if let Some(stat) = stat
+                && !sweep.euid.is_root()
+                && is_owned_restricted_dir(&stat, sweep.euid)
+                && !is_immutable(&stat)
+                && stat.st_dev == sweep.top.device.st_dev
+            {
+                if !sweep.allow_read_only {
+                    return Err(RemoveError::ReadOnlyDir(failing));
+                }
+                make_dir_accessible(dir, name, &stat, Some(&sweep.top))?;
+                match open_dir(dir, name) {
+                    Ok(child) => child,
+                    Err(Errno::NOENT) => return Ok(()),
+                    Err(error) => {
+                        return Err(describe_permission_error(
+                            &sweep.target,
+                            &failing,
+                            Some(dir),
+                            Some(&stat),
+                            false,
+                            error,
+                        )
+                        .into());
+                    }
+                }
+            } else {
+                return Err(describe_permission_error(
+                    &sweep.target,
+                    &failing,
+                    Some(dir),
+                    stat.as_ref(),
+                    false,
+                    Errno::ACCESS,
+                )
+                .into());
+            }
+        }
+        Err(error) => {
+            let failing = child_path();
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+            return Err(describe_permission_error(
+                &sweep.target,
+                &failing,
+                Some(dir),
+                stat.as_ref(),
+                false,
+                error,
+            )
+            .into());
+        }
     };
     let held = sweep.hold();
     // Only directories need their path, for the message below.
-    let child_path = path.join(OsStr::from_bytes(name.to_bytes()));
-    if !sweep.top.contains(&Volume::of(&child)?) {
+    let child_path = child_path();
+    let child_vol = Volume::of(&child)?;
+    if !sweep.top.contains(&child_vol) {
         return Err(io::Error::other(format!(
             "stopped at {}: another filesystem is mounted there, and \
              nothing on it was touched",
             child_path.display()
-        )));
+        ))
+        .into());
     }
-    remove_contents(&child, sweep, &child_path, in_lane)?;
+    remove_contents(&child, &child_vol.device, sweep, &child_path, in_lane)?;
     drop(child);
     drop(held);
     drop(lane);
-    unlink_child(dir, name, AtFlags::REMOVEDIR)?;
+    unlink_child(dir, name, AtFlags::REMOVEDIR, &sweep.target, || child_path)?;
     (sweep.removed)(1);
     Ok(())
 }
@@ -2623,10 +3218,24 @@ fn unlink_child(
     dir: &std::os::fd::OwnedFd,
     name: &std::ffi::CStr,
     flags: rustix::fs::AtFlags,
+    target: &Path,
+    child_path: impl FnOnce() -> PathBuf,
 ) -> io::Result<()> {
+    use rustix::fs::{AtFlags, statat};
     match rustix::fs::unlinkat(dir, name, flags) {
         Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-        Err(error) => Err(error.into()),
+        Err(error) => {
+            let failing = child_path();
+            let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+            Err(describe_permission_error(
+                target,
+                &failing,
+                Some(dir),
+                stat.as_ref(),
+                false,
+                error,
+            ))
+        }
     }
 }
 
@@ -2852,10 +3461,17 @@ mod tests {
             let planned = plan(&[target(&selected, 1)], temp.path());
             assert_eq!(planned.targets.len(), 1);
             let mut worker = None;
-            let handle = start(planned, mode, None, None, |work| {
-                worker = Some(work);
-                Ok(())
-            });
+            let handle = start(
+                planned,
+                mode,
+                None,
+                None,
+                ReadOnlyPolicy::Stop,
+                |work| {
+                    worker = Some(work);
+                    Ok(())
+                },
+            );
             handle.cancel();
             worker.expect("worker")();
             let events: Vec<_> = std::iter::from_fn(|| handle.poll()).collect();
@@ -4188,10 +4804,15 @@ mod tests {
         let pool = SweepPool::with_budget(threads, budget);
         let (parent, name) = open_parent(doomed, root).expect("parent");
         let dir = open_dir(&parent, name).expect("target");
+        let vol = Volume::of(&dir).expect("volume");
+        let stat = vol.device;
         let sweep =
-            Sweep::new(Volume::of(&dir).expect("volume"), budget, &count);
+            Sweep::new(vol, budget, false, doomed.to_path_buf(), &count);
         sweep
-            .run(&pool, || remove_contents(&dir, &sweep, doomed, false))
+            .run(&pool, || {
+                remove_contents(&dir, &stat, &sweep, doomed, false)
+            })
+            .map_err(|error| error.into_io(doomed))
             .expect("remove contents");
         let peak = sweep.peak_open.load(Ordering::Relaxed);
         drop(dir);
@@ -4714,9 +5335,14 @@ mod tests {
 
         // The spawner refuses the work as a process out of threads would,
         // so every event below was sent before `start` returned.
-        let handle = start(plan, RemovalMode::Permanent, None, None, |_work| {
-            Err(io::Error::other("out of threads"))
-        });
+        let handle = start(
+            plan,
+            RemovalMode::Permanent,
+            None,
+            None,
+            ReadOnlyPolicy::Stop,
+            |_work| Err(io::Error::other("out of threads")),
+        );
         let events: Vec<_> = std::iter::from_fn(|| handle.poll()).collect();
 
         // No Start: dispatch never began. One failure per target and
@@ -5233,6 +5859,8 @@ mod tests {
             let sweep = Sweep::new(
                 Volume::of(&dir).expect("fixture volume"),
                 8,
+                false,
+                path.clone(),
                 &|_| {},
             );
             let entries = vec![
@@ -5243,6 +5871,7 @@ mod tests {
                 .run(&SweepPool::new(2), || {
                     remove_listed_children(&dir, &sweep, &path, entries, false)
                 })
+                .map_err(|error| error.into_io(&path))
                 .expect("missing child has already been removed");
             assert!(fs::read_dir(&path).expect("target").next().is_none());
             fs::remove_dir(path).expect("remove the empty fixture");
@@ -5318,11 +5947,17 @@ mod tests {
             proptest::prop_assert!(reviewed.covered.is_empty());
             proptest::prop_assert_eq!(reviewed.blocked.len(), 2);
 
-            let handle = start(planned, RemovalMode::Permanent,
-                Some(crate::removal_limit::Ceilings::default()), None, |work| {
+            let handle = start(
+                planned,
+                RemovalMode::Permanent,
+                Some(crate::removal_limit::Ceilings::default()),
+                None,
+                ReadOnlyPolicy::Stop,
+                |work| {
                     work();
                     Ok(())
-                });
+                },
+            );
             let events: Vec<_> = std::iter::from_fn(|| handle.poll()).collect();
             proptest::prop_assert!(matches!(
                 events.last(),
@@ -5352,12 +5987,21 @@ mod tests {
             }).collect();
             let planned = plan(&targets, temp.path());
             proptest::prop_assert_eq!(planned.targets.len(), targets.len());
-            let handle = start(planned, RemovalMode::Permanent,
-                Some(crate::removal_limit::Ceilings::default()), None, |work| {
+            let handle = start(
+                planned,
+                RemovalMode::Permanent,
+                Some(crate::removal_limit::Ceilings::default()),
+                None,
+                ReadOnlyPolicy::Stop,
+                |work| {
                     if cannot_spawn {
                         Err(io::Error::other("fixture spawn refusal"))
-                    } else { work(); Ok(()) }
-                });
+                    } else {
+                        work();
+                        Ok(())
+                    }
+                },
+            );
             let events: Vec<_> = std::iter::from_fn(|| handle.poll()).collect();
             proptest::prop_assert!(!events.iter().any(|event|
                 matches!(event, RemovalEvent::Start { .. })),
@@ -5376,6 +6020,398 @@ mod tests {
                 Some(RemovalEvent::Done { removed: 0, bytes: 0, failed })
                     if *failed == targets.len()),
                 "terminal counts match refusal");
+        }
+    }
+
+    #[cfg(unix)]
+    fn restore_writable_tree(root: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let Ok(meta) = fs::symlink_metadata(root) else {
+            return;
+        };
+        if !meta.is_dir() {
+            return;
+        }
+        let _ = fs::set_permissions(root, fs::Permissions::from_mode(0o755));
+        if let Ok(entries) = fs::read_dir(root) {
+            for entry in entries.flatten() {
+                restore_writable_tree(&entry.path());
+            }
+        }
+    }
+
+    /// Go module caches (`go/pkg/mod/...`) set directories to `0555`.
+    /// Permanent removal stops at the topmost read-only directory by default,
+    /// reports the starting path, and removes the whole tree once the user
+    /// chooses `Remove`.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_directory_subtree_stops_by_default_and_removes_on_override() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+
+        let temp = removable_tempdir();
+        let root = temp.path();
+        let worktree = root.join("frontier-harness-eval");
+        let mod_root = worktree.join(".eval/go/pkg/mod/tools@v0.38.0");
+        let nested = mod_root.join("present/testdata");
+        fs::create_dir_all(&nested).expect("mkdir");
+        fs::write(nested.join("sample.go"), b"package sample").expect("write");
+        fs::write(mod_root.join("go.mod"), b"module tools").expect("write");
+        let sibling = root.join("sibling");
+        fs::create_dir_all(&sibling).expect("sibling");
+        fs::write(sibling.join("keep.txt"), b"keep").expect("keep");
+
+        // Lock leaf-to-top just as `go` does.
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555))
+            .expect("chmod nested");
+        fs::set_permissions(
+            mod_root.join("present"),
+            fs::Permissions::from_mode(0o555),
+        )
+        .expect("chmod present");
+        fs::set_permissions(&mod_root, fs::Permissions::from_mode(0o555))
+            .expect("chmod mod_root");
+
+        // 1. Default policy (Stop): fails at the topmost read-only dir and
+        //    leaves permissions untouched.
+        let err = remove_permanently(&worktree, root).expect_err("stops");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string().contains(".eval/go/pkg/mod/tools@v0.38.0"),
+            "names topmost read-only dir: {err}"
+        );
+        assert_eq!(
+            fs::metadata(&mod_root).expect("stat").permissions().mode() & 0o777,
+            0o555,
+            "Stop must not alter permissions"
+        );
+
+        // 2. Ask + Stop: emits ReadOnlyDir with the exact starting path, stops
+        //    the run before the second target, and keeps everything intact.
+        let planned = plan(
+            &[
+                Target {
+                    path: worktree.clone(),
+                    bytes: 100,
+                    is_dir: true,
+                    hidden: false,
+                },
+                Target {
+                    path: sibling.clone(),
+                    bytes: 10,
+                    is_dir: true,
+                    hidden: false,
+                },
+            ],
+            root,
+        );
+        let handle = spawn_with_policy(
+            planned.clone(),
+            RemovalMode::Permanent,
+            ReadOnlyPolicy::Ask,
+        );
+        let mut prompted = None;
+        let mut events = Vec::new();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle.poll() {
+                if let RemovalEvent::ReadOnlyDir { target, path } = &event {
+                    prompted = Some((target.clone(), path.clone()));
+                    handle.respond_read_only(ReadOnlyDecision::Stop);
+                }
+                let done = matches!(event, RemovalEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(prompted, Some((worktree.clone(), mod_root.clone())));
+        assert!(
+            matches!(
+                events.last(),
+                Some(RemovalEvent::Done {
+                    removed: 0,
+                    failed: 1,
+                    ..
+                })
+            ),
+            "second target was not reached after Stop: {events:?}"
+        );
+        assert!(worktree.exists());
+        assert!(sibling.exists());
+
+        // 3. Ask + Remove: resumes, restores owner write permissions inside the
+        //    marked targets, and deletes both targets cleanly.
+        let handle = spawn_with_policy(
+            planned,
+            RemovalMode::Permanent,
+            ReadOnlyPolicy::Ask,
+        );
+        let mut prompted = None;
+        let mut events = Vec::new();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle.poll() {
+                if let RemovalEvent::ReadOnlyDir { target, path } = &event {
+                    prompted = Some((target.clone(), path.clone()));
+                    handle.respond_read_only(ReadOnlyDecision::Remove);
+                }
+                let done = matches!(event, RemovalEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(prompted, Some((worktree.clone(), mod_root)));
+        assert!(
+            matches!(
+                events.last(),
+                Some(RemovalEvent::Done {
+                    removed: 2,
+                    failed: 0,
+                    ..
+                })
+            ),
+            "both targets removed after override: {events:?}"
+        );
+        assert!(!worktree.exists());
+        assert!(!sibling.exists());
+    }
+
+    /// Dropping or cancelling a handle while paused at `ReadOnlyDir` must
+    /// never leave the worker blocked.
+    #[cfg(unix)]
+    #[test]
+    fn cancel_unblocks_worker_paused_at_read_only_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = removable_tempdir();
+        let doomed = temp.path().join("doomed");
+        let ro = doomed.join("ro");
+        fs::create_dir_all(&ro).expect("mkdir");
+        fs::write(ro.join("f"), b"x").expect("write");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555))
+            .expect("chmod");
+
+        let planned = plan(
+            &[Target {
+                path: doomed.clone(),
+                bytes: 1,
+                is_dir: true,
+                hidden: false,
+            }],
+            temp.path(),
+        );
+        let handle = spawn_with_policy(
+            planned,
+            RemovalMode::Permanent,
+            ReadOnlyPolicy::Ask,
+        );
+        let mut saw_prompt = false;
+        let mut saw_done = false;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle.poll() {
+                match event {
+                    RemovalEvent::ReadOnlyDir { .. } => {
+                        saw_prompt = true;
+                        handle.cancel();
+                    }
+                    RemovalEvent::Done { .. } => {
+                        saw_done = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        restore_writable_tree(&doomed);
+        assert!(saw_prompt && saw_done);
+        assert!(ro.exists());
+    }
+
+    /// Even under `ReadOnlyPolicy::Remove`, permanent removal never alters
+    /// permissions on a read-only parent directory outside the marked target.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_parent_outside_selection_is_never_modified() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = removable_tempdir();
+        let parent = temp.path().join("locked_parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child).expect("mkdir");
+        fs::write(child.join("a.txt"), b"x").expect("write");
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))
+            .expect("chmod parent");
+
+        let err = remove_permanently_with_policy(
+            &child,
+            temp.path(),
+            ReadOnlyPolicy::Remove,
+        )
+        .expect_err("parent outside selection must block");
+        let mode =
+            fs::metadata(&parent).expect("stat").permissions().mode() & 0o777;
+        restore_writable_tree(&parent);
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string().contains("outside selection"),
+            "explains parent is outside selection: {err}"
+        );
+        assert_eq!(mode, 0o555, "parent permissions were not altered");
+    }
+
+    #[cfg(unix)]
+    proptest! {
+        #![proptest_config(ProptestConfig {
+            cases: 24,
+            ..ProptestConfig::default()
+        })]
+
+        /// For any generated tree with mixed read-only/unreadable modes and a
+        /// symlink to an external read-only directory:
+        /// 1. `ReadOnlyPolicy::Stop` never modifies permissions on any
+        ///    directory and fails whenever a non-empty or unreadable read-only
+        ///    directory exists inside the target.
+        /// 2. `ReadOnlyPolicy::Remove` deletes the entire target tree while
+        ///    leaving the symlinked external read-only directory and its mode
+        ///    untouched.
+        #[test]
+        fn read_only_policy_respects_boundaries_on_generated_trees(
+            modes in proptest::collection::vec(
+                proptest::sample::select(vec![
+                    0o755_u32, 0o555, 0o500, 0o444, 0o111, 0o000,
+                ]),
+                1..7,
+            ),
+            has_file in proptest::collection::vec(proptest::bool::ANY, 1..7),
+            parents in proptest::collection::vec(0_usize..8, 1..7),
+        ) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            if rustix::process::geteuid().is_root() {
+                return Ok(());
+            }
+
+            let temp = removable_tempdir();
+            let external = removable_tempdir();
+            let ext_ro = external.path().join("ext_ro");
+            fs::create_dir_all(&ext_ro).expect("ext_ro");
+            fs::write(ext_ro.join("secret"), b"stay").expect("secret");
+            fs::set_permissions(&ext_ro, fs::Permissions::from_mode(0o555))
+                .expect("chmod ext");
+
+            let doomed = temp.path().join("doomed");
+            fs::create_dir(&doomed).expect("doomed");
+            std::os::unix::fs::symlink(&ext_ro, doomed.join("escape"))
+                .expect("symlink");
+
+            let mut dirs = vec![doomed.clone()];
+            let mut dir_modes = vec![0o755_u32];
+            let mut has_children = vec![true]; // `escape` symlink
+            let count = modes.len().min(has_file.len()).min(parents.len());
+            for i in 0..count {
+                let parent_idx = parents[i] % dirs.len();
+                let dir = dirs[parent_idx].join(format!("d{i}"));
+                fs::create_dir(&dir).expect("mkdir");
+                has_children[parent_idx] = true;
+                if has_file[i] {
+                    fs::write(dir.join("f"), b"payload").expect("file");
+                }
+                dirs.push(dir);
+                dir_modes.push(modes[i]);
+                has_children.push(has_file[i]);
+            }
+
+            // Apply modes bottom-up so parents stay writable while children are
+            // populated and chmodded.
+            let mut restricted = false;
+            for i in (1..dirs.len()).rev() {
+                let mode = dir_modes[i];
+                let blocks = (mode & 0o500) != 0o500
+                    || ((mode & 0o200) == 0 && has_children[i]);
+                if blocks {
+                    restricted = true;
+                }
+                fs::set_permissions(&dirs[i], fs::Permissions::from_mode(mode))
+                    .expect("chmod");
+            }
+
+            // Stop policy must never mutate permissions and must fail if any
+            // directory blocks removal.
+            let stop_res = remove_permanently_with_policy(
+                &doomed,
+                temp.path(),
+                ReadOnlyPolicy::Stop,
+            );
+            if restricted {
+                let err = stop_res.expect_err("restricted dir must stop");
+                proptest::prop_assert_eq!(
+                    err.kind(),
+                    io::ErrorKind::PermissionDenied,
+                    "{}",
+                    err
+                );
+                proptest::prop_assert!(
+                    err.to_string().contains("read-only directory"),
+                    "{}",
+                    err
+                );
+                // Every surviving read-only directory still has its original
+                // mode.
+                for i in 1..dirs.len() {
+                    if let Ok(meta) = fs::symlink_metadata(&dirs[i]) {
+                        proptest::prop_assert_eq!(
+                            meta.permissions().mode() & 0o777,
+                            dir_modes[i]
+                        );
+                    }
+                }
+                // Remove policy must finish deleting the whole target.
+                remove_permanently_with_policy(
+                    &doomed,
+                    temp.path(),
+                    ReadOnlyPolicy::Remove,
+                )
+                .expect("override removes entire target");
+            } else {
+                stop_res.expect("writable or empty-only tree removes cleanly");
+            }
+
+            proptest::prop_assert!(!doomed.exists());
+            // External symlink target is completely untouched, including mode.
+            proptest::prop_assert_eq!(
+                fs::metadata(&ext_ro).expect("ext stat").permissions().mode()
+                    & 0o777,
+                0o555
+            );
+            proptest::prop_assert_eq!(
+                fs::read(ext_ro.join("secret")).expect("ext file"),
+                b"stay"
+            );
+            restore_writable_tree(&ext_ro);
         }
     }
 }

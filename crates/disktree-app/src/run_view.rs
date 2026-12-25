@@ -747,7 +747,11 @@ fn row(
                     .child(label),
             )
         });
-    with_tooltip(row, full)
+    let tip = match state {
+        Row::Failed(reason) => format!("{full}\n{reason}"),
+        _ => full,
+    };
+    with_tooltip(row, tip)
 }
 
 /// A drawn checkbox, not a glyph: an outline while waiting, a dot in the
@@ -1065,6 +1069,10 @@ fn note(app: &Disktree, phase: Phase) -> &'static str {
         (Phase::Running, RemovalMode::Trash) => {
             "Moving to the trash. The space comes back once the trash is \
              emptied, so until then observed stays near zero."
+        }
+        (Phase::Running, _) if app.read_only_prompt.is_some() => {
+            "Paused at a read-only directory. Choose whether to remove \
+             read-only directories or stop."
         }
         (Phase::Running, RemovalMode::Permanent) => {
             "Deleting permanently; nothing removed can be recovered. Stop \

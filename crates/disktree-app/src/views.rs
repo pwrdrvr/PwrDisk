@@ -12,7 +12,7 @@ use disktree_core::classify::Category;
 use disktree_core::filter::Keep;
 use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
 use disktree_core::path_style::PathStyle;
-use disktree_core::removal::{Plan, RemovalMode, Target};
+use disktree_core::removal::{Plan, ReadOnlyDecision, RemovalMode, Target};
 use disktree_core::size::human_bytes;
 use disktree_core::tree::Metric;
 use gpui_kit::base::CheckboxState;
@@ -369,6 +369,9 @@ pub fn root(
     }
     if app.confirm_open {
         root = root.child(delete_dialog(app, window, cx));
+    }
+    if let Some(prompt) = &app.read_only_prompt {
+        root = root.child(read_only_dialog(app, prompt, window, cx));
     }
     #[cfg(test)]
     {
@@ -1190,6 +1193,121 @@ fn delete_dialog(
         .on_cancel(move |_, window, cx| {
             let _ = cancel.update(cx, |this, cx| {
                 this.cancel_delete(cx);
+                this.apply_focus(window, cx);
+            });
+            false
+        })
+        .popup(centred)
+}
+
+/// Shown when permanent removal hits an owned read-only directory inside a
+/// marked target (for example Go's `0555` module cache). Stop is the default
+/// for both Enter and Escape; removing read-only directories requires an
+/// explicit choice.
+fn read_only_dialog(
+    app: &Disktree,
+    prompt: &crate::state::ReadOnlyPrompt,
+    window: &Window,
+    cx: &mut Context<'_, Disktree>,
+) -> impl IntoElement {
+    let theme = cx.omarchy();
+    let title = "Read-only directories found".to_string();
+    let target_name = short_name(&prompt.target, app.path_style());
+    let started_at = app.display_path(&prompt.path);
+    let explanation = format!(
+        "Permanent removal of \u{201c}{target_name}\u{201d} paused because it \
+         found read-only directories starting at the path below. Read-only \
+         directories (such as Go module caches) block normal deletion until \
+         owner write permission is restored. Removing them makes owned \
+         read-only directories inside the selected items writable before \
+         deleting them permanently. Stopping leaves them in place."
+    );
+    let aria_desc = format!("{explanation} Starting path: {started_at}");
+    let stop_ok = cx.entity().downgrade();
+    let stop_cancel = stop_ok.clone();
+
+    let remove_button = dialog_button(
+        "read-only-remove",
+        "Remove read-only directories",
+        ButtonVariant::Danger,
+        cx,
+    )
+    .debug_selector(|| "read-only-remove".into())
+    .map(|button| {
+        modal_action(
+            button,
+            |this, window, cx| {
+                this.respond_read_only(ReadOnlyDecision::Remove, cx);
+                this.apply_focus(window, cx);
+            },
+            cx,
+        )
+    });
+
+    let stop_button =
+        dialog_button("read-only-stop", "Stop", ButtonVariant::Primary, cx)
+            .debug_selector(|| "read-only-stop".into())
+            .map(|button| {
+                modal_action(
+                    button,
+                    |this, window, cx| {
+                        this.respond_read_only(ReadOnlyDecision::Stop, cx);
+                        this.apply_focus(window, cx);
+                    },
+                    cx,
+                )
+            });
+
+    let path_box = div()
+        .id("read-only-path")
+        .debug_selector(|| "read-only-path".into())
+        .min_w_0()
+        .max_h(Rems(
+            window.viewport_size().height.as_f32() / app.rem
+                * size::READ_ONLY_PATH_HEIGHT_FRACTION,
+        ))
+        .overflow_y_scroll()
+        .p(space::SM)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.inset)
+        .text_size(text::CAPTION)
+        .text_color(theme.bright)
+        .child(started_at);
+
+    let popup = dialog_popup(cx)
+        .w(size::CLEANUP_PREVIEW_WIDTH)
+        .child(dialog_title(title.clone(), cx))
+        .child(dialog_description(explanation, cx))
+        .child(path_box)
+        .child(dialog_footer(
+            [],
+            Some(remove_button.into_any_element()),
+            Some(stop_button.into_any_element()),
+        ));
+
+    let centred = centred_popup(popup)
+        .role(gpui_kit::Role::AlertDialog)
+        .aria_label(title)
+        .aria_description(aria_desc)
+        .a11y_synthetic_children(|b| b.parent_node().set_modal());
+
+    alert_dialog(&app.confirm_focus, cx)
+        .open(true)
+        .on_ok(move |_, window, cx| {
+            let _ = stop_ok.update(cx, |this, cx| {
+                if this.read_only_prompt.is_some()
+                    && this.confirm_focus.is_focused(window)
+                {
+                    this.respond_read_only(ReadOnlyDecision::Stop, cx);
+                    this.apply_focus(window, cx);
+                }
+            });
+            false
+        })
+        .on_cancel(move |_, window, cx| {
+            let _ = stop_cancel.update(cx, |this, cx| {
+                this.respond_read_only(ReadOnlyDecision::Stop, cx);
                 this.apply_focus(window, cx);
             });
             false

@@ -19059,3 +19059,267 @@ fn snapshot_go_to_path_symlink_lexical_and_scaling_oracle(
         );
     }
 }
+
+#[cfg(unix)]
+fn restore_writable_test_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let _ =
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            restore_writable_test_tree(&entry.path());
+        }
+    }
+}
+
+/// Permanent removal pauses at user-owned read-only directories, names the
+/// starting path in a modal dialog where Stop is the default (Enter/Escape),
+/// and removes the subtree only when the person explicitly chooses Remove.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_directory_prompt_defaults_to_stop_and_allows_explicit_remove(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let worktree = root.join("worktree");
+    let mod_root = worktree.join(".eval/go/pkg/mod/tools@v0.38.0");
+    let nested = mod_root.join("present");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    std::fs::write(nested.join("a.go"), vec![b'a'; 4096]).expect("write");
+    std::fs::write(mod_root.join("go.mod"), b"module tools").expect("go.mod");
+    std::fs::create_dir_all(root.join("keep")).expect("keep");
+    std::fs::write(root.join("keep/notes.txt"), b"stay").expect("notes");
+
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod nested");
+    std::fs::set_permissions(&mod_root, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod mod_root");
+
+    let (view, cx) = view_over(&root, cx);
+
+    let mark_and_start = |view: &Entity<Disktree>, cx: &mut Window| {
+        update(view, cx, |app, cx| {
+            app.screen = Screen::Explore;
+            app.removal_mode = RemovalMode::Permanent;
+            let idx = app
+                .tree()
+                .and_then(|tree| {
+                    tree.children()
+                        .iter()
+                        .position(|child| child.name() == "worktree")
+                        .map(|index| vec![index])
+                })
+                .expect("worktree");
+            app.select(Some(idx.clone()), cx);
+            app.toggle_mark(&idx, cx);
+        });
+        press(cx, "c");
+        assert_eq!(read(view, cx, |app| app.screen), Screen::Review);
+        press(cx, "enter");
+        assert!(read(view, cx, |app| app.confirm_open));
+        press(cx, "enter");
+        assert_eq!(read(view, cx, |app| app.screen), Screen::Running);
+    };
+
+    let wait_for_prompt = |view: &Entity<Disktree>, cx: &mut Window| {
+        let epoch = read(view, cx, |app| app.run_epoch);
+        for _ in 0..400 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let prompted = update(view, cx, |app, cx| {
+                app.poll_removal_once(epoch, cx);
+                app.read_only_prompt.is_some()
+            });
+            if prompted {
+                draw(cx);
+                return;
+            }
+        }
+        panic!("expected read-only directory prompt");
+    };
+
+    let wait_for_done = |view: &Entity<Disktree>, cx: &mut Window| {
+        let epoch = read(view, cx, |app| app.run_epoch);
+        for _ in 0..400 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let done = update(view, cx, |app, cx| {
+                app.poll_removal_once(epoch, cx);
+                app.screen == Screen::Done
+            });
+            if done {
+                draw(cx);
+                return;
+            }
+        }
+        panic!("expected removal to finish");
+    };
+
+    // 1. Default choice (Enter) stops and leaves read-only directories intact.
+    mark_and_start(&view, cx);
+    wait_for_prompt(&view, cx);
+    let prompt =
+        read(&view, cx, |app| app.read_only_prompt.clone()).expect("prompt");
+    assert_eq!(prompt.target, worktree);
+    assert_eq!(prompt.path, mod_root);
+    assert!(read(&view, cx, Disktree::has_modal));
+    assert!(cx.debug_bounds("read-only-path").is_some());
+    assert!(cx.debug_bounds("read-only-stop").is_some());
+    assert!(cx.debug_bounds("read-only-remove").is_some());
+
+    press(cx, "enter");
+    wait_for_done(&view, cx);
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 0);
+    assert_eq!(totals.failed, 1);
+    let status = read(&view, cx, |app| app.run_list.items[0].status.clone());
+    assert!(
+        matches!(
+            status,
+            crate::run_list::Status::Failed(ref reason)
+                if reason.contains("tools@v0.38.0")
+        ),
+        "failure names starting read-only path: {status:?}"
+    );
+    assert!(mod_root.exists());
+    assert_eq!(
+        std::fs::metadata(&mod_root)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+
+    // 2. Explicitly clicking "Remove read-only directories" deletes the tree.
+    mark_and_start(&view, cx);
+    wait_for_prompt(&view, cx);
+    click_on(cx, "read-only-remove");
+    wait_for_done(&view, cx);
+
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 1, "{totals:?}");
+    assert_eq!(totals.failed, 0, "{totals:?}");
+    assert!(!worktree.exists(), "read-only tree was removed");
+    assert!(
+        root.join("keep/notes.txt").exists(),
+        "unmarked sibling kept"
+    );
+}
+
+/// An MCP-initiated permanent removal must never open an interactive
+/// read-only override prompt or silently restore write permissions.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn agent_permanent_removal_stops_at_read_only_directory_without_prompt(
+    cx: &mut TestAppContext,
+) {
+    use disktree_link::{
+        ConfirmedRemoval, MarkRequest, RemovalChoice, Request, Response,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let worktree = root.join("worktree");
+    let mod_root = worktree.join("go/pkg/mod/tools@v0.38.0");
+    std::fs::create_dir_all(&mod_root).expect("mkdir");
+    std::fs::write(mod_root.join("go.mod"), b"module tools").expect("go.mod");
+    std::fs::set_permissions(&mod_root, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod");
+
+    let (view, cx) = view_over(&root, cx);
+    let sockets = socket_dir();
+    let mut link = Some(link_agent(&view, sockets.path(), cx));
+    let mut ask = |cx: &mut Window, request: Request| -> Response {
+        ask_over(&view, &mut link, cx, request)
+    };
+    let hello = ask(
+        cx,
+        Request::Hello {
+            client: "Test Agent".into(),
+            version: disktree_link::VERSION,
+        },
+    );
+    assert!(matches!(hello, Response::State(_)), "{hello:?}");
+    let marked = ask(
+        cx,
+        Request::Mark {
+            root: root.clone(),
+            targets: vec![MarkRequest {
+                path: worktree.clone(),
+                bytes: 0,
+                is_dir: true,
+            }],
+        },
+    );
+    assert!(matches!(marked, Response::Marked { .. }), "{marked:?}");
+    let preview = await_removal_preview(
+        &mut ask,
+        cx,
+        &Request::PrepareRemoval {
+            mode: RemovalChoice::Permanent,
+            decisions: None,
+            files: None,
+        },
+    );
+    let started = ask(
+        cx,
+        Request::Remove(ConfirmedRemoval {
+            rescan: false,
+            preview_id: preview.preview_id,
+            mode: RemovalChoice::Permanent,
+            paths: preview.paths,
+            confirmation: preview.confirmation,
+        }),
+    );
+    assert!(matches!(started, Response::State(_)), "{started:?}");
+
+    let epoch = read(&view, cx, |app| app.run_epoch);
+    let mut finished = false;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (prompt_open, done) = update(&view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            (app.read_only_prompt.is_some(), app.screen == Screen::Done)
+        });
+        assert!(!prompt_open, "agent removal must not open read-only prompt");
+        if done {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "agent removal finished without hanging");
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 0);
+    assert_eq!(totals.failed, 1);
+    let status = read(&view, cx, |app| app.run_list.items[0].status.clone());
+    assert!(
+        matches!(
+            status,
+            crate::run_list::Status::Failed(ref reason)
+                if reason.contains("read-only directory")
+                    && reason.contains("tools@v0.38.0")
+        ),
+        "failure explains read-only stop: {status:?}"
+    );
+    assert!(mod_root.exists());
+    restore_writable_test_tree(&worktree);
+}

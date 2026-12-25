@@ -275,6 +275,7 @@ mod tests {
             super::super::RemovalMode::Permanent,
             None,
             None,
+            super::super::ReadOnlyPolicy::Stop,
             |work| {
                 std::fs::rename(&paths[1], temp.path().join("retained"))?;
                 std::fs::write(&paths[1], b"unapproved replacement")?;
