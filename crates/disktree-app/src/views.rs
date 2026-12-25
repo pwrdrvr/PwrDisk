@@ -1929,12 +1929,31 @@ fn tree_crumb(
     cx: &Context<'_, Disktree>,
 ) -> gpui_kit::AnyElement {
     let Some((&index, parent)) = path.split_last() else {
-        // The scanned root: no siblings in the tree to offer.
-        return widgets::crumb(id, label, current, cx)
-            .on_click(
-                cx.listener(move |this, _, _, cx| this.go_to(Vec::new(), cx)),
-            )
-            .into_any_element();
+        // The scanned root: no siblings in the tree to offer. Being there
+        // already, the crumb of a whole volume offers the other volumes
+        // instead, as a current crumb in the tree offers its siblings.
+        let volumes = current && app.root_is_a_volume();
+        let crumb = widgets::crumb(id, label, current, cx)
+            .debug_selector(|| "root-crumb".into())
+            .when(volumes, |crumb| {
+                crumb
+                    .cursor_pointer()
+                    .hover(|style| style.bg(theme.hover_fill()))
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if volumes {
+                    this.open_volumes(cx);
+                    this.apply_focus(window, cx);
+                } else {
+                    this.go_to(Vec::new(), cx);
+                }
+            }));
+        return if volumes {
+            with_tooltip(crumb, "Open folder, disk or SSH remote \u{00b7} v")
+                .into_any_element()
+        } else {
+            crumb.into_any_element()
+        };
     };
     let parent = parent.to_vec();
     // Inside a mark, the trail says so the way the tiles do: struck through.
@@ -4140,7 +4159,7 @@ fn panel_lists(
     lists.push((rule(), None));
     lists.push((
         worth_section(app, theme, cx).into_any_element(),
-        Some(worth_head(app, theme, cx)),
+        Some(worth_head(app, theme, true, cx)),
     ));
     if let Some(services) = macos_services_section(app, theme, cx) {
         lists.push((rule(), None));
@@ -4324,9 +4343,70 @@ fn insight_bytes(
     }
 }
 
+/// Compact "Show more" / "Show less" toggle that sits inside [`worth_head`]
+/// so PwrDisk's pinned section header keeps it reachable while scrolling
+/// through up to 30 findings.
+fn insights_toggle(
+    app: &Disktree,
+    theme: &Theme,
+    pinned: bool,
+    cx: &Context<'_, Disktree>,
+) -> Option<Stateful<Div>> {
+    app.insights_has_more.then(|| {
+        let label = if app.insights_all {
+            "Show less"
+        } else {
+            "Show more"
+        };
+        let id = if pinned {
+            "insights-more-pinned"
+        } else {
+            "insights-more"
+        };
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .when(!pinned, |this| {
+                this.role(gpui_kit::Role::Button)
+                    .aria_label(label)
+                    .aria_expanded(app.insights_all)
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(|style| style.border_color(theme.accent))
+                    .on_key_down(cx.listener(
+                        |this, event: &KeyDownEvent, _, cx| {
+                            if matches!(
+                                event.keystroke.key.as_str(),
+                                "enter" | "space"
+                            ) {
+                                this.toggle_insights(cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    ))
+            })
+            .flex_shrink_0()
+            .px(space::XS)
+            .py(space::XXS)
+            .border_1()
+            .border_color(theme.control_border())
+            .text_size(text::CAPTION)
+            .text_color(theme.foreground)
+            .cursor_pointer()
+            .hover(|style| style.bg(theme.hover_fill()))
+            .active(|style| style.bg(theme.pressed_fill()))
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_insights(cx);
+                window.focus(&this.focus, cx);
+            }))
+            .child(label)
+    })
+}
+
 fn worth_head(
     app: &Disktree,
     theme: &Theme,
+    pinned: bool,
     cx: &Context<'_, Disktree>,
 ) -> Div {
     let total: u64 = app
@@ -4334,7 +4414,12 @@ fn worth_head(
         .iter()
         .map(|candidate| insight_bytes(app, candidate))
         .sum();
-    let head = section_head(widgets::eyebrow("Worth a look", cx));
+    let title = if app.insights_all && app.insights_has_more {
+        format!("Worth a look \u{00b7} {}", app.insights.len())
+    } else {
+        "Worth a look".to_owned()
+    };
+    let head = section_head(widgets::eyebrow(title, cx));
     if app.insights.is_empty() {
         // Listed rows are suggestions for review, so an empty list says
         // there are none, never that nothing is disposable.
@@ -4347,12 +4432,23 @@ fn worth_head(
             theme,
         ));
     }
-    head.when(total > 0, |head| {
+    let toggle = insights_toggle(app, theme, pinned, cx);
+    head.when(toggle.is_some() || total > 0, |head| {
         head.child(
             div()
-                .text_size(text::CAPTION)
-                .text_color(palette::highlight(theme))
-                .child(human_bytes(total)),
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::SM)
+                .children(toggle)
+                .when(total > 0, |row| {
+                    row.child(
+                        div()
+                            .text_size(text::CAPTION)
+                            .text_color(palette::highlight(theme))
+                            .child(human_bytes(total)),
+                    )
+                }),
         )
     })
 }
@@ -5372,7 +5468,7 @@ fn worth_section(
         .flex()
         .flex_col()
         .gap(space::XS)
-        .child(worth_head(app, theme, cx));
+        .child(worth_head(app, theme, false, cx));
     if app.insights.is_empty() {
         return section;
     }
@@ -6282,31 +6378,43 @@ fn review_button(
 
 /// The keys, quietly: outlines and light labels, there when needed. The key
 /// to every other key and the scan's own numbers hold the trailing edge.
-fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
-    // Most useful first, so a narrow window clips the least useful.
-    let hints: [(&str, &str); 11] = [
-        ("space", "mark"),
-        ("enter", "open"),
-        ("\u{232b}", "up"),
-        ("c", "review"),
-        ("hjkl", "select"),
-        ("/", "filter"),
-        ("[ ]", "depth"),
-        ("t", "mode"),
-        ("0", "reset"),
-        ("v", "volumes"),
-        ("r", "rescan"),
+fn key_bar(app: &Disktree, theme: &Theme, cx: &Context<'_, Disktree>) -> Div {
+    // Most useful first, so a narrow window clips the least useful. Each
+    // is a button for the key it names, for a hand already on the mouse;
+    // the last column is that key as the bindings spell it. Moving between
+    // tiles is four keys and no one click, so it stays a label.
+    let hints: [(&str, &str, Option<&str>); 11] = [
+        ("space", "mark", Some("space")),
+        ("enter", "open", Some("enter")),
+        ("\u{232b}", "up", Some("backspace")),
+        ("c", "review", Some("c")),
+        ("hjkl", "select", None),
+        ("/", "filter", Some("/")),
+        ("[ ]", "depth", Some("[ ]")),
+        ("t", "mode", Some("t")),
+        ("0", "reset", Some("0")),
+        ("v", "volumes", Some("v")),
+        ("r", "rescan", Some("r")),
     ];
     let mut lane = div()
         .flex()
         .flex_row()
         .items_center()
-        .gap(space::LG)
+        // Each hint carries `space::XS` horizontal padding for its hover fill,
+        // so `space::SM` between them keeps the original `space::LG` rhythm.
+        .gap(space::SM)
         .flex_1()
         .min_w_0()
         .overflow_hidden();
-    for (keys, label) in hints {
-        lane = lane.child(widgets::hint(keys, label, cx).flex_shrink_0());
+    for (keys, label, key) in hints {
+        lane = lane.child(match key {
+            Some(key) => key_hint(keys, label, key, cx).into_any_element(),
+            None => widgets::hint(keys, label, cx)
+                .flex_shrink_0()
+                .px(space::XS)
+                .py(space::XXS)
+                .into_any_element(),
+        });
     }
 
     let mut row = div()
@@ -6363,14 +6471,40 @@ fn key_bar(app: &Disktree, theme: &Theme, cx: &App) -> Div {
             widgets::human_count(app.progress.files)
         )
     };
-    row.child(widgets::hint("?", "all keys", cx).flex_shrink_0())
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(text::CAPTION)
-                .text_color(theme.secondary.opacity(0.7))
-                .child(scan),
-        )
+    row.child(key_hint("?", "all keys", "?", cx)).child(
+        div()
+            .flex_shrink_0()
+            .text_size(text::CAPTION)
+            .text_color(theme.secondary.opacity(0.7))
+            .child(scan),
+    )
+}
+
+/// A key hint that is also a button: a click does what `key` does, and the
+/// keyboard goes back to where that leaves it.
+fn key_hint(
+    keys: &'static str,
+    label: &'static str,
+    key: &'static str,
+    cx: &Context<'_, Disktree>,
+) -> Stateful<Div> {
+    let id = format!("key-{label}");
+    widgets::hint_button(ElementId::Name(id.clone().into()), keys, label, cx)
+        .debug_selector(move || id)
+        .on_click(cx.listener(move |this, _, window, cx| {
+            this.press(key, cx);
+            // A dialog the key opened takes the keyboard; anything else
+            // hands it back to the treemap (or file list), which a click
+            // took it from.
+            if this.focus_request.is_none() {
+                if this.screen == Screen::Explore && this.file_list {
+                    window.focus(&this.file_focus, cx);
+                } else {
+                    window.focus(&this.focus, cx);
+                }
+            }
+            this.apply_focus(window, cx);
+        }))
 }
 
 /// What the viewport shows while the first scan is running.
@@ -7066,7 +7200,7 @@ fn review(
                 )),
         )
         .when(
-            chrome::Platform::current() == chrome::Platform::Linux,
+            frame_platform(app.chrome_pin.as_ref()) == chrome::Platform::Linux,
             |screen| screen.child(review_hints(app, &theme, cx)),
         )
         .child(
@@ -7914,7 +8048,11 @@ fn review_actions(
 
 /// Review's keys, on Linux, where Omarchy's apps keep them in view. macOS
 /// and Windows have the buttons, their menus and `?` for the same keys.
-fn review_hints(app: &Disktree, theme: &Theme, cx: &App) -> Div {
+fn review_hints(
+    app: &Disktree,
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> Div {
     let commit = match app.removal_mode {
         RemovalMode::Trash => "move to trash",
         RemovalMode::Permanent => "delete\u{2026}",
@@ -7926,19 +8064,31 @@ fn review_hints(app: &Disktree, theme: &Theme, cx: &App) -> Div {
         .flex_row()
         .flex_wrap()
         .items_center()
-        .gap(space::LG)
+        .gap(space::SM)
         .px(space::LG)
         .py(space::XS)
         .border_t_1()
         .border_color(theme.divider())
-        .children(local.then(|| widgets::hint("enter", commit, cx)))
-        .children(local.then(|| widgets::hint("shift enter", "& rescan", cx)))
-        .children(local.then(|| widgets::hint("m", "trash", cx)))
-        .children(local.then(|| widgets::hint("p", "permanent", cx)))
-        .child(widgets::hint("!", "unmark all", cx))
-        .child(widgets::hint("u", "undo", cx))
-        .child(widgets::hint("s e a y", "export", cx))
-        .child(widgets::hint("esc", "back", cx))
+        .children(local.then(|| key_hint("enter", commit, "enter", cx)))
+        .children(
+            (local && app.removal_mode != RemovalMode::OwnerCleanup).then(
+                || key_hint("shift enter", "& rescan", "shift+enter", cx),
+            ),
+        )
+        .children(
+            (local && app.trash_backend.is_available())
+                .then(|| key_hint("m", "trash", "m", cx)),
+        )
+        .children(local.then(|| key_hint("p", "permanent", "p", cx)))
+        .child(key_hint("!", "unmark all", "!", cx))
+        .child(key_hint("u", "undo", "u", cx))
+        .child(
+            widgets::hint("s e a y", "export", cx)
+                .flex_shrink_0()
+                .px(space::XS)
+                .py(space::XXS),
+        )
+        .child(key_hint("esc", "back", "escape", cx))
 }
 
 /// A screen's footer band: [`dialog_footer`]'s row across the window's
@@ -8695,11 +8845,16 @@ fn savings(lower: u64, upper: u64) -> String {
 
 // ── the menu, off macOS ─────────────────────────────────────────────────
 
+/// The platform this window draws for: the pinned frame in tests, or the
+/// running system.
+fn frame_platform(pin: Option<&Frame>) -> chrome::Platform {
+    pin.map_or(chrome::Platform::current(), |frame| frame.platform)
+}
+
 /// Whether the strip carries the menu button: off macOS, where there is no
 /// global menu bar. Tests pin a frame to draw another system's strip.
 fn frame_has_app_menu(pin: Option<&Frame>) -> bool {
-    pin.map_or(crate::chrome::Platform::current(), |frame| frame.platform)
-        != crate::chrome::Platform::MacOs
+    frame_platform(pin) != chrome::Platform::MacOs
 }
 
 /// The strip's menu button: the menu bar's place off macOS.

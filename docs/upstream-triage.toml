@@ -32,9 +32,10 @@ last_triaged_date = "2026-12-13"
 [[entry]]
 commit = "8bc10da969955e42c5196f79d77853237c7fe22d"
 date = "2026-12-12"
-status = "todo"
+status = "adapted"
+pwrdisk_pr = "#209"
 title = "feat(app): port UX fixes from #95, #96, #98, and #93"
-note = "Port clickable Explore/Review keybar hints (#93), Worth a look Show more toggle up to 30 items (#98; PwrDisk already has sidebar scrollbars and pinned headers in #173), whole-volume root-crumb source picker trigger (#96; disk header already has a Source... button), and alphabetical ordering for non-recent volumes after recent roots/home (#95)."
+note = "Adapted in PwrDisk #209: clickable Explore/Linux Review keybar hints (#93), Show more/Show less toggle up to 30 items inside PwrDisk's pinned Worth a look header preserving private-bytes ranking and the 6-item MCP cap (#98), whole-volume root-crumb source picker preserving Disk accounting tooltip and Source... button (#96), and case-insensitive alphabetical ordering for non-recent volumes below recent roots and home (#95)."
 
 [[entry]]
 commit = "f7b2188a94b425d52d65f46b165f0c0f509338e0"

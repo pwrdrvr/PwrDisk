@@ -9,7 +9,8 @@ use disktree_core::tree::{Metric, Node};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, Div, ElementId, FontWeight, Hsla, InteractiveElement as _,
-    ParentElement, SharedString, Styled, div, relative,
+    ParentElement, SharedString, StatefulInteractiveElement as _, Styled, div,
+    relative,
 };
 use gpui_omarchy::ActiveTheme;
 
@@ -333,6 +334,25 @@ pub fn hint(
                 .text_color(theme.secondary)
                 .child(label.into()),
         )
+}
+
+/// A hint that can be clicked: quiet at rest like the other hints (and like
+/// [`crumb`]), revealing its hit target with a pointer and hover fill.
+pub fn hint_button(
+    id: impl Into<ElementId>,
+    keys: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    cx: &App,
+) -> gpui_kit::Stateful<Div> {
+    let theme = cx.omarchy();
+    hint(keys, label, cx)
+        .id(id)
+        .flex_shrink_0()
+        .px(space::XS)
+        .py(space::XXS)
+        .cursor_pointer()
+        .hover(|style| style.bg(theme.hover_fill()))
+        .active(|style| style.bg(theme.pressed_fill()))
 }
 
 /// A section heading inside a panel.

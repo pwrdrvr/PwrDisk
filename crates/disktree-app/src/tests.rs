@@ -19266,6 +19266,653 @@ fn snapshot_go_to_path_symlink_lexical_and_scaling_oracle(
     }
 }
 
+#[gpui_kit::test]
+fn the_volume_picker_sorts_non_recent_volumes_after_recent_roots_and_home(
+    cx: &mut TestAppContext,
+) {
+    use crate::recent_roots::Recent;
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let volume = |point: &str| Volume {
+        point: PathBuf::from(point),
+        device: None,
+        space: None,
+    };
+
+    // Without recent roots: home stays on top, drives follow by name (case-insensitive).
+    update(&view, cx, |app, cx| {
+        app.volumes_open = true;
+        app.recent_roots.clear();
+        app.finish_volume_listing(
+            Ok((
+                vec![volume("E:\\"), volume("c:\\"), volume("D:\\")],
+                Some(PathBuf::from("Z:\\home")),
+            )),
+            &[],
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(order, ["Z:\\home", "c:\\", "D:\\", "E:\\"]);
+
+    // With recent roots: present recents lead newest-first, then home, then
+    // remaining non-recent volumes sorted alphabetically (case-insensitive).
+    update(&view, cx, |app, cx| {
+        app.recent_roots = vec![
+            Recent {
+                path: PathBuf::from("/Volumes/Zeta"),
+                volume: None,
+                at: 20,
+            },
+            Recent {
+                path: PathBuf::from("/Users/me/Projects"),
+                volume: None,
+                at: 10,
+            },
+        ];
+        app.finish_volume_listing(
+            Ok((
+                vec![
+                    volume("/Volumes/Beta"),
+                    volume("/Volumes/Zeta"),
+                    volume("/Volumes/alpha"),
+                    volume("/"),
+                ],
+                Some(PathBuf::from("/Users/me")),
+            )),
+            &[
+                PathBuf::from("/Volumes/Zeta"),
+                PathBuf::from("/Users/me/Projects"),
+            ],
+            cx,
+        );
+    });
+    draw(cx);
+    read(&view, cx, |app| {
+        let order: Vec<_> = app
+            .volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(app.volumes_recent, 2);
+        assert_eq!(
+            order,
+            [
+                "/Volumes/Zeta",
+                "/Users/me/Projects",
+                "/Users/me",
+                "/",
+                "/Volumes/alpha",
+                "/Volumes/Beta",
+            ]
+        );
+    });
+
+    // When home itself is already in the mounted volumes list, it still sits
+    // first below recent roots while remaining volumes stay sorted by name.
+    update(&view, cx, |app, cx| {
+        app.recent_roots.clear();
+        app.finish_volume_listing(
+            Ok((
+                vec![
+                    volume("/mnt/zeta"),
+                    volume("/home/me"),
+                    volume("/"),
+                    volume("/mnt/Alpha"),
+                ],
+                Some(PathBuf::from("/home/me")),
+            )),
+            &[],
+            cx,
+        );
+    });
+    draw(cx);
+    let order = read(&view, cx, |app| {
+        app.volumes
+            .iter()
+            .map(|volume| volume.point.to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(order, ["/home/me", "/", "/mnt/Alpha", "/mnt/zeta"]);
+}
+
+#[gpui_kit::test]
+fn the_crumb_of_a_whole_volume_opens_the_source_picker(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+
+    // A folder with a disk above it is not a whole volume: clicking its root
+    // crumb does not open the source picker.
+    assert!(!read(&view, cx, Disktree::root_is_a_volume));
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.volumes_open));
+    // PwrDisk's Disk accounting tooltip label stays intact.
+    assert!(cx.debug_bounds("disk-accounting").is_some());
+
+    // When the scanned root is a whole volume and we are at the root, clicking
+    // its crumb opens the source picker.
+    update(&view, cx, |app, cx| {
+        app.disk_root = Some(app.root_path.clone());
+        cx.notify();
+    });
+    assert!(read(&view, cx, Disktree::root_is_a_volume));
+    draw(cx);
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // Once descended below the volume root, clicking the root crumb navigates
+    // back to the volume root instead of opening the source picker.
+    let child = read(&view, cx, |app| {
+        app.crumbs_for_path(&temp.path().join("junk"))
+            .expect("junk child")
+    });
+    update(&view, cx, |app, cx| app.go_to(child, cx));
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.crumbs.is_empty()));
+    let crumb = cx.debug_bounds("root-crumb").expect("root crumb drawn");
+    cx.simulate_click(crumb.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(read(&view, cx, |app| app.crumbs.is_empty()));
+    assert!(!read(&view, cx, |app| app.volumes_open));
+}
+
+#[gpui_kit::test]
+fn worth_a_look_show_more_expands_and_stays_pinned_while_scrolling(
+    cx: &mut TestAppContext,
+) {
+    use crate::state::{INSIGHT_LIMIT, INSIGHT_MORE};
+    use crate::toolbar::Sizes;
+    use disktree_core::sharing::{Allocation, CloneInfo};
+    use disktree_core::tree::{Draft, Metric, NodeKind, Tree, aggregate};
+
+    const MIB: u64 = 1024 * 1024;
+    let build_tree = |count: usize, clone_only: usize| {
+        let mut root = Draft::directory("fixture");
+        for index in 0..count {
+            let mut project = Draft::directory(format!("proj-{index:02}"));
+            let mut cache = Draft::directory("node_modules");
+            let bytes = (100 + (count - index) as u64) * MIB;
+            let mut file = Draft::entry("bundle.bin", NodeKind::File, bytes);
+            if index < clone_only {
+                file.allocation = Some(Box::new(Allocation {
+                    bytes,
+                    identity: None,
+                    links: 1,
+                    followed: false,
+                    clone: Some(CloneInfo {
+                        device: 1,
+                        id: (index + 1) as u64,
+                        references: 2,
+                        private_bytes: Some(0),
+                        data_bytes: bytes,
+                    }),
+                }));
+            }
+            cache.children.push(file);
+            project.children.push(cache);
+            root.children.push(project);
+        }
+        let mut tree = Tree::from(root);
+        aggregate(&mut tree, Metric::Bytes);
+        disktree_core::classify::classify(&mut tree);
+        tree
+    };
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1200.), px(640.)));
+
+    // With at most INSIGHT_LIMIT findings, Show more is not offered.
+    update(&view, cx, |app, cx| {
+        app.tree = Some(std::sync::Arc::new(build_tree(INSIGHT_LIMIT, 0)));
+        app.crumbs.clear();
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+    assert!(!read(&view, cx, |app| app.insights_has_more));
+    assert!(cx.debug_bounds("insights-more").is_none());
+
+    // With 35 findings: default lists INSIGHT_LIMIT (6) and offers Show more;
+    // clicking expands to INSIGHT_MORE (30) while keeping agent_insights at 6.
+    update(&view, cx, |app, cx| {
+        app.tree = Some(std::sync::Arc::new(build_tree(35, 0)));
+        app.crumbs.clear();
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+    assert!(read(&view, cx, |app| app.insights_has_more));
+    assert_eq!(
+        read(&view, cx, |app| app.agent_insights.len()),
+        INSIGHT_LIMIT
+    );
+    let toggle = cx
+        .debug_bounds("insights-more")
+        .expect("Show more toggle drawn");
+    cx.simulate_click(toggle.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    draw(cx);
+    assert!(read(&view, cx, |app| app.insights_all));
+    assert!(read(&view, cx, |app| app.insights_has_more));
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_MORE);
+    assert_eq!(
+        read(&view, cx, |app| app.agent_insights.clone()),
+        read(&view, cx, |app| app.insights[..INSIGHT_LIMIT].to_vec()),
+        "linked agent list must stay capped at the top INSIGHT_LIMIT"
+    );
+
+    // Scroll deep into Worth a look so its header pins at the top of the list;
+    // Show less stays clickable in the pinned header.
+    let list = cx.debug_bounds("side-panel-scroll").expect("panel scroll");
+    let worth = cx.debug_bounds("worth-section").expect("worth section");
+    let scroll_y = f32::from(worth.top() - list.top()) + 120.0;
+    update(&view, cx, |app, cx| {
+        app.panel_scroll
+            .set_offset(gpui_kit::point(px(0.), px(-scroll_y)));
+        cx.notify();
+    });
+    draw(cx);
+    let pinned = cx.debug_bounds("pinned-head").expect("worth head pinned");
+    let pinned_toggle = cx
+        .debug_bounds("insights-more-pinned")
+        .expect("Show less pinned");
+    assert!(
+        pinned.contains(&pinned_toggle.center()),
+        "Show less must sit inside the pinned header: {pinned:?} vs {pinned_toggle:?}"
+    );
+    cx.simulate_click(pinned_toggle.center(), gpui_kit::Modifiers::none());
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+    assert_eq!(read(&view, cx, |app| app.insights.len()), INSIGHT_LIMIT);
+
+    // Even when expanded, switching to Private weights or a smaller tree that
+    // leaves at most INSIGHT_LIMIT findings must not render a stale Show less.
+    update(&view, cx, |app, cx| {
+        app.insights_all = true;
+        app.tree = Some(std::sync::Arc::new(build_tree(8, 3)));
+        app.crumbs.clear();
+        app.options.apparent_size = false;
+        app.set_sizes(Sizes::Private, cx);
+        app.rebuild_insights();
+        cx.notify();
+    });
+    draw(cx);
+    if read(&view, cx, |app| app.sizes_offered(Sizes::Private)) {
+        assert_eq!(read(&view, cx, |app| app.insights.len()), 5);
+        assert!(!read(&view, cx, |app| app.insights_has_more));
+        assert!(cx.debug_bounds("insights-more").is_none());
+    }
+
+    // Starting a rescan while expanded clears insights_all and hides the toggle.
+    update(&view, cx, |app, cx| {
+        app.insights_all = true;
+        app.start_scan(cx);
+    });
+    draw(cx);
+    assert!(!read(&view, cx, |app| app.insights_all));
+    assert!(!read(&view, cx, |app| app.insights_has_more));
+    assert!(cx.debug_bounds("insights-more").is_none());
+    finish_scan(&view, cx);
+}
+
+#[gpui_kit::test]
+fn clicking_keybar_hints_runs_explore_and_linux_review_keys(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    // Wide enough that all Explore keybar hints fit in the lane.
+    cx.simulate_resize(gpui_kit::size(px(1440.), px(800.)));
+    draw(cx);
+
+    let click = |cx: &mut Window, selector: &'static str| {
+        let hint = cx.debug_bounds(selector).expect("the hint is drawn");
+        cx.simulate_click(hint.center(), gpui_kit::Modifiers::none());
+        draw(cx);
+    };
+
+    // `[ ]` draws one level deeper; past DEPTH_LIMIT (6) it wraps back to 1.
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 3);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 4);
+    update(&view, cx, |app, cx| app.adjust_depth(2, cx));
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 6);
+    click(cx, "key-depth");
+    assert_eq!(read(&view, cx, |app| app.layout_options.max_depth), 1);
+
+    // `?` opens the key list, and Escape still closes it.
+    click(cx, "key-all keys");
+    assert!(read(&view, cx, |app| app.show_help));
+    // While help is open, pressing another keybar key behind it is ignored.
+    update(&view, cx, |app, cx| app.press("c", cx));
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.show_help));
+
+    // `v` opens the source chooser, and Escape closes it.
+    click(cx, "key-volumes");
+    assert!(read(&view, cx, |app| app.volumes_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+
+    // `hjkl` is four keys and stays a plain label, not a button.
+    assert!(cx.debug_bounds("key-select").is_none());
+
+    // `space` marks the selection; `c` opens Review.
+    assert!(read(&view, cx, |app| app.marks.is_empty()));
+    click(cx, "key-mark");
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+
+    // Pin a Linux frame so Linux's Review hint bar renders on every test host.
+    let linux_frame = window_frames()
+        .into_iter()
+        .find(|(_, frame)| frame.platform == crate::chrome::Platform::Linux)
+        .expect("linux test frame")
+        .1;
+    update(&view, cx, |app, cx| {
+        app.chrome_pin = Some(linux_frame);
+        cx.notify();
+    });
+    draw(cx);
+
+    click(cx, "key-review");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    // `s e a y` is four keys and stays a plain label.
+    assert!(cx.debug_bounds("key-export").is_none());
+    click(cx, "key-permanent");
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent
+    );
+    if read(&view, cx, |app| app.trash_backend.is_available()) {
+        click(cx, "key-trash");
+        assert_eq!(read(&view, cx, |app| app.removal_mode), RemovalMode::Trash);
+    }
+    click(cx, "key-unmark all");
+    assert!(read(&view, cx, |app| app.marks.is_empty()));
+    click(cx, "key-undo");
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+    click(cx, "key-back");
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Explore);
+}
+
+/// Scaling probe + correctness oracle: rebuilding/toggling Worth a look with
+/// removed entries inside a wide directory must scale linearly (`O(F + R)`),
+/// never quadratically (`O(R * F)`), and match the exact surviving byte totals.
+#[gpui_kit::test]
+fn rebuild_insights_scales_linearly_with_wide_removed_entries(
+    cx: &mut TestAppContext,
+) {
+    use crate::marks::work;
+    use disktree_core::tree::{Draft, Metric, NodeKind, Tree, aggregate};
+
+    const MIB: u64 = 1024 * 1024;
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+
+    let measure = |n: usize, view: &Entity<Disktree>, cx: &mut Window| {
+        let removed_count = n / 2;
+        let child_bytes = 2 * MIB;
+        let expected_remaining = (n - removed_count) as u64 * child_bytes;
+        let mut root = Draft::directory("fixture");
+        let mut wide = Draft::directory(".cache");
+        for i in 0..n {
+            let mut sub = Draft::directory(format!("item-{i:04}"));
+            sub.children.push(Draft::entry(
+                "blob.bin",
+                NodeKind::File,
+                child_bytes,
+            ));
+            wide.children.push(sub);
+        }
+        root.children.push(wide);
+        // Add 7 smaller sibling caches so `insights_has_more` is true (> 6).
+        for j in 0..7 {
+            let mut proj = Draft::directory(format!("proj-{j:02}"));
+            let mut nm = Draft::directory("node_modules");
+            nm.children.push(Draft::entry(
+                "pkg.bin",
+                NodeKind::File,
+                (70 + j as u64) * MIB,
+            ));
+            proj.children.push(nm);
+            root.children.push(proj);
+        }
+        let mut tree = Tree::from(root);
+        aggregate(&mut tree, Metric::Bytes);
+        disktree_core::classify::classify(&mut tree);
+
+        update(view, cx, |app, _| {
+            app.tree = Some(std::sync::Arc::new(tree));
+            app.crumbs.clear();
+            app.removed.clear();
+            app.insights_all = false;
+            let style = app.path_style();
+            let cache_path = app.root_path.join(".cache");
+            for i in 0..removed_count {
+                app.removed.toggle(
+                    disktree_core::removal::Target {
+                        path: cache_path.join(format!("item-{i:04}")),
+                        bytes: child_bytes,
+                        is_dir: true,
+                        hidden: false,
+                    },
+                    style,
+                );
+            }
+        });
+
+        // Warm the view's `removed.crumbs` cache before resetting counters so
+        // this probe isolates `toggle_insights` / `rebuild_insights` itself.
+        draw(cx);
+        work::reset();
+        update(view, cx, Disktree::toggle_insights);
+        let resolution = work::RESOLUTION.get();
+        let below_candidates = work::BELOW_CANDIDATES.get();
+        read(view, cx, |app| {
+            assert!(app.insights_all);
+            assert!(app.insights_has_more);
+            assert_eq!(app.insights.len(), 8);
+            let wide_candidate = app
+                .insights
+                .iter()
+                .find(|c| {
+                    app.path_at(&c.crumbs)
+                        .is_some_and(|p| p == app.root_path.join(".cache"))
+                })
+                .expect(".cache candidate survives");
+            assert_eq!(wide_candidate.bytes, expected_remaining);
+            assert_eq!(wide_candidate.private, expected_remaining);
+        });
+        (resolution, below_candidates)
+    };
+
+    let (r1, b1) = measure(100, &view, cx);
+    let (r2, b2) = measure(200, &view, cx);
+    let (r4, b4) = measure(400, &view, cx);
+    // Linear O(F + R) scaling: 4n stays <= 4x of n (pre-fix O(R * F) blew up
+    // 14.3x: 2,908 -> 10,808 -> 41,608) and single-pass `below_entries` visits
+    // each removed descendant once (~n/2 + constant per sibling candidate).
+    assert!(
+        r4 <= r1.saturating_mul(4).max(1),
+        "rebuild_insights RESOLUTION grew superlinearly: n=100 -> {r1}, n=200 -> {r2}, n=400 -> {r4} (below_candidates: {b1}, {b2}, {b4})"
+    );
+    assert!(
+        r4 <= 400 * 3,
+        "rebuild_insights RESOLUTION exceeded linear O(F + R) budget at n=400: {r4}"
+    );
+    assert!(
+        b4 <= b1.saturating_mul(4).max(1) && b4 <= 400 + 32,
+        "rebuild_insights BELOW_CANDIDATES exceeded single-pass linear budget at n=400: {b1}, {b2}, {b4}"
+    );
+}
+
+/// On a machine without a Trash backend, Review's keyboard shortcut and Linux
+/// hint bar must never offer or select Trash mode; in `OwnerCleanup` mode,
+/// Linux review hints must not offer `& rescan`.
+#[gpui_kit::test]
+fn review_key_and_hints_never_select_unavailable_trash_or_cleanup_rescan(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let linux_frame = window_frames()
+        .into_iter()
+        .find(|(_, frame)| frame.platform == crate::chrome::Platform::Linux)
+        .expect("linux test frame")
+        .1;
+
+    update(&view, cx, |app, cx| {
+        app.chrome_pin = Some(linux_frame);
+        app.trash_backend = disktree_core::removal::TrashBackend::Unavailable;
+        app.removal_mode = RemovalMode::Permanent;
+        let crumbs = app
+            .crumbs_for_path(&temp.path().join("junk"))
+            .expect("junk present");
+        app.toggle_mark(&crumbs, cx);
+        app.open_review(cx);
+    });
+    draw(cx);
+    assert_eq!(read(&view, cx, |app| app.screen), Screen::Review);
+    assert!(
+        cx.debug_bounds("key-trash").is_none(),
+        "key-trash hint must not render when Trash is unavailable"
+    );
+    press(cx, "m");
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent,
+        "pressing `m` must not select unavailable Trash"
+    );
+    update(&view, cx, |app, cx| app.press("m", cx));
+    assert_eq!(
+        read(&view, cx, |app| app.removal_mode),
+        RemovalMode::Permanent,
+        "press(\"m\") must not select unavailable Trash"
+    );
+
+    // OwnerCleanup hides `& rescan` in review_actions; review_hints must match.
+    update(&view, cx, |app, cx| {
+        app.removal_mode = RemovalMode::OwnerCleanup;
+        cx.notify();
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds("key-& rescan").is_none(),
+        "OwnerCleanup must not render a clickable & rescan hint"
+    );
+}
+
+/// Clicking another Explore keybar button while the filter bar is open must
+/// not leave `find_open` swallowing subsequent keypresses.
+#[gpui_kit::test]
+fn clicking_explore_keybar_buttons_never_leaves_filter_trapping_keys(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    cx.simulate_resize(gpui_kit::size(px(1440.), px(800.)));
+    draw(cx);
+
+    let click = |cx: &mut Window, selector: &'static str| {
+        let hint = cx.debug_bounds(selector).expect("the hint is drawn");
+        cx.simulate_click(hint.center(), gpui_kit::Modifiers::none());
+        draw(cx);
+    };
+
+    // Clicking filter opens the filter bar; clicking it again closes it.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-filter");
+    assert!(!read(&view, cx, |app| app.find_open));
+
+    // Clicking volumes while filter is open closes filter so Escape returns to
+    // working Explore keys instead of typing into a stale filter bar.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-volumes");
+    assert!(read(&view, cx, |app| app.volumes_open));
+    assert!(!read(&view, cx, |app| app.find_open));
+    press(cx, "escape");
+    assert!(!read(&view, cx, |app| app.volumes_open));
+    press(cx, "?");
+    assert!(
+        read(&view, cx, |app| app.show_help),
+        "keys after closing volumes must reach Explore, not a stale filter bar"
+    );
+    press(cx, "escape");
+
+    // Clicking mark + review while filter is open also clears find_open.
+    click(cx, "key-filter");
+    assert!(read(&view, cx, |app| app.find_open));
+    click(cx, "key-mark");
+    assert!(!read(&view, cx, |app| app.find_open));
+    assert_eq!(read(&view, cx, |app| app.marks.len()), 1);
+}
+
+/// `root_is_a_volume` must agree across trailing slashes for both local and
+/// remote POSIX paths, and never claim an empty path or a child below `disk_root`.
+#[gpui_kit::test]
+fn root_is_a_volume_agrees_across_trailing_slashes_and_path_styles(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+
+    for remote in [None, Some("dev-host".to_owned())] {
+        for (mount, root, expected) in [
+            ("/", "/", true),
+            ("/", "///", true),
+            ("/mnt/data", "/mnt/data", true),
+            ("/mnt/data", "/mnt/data/", true),
+            ("/mnt/data/", "/mnt/data", true),
+            ("/mnt/data", "/mnt/data/sub", false),
+            ("/mnt/data", "/mnt/data2", false),
+            ("/mnt/data", "", false),
+        ] {
+            update(&view, cx, |app, _| {
+                app.remote.clone_from(&remote);
+                app.disk_root = Some(PathBuf::from(mount));
+                app.root_path = PathBuf::from(root);
+            });
+            assert_eq!(
+                read(&view, cx, Disktree::root_is_a_volume),
+                expected,
+                "remote={remote:?} mount={mount:?} root={root:?}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 fn restore_writable_test_tree(root: &Path) {
     use std::os::unix::fs::PermissionsExt as _;
