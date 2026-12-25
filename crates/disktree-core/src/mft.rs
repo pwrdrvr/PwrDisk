@@ -609,7 +609,7 @@ fn read_records(
                     break;
                 }
                 let buffer = buffer.bytes(usize::try_from(size).ok()?);
-                volume.seek_read_exact(buffer, offset).ok()?;
+                volume.read_exact_at_offset(buffer, offset).ok()?;
                 let chunk = parse_chunk(
                     buffer,
                     record,
@@ -652,18 +652,21 @@ fn read_at(volume: &File, offset: u64, len: usize) -> Option<Vec<u8>> {
         .checked_next_multiple_of(BLOCK)?;
     let mut buffer = Aligned::default();
     let block = buffer.bytes(usize::try_from(end - start).ok()?);
-    volume.seek_read_exact(block, start).ok()?;
+    volume.read_exact_at_offset(block, start).ok()?;
     let at = usize::try_from(offset - start).ok()?;
     block.get(at..at + len).map(<[u8]>::to_vec)
 }
 
 trait ReadExact {
-    fn seek_read_exact(&self, buffer: &mut [u8], offset: u64)
-    -> io::Result<()>;
+    fn read_exact_at_offset(
+        &self,
+        buffer: &mut [u8],
+        offset: u64,
+    ) -> io::Result<()>;
 }
 
 impl ReadExact for File {
-    fn seek_read_exact(
+    fn read_exact_at_offset(
         &self,
         mut buffer: &mut [u8],
         mut offset: u64,
@@ -849,8 +852,10 @@ fn file_name(value: &[u8], text: &mut String) -> Option<(u32, u16)> {
     }
     let units = value
         .get(0x42..0x42 + length * 2)?
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| u16::from_le_bytes(*pair));
     let start = text.len();
     text.extend(
         char::decode_utf16(units)

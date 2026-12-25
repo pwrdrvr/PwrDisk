@@ -1070,8 +1070,9 @@ fn macos_volume_roots() -> io::Result<Vec<PathBuf>> {
         .output()
         .ok()
         .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
-        .unwrap_or_default();
+        .map_or_default(|output| {
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        });
     Ok(macos_volume_roots_in(
         &String::from_utf8_lossy(&output.stdout),
         &destinations,

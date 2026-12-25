@@ -20,11 +20,23 @@ pub(super) const CHUNK_SHIFT: u32 = 22;
 /// (freed in < 1 ms) and small enough that tail slack is under 4 MiB.
 pub(super) const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: u32 = (1 << CHUNK_SHIFT) - 1;
+/// Alignment shift for packed leaf blocks inside [`ChunkedBytes`] (8 bytes).
+///
+/// Aligning leaf blocks to 8-byte units lets a 32-bit [`BlockLoc`] address
+/// 4,096 × 4 MiB = **16 GiB** of inline spillable leaf chunks (~1.1–1.4 billion
+/// files, >4× a 20 TB drive) while keeping `DirSlot` at 28 bytes.
+pub(super) const BLOCK_ALIGN_SHIFT: u32 = 3;
+const BLOCK_ALIGN: usize = 1 << BLOCK_ALIGN_SHIFT;
+const LEAF_UNIT_SHIFT: u32 = CHUNK_SHIFT - BLOCK_ALIGN_SHIFT;
+const LEAF_UNIT_MASK: u32 = (1 << LEAF_UNIT_SHIFT) - 1;
 /// Top bit of a `u32` locator marks an out-of-line block in `overflow`.
 pub(super) const OVERFLOW_BIT: u32 = 1 << 31;
-/// Maximum number of inline 4 MiB chunks addressable in 31 bits (512 × 4 MiB =
-/// 2 GiB). Past that, blocks spill cleanly into `overflow` with no hard cap.
+/// Maximum number of inline 4 MiB string chunks addressable in 31 bits
+/// (512 × 4 MiB = 2 GiB). Past that, strings fall back to `overflow`.
 pub(super) const MAX_CHUNKS: usize = 1 << (31 - CHUNK_SHIFT);
+/// Maximum number of inline 4 MiB leaf chunks addressable in 31 bits with
+/// 8-byte block alignment (4,096 × 4 MiB = 16 GiB).
+pub(super) const MAX_LEAF_CHUNKS: usize = 1 << (31 - LEAF_UNIT_SHIFT);
 
 /// Exact `u64` byte count packed into 32 bits for the common cases.
 ///
@@ -285,7 +297,13 @@ impl BlockLoc {
     pub(super) const EMPTY: Self = Self(0);
 
     const fn inline(chunk: usize, offset: usize) -> Self {
-        Self(((chunk as u32) << CHUNK_SHIFT) | (offset as u32))
+        debug_assert!(chunk < MAX_LEAF_CHUNKS);
+        debug_assert!(offset < CHUNK_SIZE);
+        debug_assert!(offset.is_multiple_of(BLOCK_ALIGN));
+        Self(
+            ((chunk as u32) << LEAF_UNIT_SHIFT)
+                | ((offset >> BLOCK_ALIGN_SHIFT) as u32),
+        )
     }
 
     const fn overflow(index: usize) -> Self {
@@ -297,11 +315,11 @@ impl BlockLoc {
     }
 
     pub(super) const fn chunk(self) -> usize {
-        (self.0 >> CHUNK_SHIFT) as usize
+        (self.0 >> LEAF_UNIT_SHIFT) as usize
     }
 
     pub(super) const fn offset(self) -> usize {
-        (self.0 & CHUNK_MASK) as usize
+        ((self.0 & LEAF_UNIT_MASK) as usize) << BLOCK_ALIGN_SHIFT
     }
 
     pub(super) const fn overflow_index(self) -> usize {
@@ -363,6 +381,9 @@ impl ChunkedBytes {
     pub(super) fn for_policy(policy: &SpillPolicy) -> Self {
         let writer = match policy {
             SpillPolicy::Off => None,
+            SpillPolicy::Auto(budget) => {
+                Some(Box::new(ChunkSpillWriter::new_auto(budget.clone())))
+            }
             SpillPolicy::Bounded(budget) => {
                 Some(Box::new(ChunkSpillWriter::new(budget.clone())))
             }
@@ -380,19 +401,24 @@ impl ChunkedBytes {
         let len = u32::try_from(block.len()).expect("block fits in u32");
         let (hdr, hdr_len) = encode_len_varint(len);
         let total = hdr_len.saturating_add(block.len());
-        // Single blocks larger than a chunk, or writes past the 2 GiB inline
-        // address space, live in exact-sized overflow buffers.
-        if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
+        // Single blocks larger than a chunk live in exact-sized overflow
+        // buffers; `MAX_LEAF_CHUNKS` is checked below only when opening a new
+        // chunk so the final inline chunk still fills completely.
+        if total > CHUNK_SIZE {
             return self.push_overflow(block);
         }
         let need_new = match self.chunks.last() {
-            Some(ByteChunk::Ram(chunk)) => chunk.len() + total > CHUNK_SIZE,
+            Some(ByteChunk::Ram(chunk)) => {
+                let pad =
+                    (BLOCK_ALIGN - (chunk.len() % BLOCK_ALIGN)) % BLOCK_ALIGN;
+                chunk.len() + pad + total > CHUNK_SIZE
+            }
             None | Some(ByteChunk::Staged { .. } | ByteChunk::Spilled(_)) => {
                 true
             }
         };
         if need_new {
-            if self.chunks.len() >= MAX_CHUNKS {
+            if self.chunks.len() >= MAX_LEAF_CHUNKS {
                 return self.push_overflow(block);
             }
             let completed = self.chunks.len();
@@ -415,10 +441,15 @@ impl ChunkedBytes {
         let ByteChunk::Ram(chunk) = &mut self.chunks[chunk_idx] else {
             unreachable!("active tail chunk is always in RAM");
         };
-        if chunk.len() + total > chunk.capacity() {
-            let next =
-                (chunk.len() + total).next_power_of_two().min(CHUNK_SIZE);
+        let pad = (BLOCK_ALIGN - (chunk.len() % BLOCK_ALIGN)) % BLOCK_ALIGN;
+        let needed = chunk.len() + pad + total;
+        if needed > chunk.capacity() {
+            let next = needed.next_power_of_two().min(CHUNK_SIZE);
             chunk.reserve_to(next);
+        }
+        if pad > 0 {
+            const ZEROS: [u8; BLOCK_ALIGN] = [0; BLOCK_ALIGN];
+            chunk.extend_from_slice(&ZEROS[..pad]);
         }
         let offset = chunk.len();
         chunk.extend_from_slice(&hdr[..hdr_len]);
@@ -631,14 +662,9 @@ impl Clone for ChunkedStrings {
 }
 
 impl ChunkedStrings {
-    /// Store `text` and return a 31-bit locator (bit 31 is always 0 so callers
-    /// can pack a discriminator tag into the top bit).
-    ///
-    /// Wait: `overflow` uses bit 30 if needed; to keep 31-bit locators clean
-    /// for callers, this returns a `u32` whose top bit is 0 for inline chunks
-    /// (up to 2 GiB) and 1 for `overflow`. Callers needing a discriminator bit
-    /// use [`Self::push_31`].
-    pub(super) fn push(&mut self, text: &str) -> u32 {
+    /// Store `text` only if it fits in the 2 GiB inline chunk space (bit 31 = 0).
+    /// Returns `None` without pushing into `overflow` when inline chunks are full.
+    pub(super) fn try_push_inline(&mut self, text: &str) -> Option<u32> {
         assert!(
             text.len() <= super::MAX_NAME_BYTES,
             "a name of {}",
@@ -649,8 +675,8 @@ impl ChunkedStrings {
         )
         .expect("name length below surrogates");
         let total = prefix.len_utf8() + text.len();
-        if total > CHUNK_SIZE || self.chunks.len() >= MAX_CHUNKS {
-            return self.push_overflow(text);
+        if total > CHUNK_SIZE {
+            return None;
         }
         let need_new = match self.chunks.last() {
             Some(StrChunk::Ram(chunk)) => chunk.len() + total > CHUNK_SIZE,
@@ -658,7 +684,7 @@ impl ChunkedStrings {
         };
         if need_new {
             if self.chunks.len() >= MAX_CHUNKS {
-                return self.push_overflow(text);
+                return None;
             }
             let initial = if self.chunks.is_empty() {
                 total.next_power_of_two().clamp(1024, CHUNK_SIZE)
@@ -680,7 +706,14 @@ impl ChunkedStrings {
         let offset = chunk.len();
         chunk.push(prefix);
         chunk.push_str(text);
-        ((chunk_idx as u32) << CHUNK_SHIFT) | (offset as u32)
+        Some(((chunk_idx as u32) << CHUNK_SHIFT) | (offset as u32))
+    }
+
+    /// Store `text` and return a `u32` locator whose top bit is 0 for inline
+    /// chunks (up to 2 GiB) and 1 for `overflow`.
+    pub(super) fn push(&mut self, text: &str) -> u32 {
+        self.try_push_inline(text)
+            .unwrap_or_else(|| self.push_overflow(text))
     }
 
     fn push_overflow(&mut self, text: &str) -> u32 {
@@ -845,5 +878,49 @@ mod tests {
         assert_eq!(strings.get(s1), "");
         assert_eq!(strings.get(s2), "hello 🦀");
         assert_eq!(strings.get(s3), long);
+    }
+
+    #[test]
+    fn block_loc_supports_16gib_leaf_chunks_past_2gib_boundary() {
+        // 8-byte alignment expands addressable inline spillable leaf chunks
+        // from 512 (2 GiB) to 4,096 (16 GiB) while keeping BlockLoc 4 bytes.
+        assert_eq!(size_of::<BlockLoc>(), 4);
+        assert_eq!(MAX_LEAF_CHUNKS, 4096);
+        for chunk_idx in [0usize, 1, 511, 512, 1024, 2048, MAX_LEAF_CHUNKS - 1]
+        {
+            for offset in [0usize, 8, 64, CHUNK_SIZE - 8] {
+                let loc = BlockLoc::inline(chunk_idx, offset);
+                assert!(
+                    !loc.is_overflow(),
+                    "chunk {chunk_idx} offset {offset} must not set OVERFLOW_BIT"
+                );
+                assert_eq!((loc.chunk(), loc.offset()), (chunk_idx, offset));
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_bytes_fills_last_inline_chunk_before_overflow() {
+        // Pre-populate MAX_LEAF_CHUNKS - 1 prior chunks with the last one full
+        // so `first` opens the final inline chunk (index 4095) with ~4 MiB free.
+        let mut prior: Vec<ByteChunk> = (0..MAX_LEAF_CHUNKS - 2)
+            .map(|_| ByteChunk::Ram(ChunkBytes::from_vec(Vec::new())))
+            .collect();
+        prior.push(ByteChunk::Ram(ChunkBytes::from_vec(vec![0u8; CHUNK_SIZE])));
+        let mut arena =
+            ChunkedBytes::from_parts(prior, Vec::new(), FxHashMap::default());
+        let first = arena.push(b"first-in-last-chunk");
+        let second = arena.push(b"second-in-last-chunk");
+        assert!(!first.is_overflow());
+        assert_eq!(first.chunk(), MAX_LEAF_CHUNKS - 1);
+        assert!(
+            !second.is_overflow(),
+            "second small block must still fit in chunk {} instead of spilling to overflow",
+            MAX_LEAF_CHUNKS - 1
+        );
+        assert_eq!(second.chunk(), MAX_LEAF_CHUNKS - 1);
+        assert_eq!(arena.get(first), b"first-in-last-chunk");
+        assert_eq!(arena.get(second), b"second-in-last-chunk");
+        assert!(arena.overflow().is_empty());
     }
 }

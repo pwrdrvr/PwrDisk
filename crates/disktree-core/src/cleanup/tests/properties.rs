@@ -11,7 +11,7 @@ use crate::test_rng::Rng;
 /// This run's seeds, `runs` of them. They start at `PWRDISK_SEED` to
 /// replay a failure, at the clock otherwise, so every run tries cases no
 /// earlier run tried.
-fn seeds(runs: u64) -> impl Iterator<Item = u64> {
+pub(super) fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     let first = std::env::var("PWRDISK_SEED")
         .ok()
         .and_then(|seed| seed.parse().ok())
@@ -25,8 +25,61 @@ fn seeds(runs: u64) -> impl Iterator<Item = u64> {
     (0..runs).map(move |run| first.wrapping_add(run))
 }
 
-fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
+pub(super) fn pick<'a, T>(rng: &mut Rng, items: &'a [T]) -> &'a T {
     &items[usize::try_from(rng.below(items.len() as u64)).expect("index")]
+}
+
+/// A directory full of leaves needs only the root pending, regardless of
+/// width or the mix of regular files and links. The fixture's destination
+/// identity tells us which links stay inside the owner scope.
+#[cfg(unix)]
+#[test]
+fn owner_preflight_does_not_queue_leaf_paths() {
+    let mut counts = Vec::new();
+    for seed in seeds(8) {
+        for width in [8, 16, 32] {
+            let rng = &mut Rng::new(seed);
+            let fixture = Fixture::new();
+            let root = fixture.dir("owner");
+            let outside = fixture.dir("outside").join("payload");
+            let inside = root.join("payload");
+            for index in 0..width {
+                let path = root.join(format!("leaf-{index}"));
+                if rng.percent(50) {
+                    std::os::unix::fs::symlink(&inside, path).unwrap();
+                } else {
+                    std::fs::write(path, b"ordinary").unwrap();
+                }
+            }
+            let mut peak = 0;
+            let entries = 1 + std::fs::read_dir(&root).unwrap().count();
+            process::check_tree_with(&root, entries, |queued| {
+                peak = peak.max(queued);
+            })
+            .expect("internal links and regular files within the cap");
+            assert!(
+                process::check_tree_with(&root, entries - 1, |_| {})
+                    .expect_err("the bound counts leaves as well")
+                    .contains("too large")
+            );
+            if counts.len() < 3 {
+                eprintln!("{width} leaves plus payload: {peak} pending paths");
+            }
+            counts.push((seed, width, peak));
+            let escape = root.join("escape");
+            std::os::unix::fs::symlink(&outside, &escape).unwrap();
+            assert!(
+                process::check_tree(&root)
+                    .expect_err("external link must refuse owner cleanup")
+                    .contains("external symlink"),
+                "seed {seed}, width {width}"
+            );
+            assert!(outside.exists());
+        }
+    }
+    for (seed, width, peak) in counts {
+        assert_eq!(peak, 1, "seed {seed}, width {width}");
+    }
 }
 
 fn count(rng: &mut Rng, low: u64, high: u64) -> usize {
@@ -98,6 +151,52 @@ fn raw_inspection_results_share_the_selection_bound() {
             }
         }
     }
+}
+
+/// The normal Review and worker preflight must accept an ordinary tree
+/// after the former two-million-entry cutoff. The counter models earlier
+/// entries in the same selection without creating millions of test files.
+#[test]
+fn raw_preflight_accepts_ordinary_tree_past_old_cutoff() {
+    let fixture = Fixture::new();
+    let path = fixture.dir("ordinary-project");
+    std::fs::write(path.join("build-output"), b"data").expect("ordinary file");
+    let caches = Caches::all_configured(&fixture.env);
+    let mut ancestor_cache = FxHashMap::default();
+    let visited = AtomicUsize::new(2_000_000);
+    let cancel = AtomicBool::new(false);
+    let metrics = WalkMetrics::new();
+    assert_eq!(
+        inspect_raw_target(
+            &target(&path),
+            &caches,
+            &mut ancestor_cache,
+            &visited,
+            RAW_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+            false,
+        ),
+        Ok(()),
+    );
+
+    let cache_project = fixture.dir("cache-project");
+    fixture.dir("cache-project/vendor/_cacache");
+    let mut ancestor_cache = FxHashMap::default();
+    let visited = AtomicUsize::new(2_000_000);
+    assert!(matches!(
+        inspect_raw_target(
+            &target(&cache_project),
+            &caches,
+            &mut ancestor_cache,
+            &visited,
+            RAW_PREFLIGHT_ENTRIES,
+            &cancel,
+            &metrics,
+            false,
+        ),
+        Err(RawRefusal::Cache(_)),
+    ));
 }
 
 /// A directory name that can hold the characters a cache root's name may
@@ -786,8 +885,12 @@ fn probing_never_runs_a_launcher_that_could_install() {
             "seed {seed}: {name} reached {reach:?}, run by {interpreter:?}, \
              linked to {target_name}"
         );
-        let resolved =
-            resolve_owner(owner, &cache, &env, &mut process::SystemProbe);
+        let resolved = resolve_owner(
+            owner,
+            &cache,
+            &env,
+            &mut process::SystemProbe::new(),
+        );
         let ran = std::fs::read_to_string(root.join("ran")).unwrap_or_default();
         let issue = resolved.expect_err(&case);
         if unsafe_launcher {
@@ -1223,7 +1326,7 @@ fn raw_inspection_reads_each_directory_once_without_entry_or_decoy_stats() {
         inspect_raw_on_current_pool(
             &[target(&root)],
             &fixture.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &metrics,
         )
     });
@@ -1353,7 +1456,7 @@ fn raw_inspection_operation_bounds_hold_over_generated_trees() {
             inspect_raw_on_current_pool(
                 &[target(&root)],
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &metrics,
             )
         });
@@ -1432,7 +1535,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
             inspect_raw_on_current_pool(
                 &targets,
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &crate::removal::WalkMetrics::default(),
             )
         });
@@ -1440,7 +1543,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
             inspect_raw_on_current_pool(
                 &targets,
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &crate::removal::WalkMetrics::default(),
             )
         });
@@ -1477,7 +1580,7 @@ fn raw_inspection_agrees_between_one_and_many_workers() {
                 inspect_raw_on_current_pool(
                     &[target(path)],
                     &fixture.env,
-                    MAX_PREFLIGHT_ENTRIES,
+                    RAW_PREFLIGHT_ENTRIES,
                     &crate::removal::WalkMetrics::default(),
                 )
             });
@@ -1654,7 +1757,7 @@ fn parallel_raw_inspection_enforces_shared_bounds_and_per_target_cancellation()
         inspect_raw_on_current_pool(
             &[target(&mark0), target(&mark1), target(&mark2)],
             &multi.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &crate::removal::WalkMetrics::default(),
         )
     });
@@ -1702,7 +1805,7 @@ fn raw_inspection_ancestor_work_is_independent_of_mark_count() {
             inspect_raw_on_current_pool(
                 &files[..n],
                 &fixture.env,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &metrics,
             )
         });
@@ -1748,7 +1851,7 @@ fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
         inspect_raw_on_current_pool_cancellable(
             &targets,
             &fixture.env,
-            MAX_PREFLIGHT_ENTRIES,
+            RAW_PREFLIGHT_ENTRIES,
             &cancel,
             &metrics,
         )
@@ -1772,6 +1875,77 @@ fn cancelled_raw_inspection_fails_closed_without_walking_tree() {
     );
 }
 
+/// Width can grow independently of the number of children buffered or
+/// scheduled. Compare both walkers to the directory count on disk.
+#[test]
+fn raw_inspection_bounds_pending_directories_as_width_grows() {
+    type Inspect = fn(
+        &Target,
+        &Caches<'_>,
+        &AtomicUsize,
+        usize,
+        &AtomicBool,
+        &WalkMetrics,
+        bool,
+    ) -> Result<(), WalkError>;
+    let backends: [(&str, Inspect); 2] = [
+        ("native", inspect_raw_tree),
+        ("portable", inspect_raw_tree_portable),
+    ];
+    for workers in [1, 4] {
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(workers)
+            .build()
+            .expect("pool");
+        let mut peaks = Vec::new();
+        for width in [16, 32, 64] {
+            let fixture = Fixture::new();
+            let root = fixture.env.home.join("wide");
+            std::fs::create_dir(&root).unwrap();
+            for index in 0..width {
+                let child = root.join(format!("branch-{index}"));
+                std::fs::create_dir(&child).unwrap();
+                std::fs::write(child.join("payload"), b"ordinary").unwrap();
+            }
+            let directories = 1 + std::fs::read_dir(&root).unwrap().count();
+            let caches = Caches::all_configured(&fixture.env);
+            for (backend, inspect) in backends {
+                let metrics = WalkMetrics::new();
+                pool.install(|| {
+                    inspect(
+                        &target(&root),
+                        &caches,
+                        &AtomicUsize::new(0),
+                        RAW_PREFLIGHT_ENTRIES,
+                        &AtomicBool::new(false),
+                        &metrics,
+                        true,
+                    )
+                })
+                .expect("ordinary directory tree");
+                assert_eq!(metrics.dir_listings(), directories);
+                peaks.push((
+                    width,
+                    backend,
+                    metrics.peak_buffered_dirs(),
+                    metrics.peak_queued_dirs(),
+                ));
+            }
+        }
+        eprintln!("{workers} workers: {peaks:?}");
+        for (width, backend, buffered, queued) in peaks {
+            assert!(
+                buffered <= 2,
+                "{backend}, width {width}: {buffered} buffered"
+            );
+            assert!(
+                queued <= 2 * (workers - 1),
+                "{backend}, width {width}: {queued} jobs queued on {workers} workers"
+            );
+        }
+    }
+}
+
 /// The portable parallel tree walker (used in production on Windows) must
 /// match the cleanable-cache oracle across generated trees, respect selection
 /// bounds, stop on cancellation, and avoid decoy shape stats.
@@ -1786,7 +1960,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let fixture = Fixture::new();
         let selected = fixture.env.home.join("portable");
         std::fs::create_dir(&selected).expect("selected");
-        let roots = recognize::roots(&fixture.env);
+        let caches = Caches::all_configured(&fixture.env);
         let mut expected_cache = false;
 
         for branch in 0..count(&mut rng, 2, 6) {
@@ -1831,9 +2005,9 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let result = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &cancel,
                 &metrics,
                 true,
@@ -1868,7 +2042,7 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let bounded = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
                 2,
                 &cancel,
@@ -1893,9 +2067,9 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         let cancelled = pool.install(|| {
             inspect_raw_tree_portable(
                 &target(&selected),
-                &roots,
+                &caches,
                 &visited,
-                MAX_PREFLIGHT_ENTRIES,
+                RAW_PREFLIGHT_ENTRIES,
                 &cancel,
                 &metrics,
                 true,
@@ -1903,5 +2077,74 @@ fn portable_raw_tree_walk_matches_oracle_and_bounds() {
         });
         assert_eq!(cancelled, Err(WalkError::Cancelled));
         assert_eq!(metrics.dir_listings(), 0);
+    }
+}
+
+/// A removal is held back exactly when Cache cleanup has something better:
+/// the owner's command for that mark, or the folder inside it to mark for
+/// one. The model is where the owner's configured cache really is.
+#[test]
+fn a_held_removal_always_has_an_owner_command_to_go_to() {
+    const PLACES: [&str; 3] = [
+        ".cache/pip",
+        "project/run/home/.cache/pip",
+        "project/vendor/relocated",
+    ];
+    const SELECTED: [&str; 7] = [
+        ".cache",
+        ".cache/pip",
+        ".cache/pip/wheels",
+        "project",
+        "project/run/home/.cache/pip",
+        "project/vendor/relocated/http-v2",
+        "project/src",
+    ];
+    let fixture = Fixture::new();
+    for place in PLACES {
+        for name in ["wheels", "http-v2"] {
+            fixture.dir(&format!("{place}/{name}"));
+        }
+    }
+    fixture.dir("project/src");
+    let elsewhere = fixture.dir("elsewhere");
+    let places = PLACES.map(|place| fixture.env.home.join(place));
+    for cache in places.iter().chain([&elsewhere]) {
+        for (name, version) in [
+            ("pip", "pip 25.0"),
+            ("pip", "pip 21.2.4"),
+            ("missing", "pip 25.0"),
+        ] {
+            let usable = name == "pip" && version == "pip 25.0";
+            let probe = fixture.probe(name, version, cache);
+            for selected in SELECTED {
+                let at = format!("{selected}, {name} {version}, {cache:?}");
+                let selected = fixture.env.home.join(selected);
+                let marked = [target(&selected)];
+                let held = check_raw_asking(&marked, &fixture, &probe);
+                let expected = usable
+                    && (selected.starts_with(cache)
+                        || cache.starts_with(&selected));
+                assert_eq!(held.is_err(), expected, "{at}: {held:?}");
+                let prepared = prepare_with(
+                    &marked,
+                    &fixture.root,
+                    fixture.env.clone(),
+                    &mut probe.clone(),
+                )
+                .expect("proposals");
+                let proposal = &prepared.proposals[0];
+                let names_folder =
+                    proposal.issue.as_ref().is_some_and(|issue| {
+                        issue.problem == Problem::NoCommand
+                            && issue.detail.contains(&format!("{cache:?}"))
+                    });
+                assert_eq!(
+                    !proposal.operations.is_empty() || names_folder,
+                    expected,
+                    "{at}: {:?}",
+                    proposal.issue
+                );
+            }
+        }
     }
 }

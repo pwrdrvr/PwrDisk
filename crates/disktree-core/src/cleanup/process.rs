@@ -33,9 +33,19 @@ impl Identity {
     }
 }
 
-pub(super) struct SystemProbe;
+pub(super) struct SystemProbe<'a> {
+    pub(super) cancel: &'a AtomicBool,
+}
 
-impl Probe for SystemProbe {
+impl SystemProbe<'static> {
+    /// A probe that only its timeout stops.
+    pub(super) const fn new() -> Self {
+        static NEVER: AtomicBool = AtomicBool::new(false);
+        Self { cancel: &NEVER }
+    }
+}
+
+impl Probe for SystemProbe<'_> {
     fn executable(
         &mut self,
         name: &str,
@@ -49,13 +59,8 @@ impl Probe for SystemProbe {
         command: &Command,
         env: &Environment,
     ) -> Result<String, String> {
-        let output = run(
-            command,
-            env,
-            &AtomicBool::new(false),
-            Duration::from_secs(10),
-        )
-        .map_err(|issue| issue.detail)?;
+        let output = run(command, env, self.cancel, Duration::from_secs(10))
+            .map_err(|issue| issue.detail)?;
         if output.len() as u64 >= OUTPUT_LIMIT {
             Err("Owner probe output exceeded its bound".into())
         } else {
@@ -343,58 +348,81 @@ fn terminate(child: &mut std::process::Child) {
 /// Owners can follow links internally. Refuse any link or volume boundary
 /// inside their actual scope, rather than assuming their traversal matches
 /// PwrDisk's unlink semantics. Bound the walk and fail closed on read errors.
-#[allow(
-    clippy::unnecessary_debug_formatting,
-    reason = "Safety errors must expose path controls"
-)]
 pub(super) fn check_tree(root: &Path) -> Result<(), String> {
+    check_tree_with(root, super::MAX_OWNER_PREFLIGHT_ENTRIES, |_| {})
+}
+
+pub(super) fn check_tree_with(
+    root: &Path,
+    maximum: usize,
+    mut queued: impl FnMut(usize),
+) -> Result<(), String> {
     let volume =
         crate::space::device_for(root).ok_or("Cannot identify cache volume")?;
+    let too_large = || {
+        "Cache is too large for bounded owner preflight; inspect manually"
+            .to_owned()
+    };
+    // Count the root and every listed child exactly once, even when the
+    // child is checked on the spot and never joins the directory queue.
+    let mut remaining = maximum.checked_sub(1).ok_or_else(too_large)?;
     let mut pending = vec![root.to_owned()];
-    let mut visited = 0;
+    queued(pending.len());
     while let Some(path) = pending.pop() {
-        visited += 1;
-        if visited > super::MAX_PREFLIGHT_ENTRIES {
-            return Err("Cache is too large for bounded owner preflight; inspect manually".into());
+        // A queued directory can change before we reach it. Check its
+        // current type again before opening it.
+        if !check_owner_entry(&path, root)? {
+            continue;
         }
-        let meta = std::fs::symlink_metadata(&path)
-            .map_err(|error| error.to_string())?;
-        if meta.is_symlink() {
-            if path == root {
-                return Err(
-                    "Owner cache scope is a symlink; inspect its actual root"
-                        .into(),
-                );
-            }
-            let destination =
-                std::fs::canonicalize(&path).map_err(|error| {
-                    format!("Cannot resolve cache symlink: {error}")
-                })?;
-            let real_root = std::fs::canonicalize(root)
-                .map_err(|error| error.to_string())?;
-            if !destination.starts_with(real_root) {
-                return Err(format!(
-                    "Owner scope contains an external symlink: {path:?}; inspect manually"
-                ));
-            }
+        if crate::space::device_for(&path).as_deref() != Some(volume.as_str()) {
+            return Err("Owner scope crosses a volume boundary".into());
         }
-        if meta.is_dir() {
-            if crate::space::device_for(&path).as_deref()
-                != Some(volume.as_str())
+        for entry in
+            std::fs::read_dir(&path).map_err(|error| error.to_string())?
+        {
+            remaining = remaining.checked_sub(1).ok_or_else(too_large)?;
+            let entry = entry.map_err(|error| error.to_string())?;
+            let child = entry.path();
+            // The listed type is only a scheduling hint. Any queued path
+            // gets a fresh metadata check before it can be traversed.
+            if entry.file_type().is_ok_and(|kind| kind.is_dir())
+                || check_owner_entry(&child, root)?
             {
-                return Err("Owner scope crosses a volume boundary".into());
-            }
-            for entry in
-                std::fs::read_dir(&path).map_err(|error| error.to_string())?
-            {
-                if visited + pending.len() >= super::MAX_PREFLIGHT_ENTRIES {
-                    return Err("Cache is too large for bounded owner preflight; inspect manually".into());
-                }
-                pending.push(entry.map_err(|error| error.to_string())?.path());
+                pending.push(child);
+                queued(pending.len());
             }
         }
     }
     Ok(())
+}
+
+/// Check symlink containment and say whether inspection should descend.
+#[allow(
+    clippy::unnecessary_debug_formatting,
+    reason = "Safety errors must expose path controls"
+)]
+fn check_owner_entry(path: &Path, root: &Path) -> Result<bool, String> {
+    let meta =
+        std::fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if meta.is_symlink() {
+        if path == root {
+            return Err(
+                "Owner cache scope is a symlink; inspect its actual root"
+                    .into(),
+            );
+        }
+        let destination = std::fs::canonicalize(path).map_err(|error| {
+            format!("Cannot resolve cache symlink: {error}")
+        })?;
+        let real_root =
+            std::fs::canonicalize(root).map_err(|error| error.to_string())?;
+        if !destination.starts_with(real_root) {
+            return Err(format!(
+                "Owner scope contains an external symlink: {path:?}; inspect manually"
+            ));
+        }
+    }
+    Ok(meta.is_dir())
 }
 
 /// Whether [`check_in_use`] can look at running processes here.

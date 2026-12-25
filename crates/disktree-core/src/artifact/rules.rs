@@ -117,7 +117,7 @@ fn language_layout(
             .get(i + offset)
             .is_some_and(|s| s.eq_ignore_ascii_case(value))
     };
-    let next = parts.get(i + 1).map(|s| lowered(s)).unwrap_or_default();
+    let next = parts.get(i + 1).map_or_default(|s| lowered(s));
     if lower == "library"
         && next == "developer"
         && at(2, "xcode")
@@ -208,9 +208,8 @@ pub(super) fn classify_parts(
             lower.as_ref(),
             ".cache" | "library" | ".local" | "appdata" | ".npm"
         ) {
-            let next = parts.get(i + 1).map(|s| lowered(s)).unwrap_or_default();
-            let after =
-                parts.get(i + 2).map(|s| lowered(s)).unwrap_or_default();
+            let next = parts.get(i + 1).map_or_default(|s| lowered(s));
+            let after = parts.get(i + 2).map_or_default(|s| lowered(s));
             let cache_tool = if lower == ".cache" {
                 Some(i + 1)
             } else if lower == "library" && next == "caches" {
@@ -258,9 +257,8 @@ pub(super) fn classify_parts(
                 | ".tox"
                 | "obj"
         ) {
-            let next = parts.get(i + 1).map(|s| lowered(s)).unwrap_or_default();
-            let after =
-                parts.get(i + 2).map(|s| lowered(s)).unwrap_or_default();
+            let next = parts.get(i + 1).map_or_default(|s| lowered(s));
+            let after = parts.get(i + 2).map_or_default(|s| lowered(s));
             // Only generated/cache children, not whole tool homes.
             match lower.as_ref() {
                 ".yarn" => {
@@ -305,10 +303,8 @@ pub(super) fn classify_parts(
                         .get(lib)
                         .is_some_and(|s| s.eq_ignore_ascii_case("lib"))
                     {
-                        let version = parts
-                            .get(lib + 1)
-                            .map(|s| lowered(s))
-                            .unwrap_or_default();
+                        let version =
+                            parts.get(lib + 1).map_or_default(|s| lowered(s));
                         let packages = if version == "site-packages" {
                             Some(lib + 1)
                         } else if version.strip_prefix("python").is_some_and(
@@ -365,7 +361,7 @@ pub(super) fn classify_parts(
         if lower == "target" {
             // Match only tool-specific subtrees, never a whole ambiguous
             // target/profile tree or an ancestor's project language.
-            let next = parts.get(i + 1).map(|s| lowered(s)).unwrap_or_default();
+            let next = parts.get(i + 1).map_or_default(|s| lowered(s));
             let scala = next.strip_prefix("scala-").is_some_and(|version| {
                 let mut components = version.split('.');
                 let major = components.next().unwrap_or_default();
@@ -433,6 +429,29 @@ pub(super) fn classify_parts(
                 })
             {
                 return Some((profile + 3, Artifact::RustTarget));
+            }
+            // Cargo 1.100's build-dir layout nests the hash a level down,
+            // `build/<crate>/<hash>/` holding `fingerprint/` and `out/`. The
+            // 16-hex hash is what tells it from a folder named `build/src`.
+            if parts.get(profile).is_some_and(|s| {
+                s.eq_ignore_ascii_case("debug")
+                    || s.eq_ignore_ascii_case("release")
+            }) && parts
+                .get(profile + 1)
+                .is_some_and(|s| s.eq_ignore_ascii_case("build"))
+                && parts.get(profile + 2).is_some_and(|name| {
+                    name.as_bytes().first().is_some_and(|b| {
+                        b.is_ascii_alphanumeric() || *b == b'_'
+                    }) && name.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+                    })
+                })
+                && parts.get(profile + 3).is_some_and(|hash| {
+                    hash.len() == 16
+                        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                })
+            {
+                return Some((profile + 4, Artifact::RustTarget));
             }
             continue;
         }

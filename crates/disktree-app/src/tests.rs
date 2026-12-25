@@ -1302,7 +1302,7 @@ fn the_window_draws_a_treemap_with_tiles(cx: &mut TestAppContext) {
     let (size, tiles) = update(&view, cx, |app, _| {
         (
             app.treemap_size.get(),
-            app.layout().map(<[Tile]>::len).unwrap_or_default(),
+            app.layout().map_or_default(<[Tile]>::len),
         )
     });
     assert!(size.width > px(0.), "treemap width {size:?}");
@@ -1332,7 +1332,7 @@ fn the_first_scan_shows_what_it_is_doing_then_the_treemap(
 
     let (tiles, selected, hidden_present) = update(&view, cx, |app, _| {
         (
-            app.layout().map(<[Tile]>::len).unwrap_or_default(),
+            app.layout().map_or_default(<[Tile]>::len),
             app.selected.is_some(),
             app.tree().is_some_and(|tree| {
                 tree.children().iter().any(|c| c.name().starts_with('.'))
@@ -1602,7 +1602,7 @@ fn a_parents_name_gets_its_own_band_above_its_children(
 
     let (band, lowest_child_top, bands_in_mosaic) =
         update(&view, cx, |app, _| {
-            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
             let parent = tiles
                 .iter()
                 .find(|tile| tile.crumbs() == [1])
@@ -2097,7 +2097,7 @@ fn typing_filters_live_and_enter_shows_only_the_matches(
     draw(cx);
     let names_drawn = |view: &Entity<Disktree>, cx: &mut Window| {
         update(view, cx, |app, _| {
-            let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+            let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
             tiles
                 .iter()
                 .filter_map(|tile| app.node_at(tile.crumbs()))
@@ -3062,7 +3062,7 @@ fn the_panel_skips_a_parent_crossed_between_its_children(
             };
             on = Some((crumbs.clone(), stayed));
             if !gutter || stayed >= HOVER_SETTLE {
-                shown = crumbs.clone();
+                shown = crumbs;
             }
             assert_eq!(
                 read(&view, cx, Disktree::panel_target),
@@ -5582,7 +5582,7 @@ fn after_descending_every_tile_is_inside_the_directory_drawn(
         // The frame once the move has landed. Mid-move the level left is
         // still drawn, sliding out around junk as it grows.
         app.transition = None;
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         let paths: Vec<_> = tiles
             .iter()
             .filter_map(|tile| app.path_at(tile.crumbs()))
@@ -5925,7 +5925,7 @@ fn marking_a_directory_marks_everything_inside_it(cx: &mut TestAppContext) {
     // "covered", which paints the same fill and label.
     let mosaic = update(&view, cx, |app, _| app.prepare());
     let (inside, covered) = update(&view, cx, |app, _| {
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         let inside: Vec<bool> = tiles
             .iter()
             .zip(&mosaic.tiles)
@@ -6336,19 +6336,26 @@ fn restart_arguments_parse_back_to_the_same_scan() {
     let changed = ScanOptions {
         apparent_size: true,
         spill: SpillPolicy::Bounded(SpillBudget {
-            dir: Some(scratch),
+            dir: Some(scratch.clone()),
             ..SpillBudget::default()
         }),
         ..blocks
     };
-    let saved_scratch = temp.path().join("saved spill scratch");
-    std::fs::create_dir(&saved_scratch).expect("mkdir saved scratch");
-    let saved_scratch =
-        dunce::canonicalize(&saved_scratch).expect("canonical saved scratch");
-    let saved_on = crate::spill::SpillSettings {
-        enabled: true,
-        dir: Some(saved_scratch),
+    let auto_dir = ScanOptions {
+        spill: SpillPolicy::Auto(SpillBudget {
+            dir: Some(scratch.clone()),
+            ..SpillBudget::default()
+        }),
+        ..ScanOptions::default()
     };
+    let explicit_off = ScanOptions {
+        spill: SpillPolicy::Off,
+        ..ScanOptions::default()
+    };
+    let base_bounded = SpillPolicy::Bounded(SpillBudget {
+        dir: Some(scratch),
+        ..SpillBudget::default()
+    });
     // Private weights are a Sizes choice, not a scan option: they come
     // back on the command line too, and under apparent sizes, which have
     // no private figure, they read as Apparent.
@@ -6356,14 +6363,16 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         (changed, false, 5, Sizes::Apparent),
         (blocks.clone(), true, 4, Sizes::Private),
         (blocks, false, 2, Sizes::Allocated),
+        (auto_dir, false, 3, Sizes::Allocated),
+        (explicit_off, false, 1, Sizes::Allocated),
         (ScanOptions::default(), true, 1, Sizes::Private),
         (ScanOptions::default(), false, 1, Sizes::Allocated),
     ] {
         let args = crate::state::restart_args(&options, private, depth, &root);
-        let parsed = crate::parse_args_with_saved(
+        let parsed = crate::parse_args_with_base(
             args.into_iter(),
             crate::power::PowerEfficiency::default(),
-            saved_on.clone(),
+            base_bounded.clone(),
         )
         .expect("parses");
         assert_eq!(parsed.sizes, Some(sizes));
@@ -6401,7 +6410,7 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         );
     }
 
-    // An unavailable saved scratch folder (for example an unmounted external
+    // An unavailable explicit scratch folder (for example an unmounted external
     // volume) must still launch cleanly after Restart as Administrator and
     // stay in RAM rather than failing CLI validation or spilling to boot temp.
     let unavailable = ScanOptions {
@@ -6412,10 +6421,10 @@ fn restart_arguments_parse_back_to_the_same_scan() {
         ..ScanOptions::default()
     };
     let args = crate::state::restart_args(&unavailable, false, 3, &root);
-    let parsed = crate::parse_args_with_saved(
+    let parsed = crate::parse_args_with_base(
         args.into_iter(),
         crate::power::PowerEfficiency::default(),
-        saved_on,
+        base_bounded,
     )
     .expect("unavailable scratch dir still launches");
     assert_eq!(parsed.options.spill, SpillPolicy::Off);
@@ -9140,6 +9149,7 @@ fn the_removal_list_follows_the_item_in_hand_like_the_live_log(
                     ),
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -10806,6 +10816,7 @@ fn the_follow_pill_hides_the_row_under_it(cx: &mut TestAppContext) {
                     reclaim: None,
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -11901,7 +11912,7 @@ fn more_steps_depth_in_place_when_the_stepper_folds(cx: &mut TestAppContext) {
 /// The names the mosaic lays out, top to bottom of the tree.
 fn laid_out(view: &Entity<Disktree>, cx: &mut Window) -> Vec<String> {
     update(view, cx, |app, _| {
-        let tiles = app.layout().map(<[Tile]>::to_vec).unwrap_or_default();
+        let tiles = app.layout().map_or_default(<[Tile]>::to_vec);
         tiles
             .iter()
             .filter_map(|tile| app.node_at(tile.crumbs()))
@@ -12412,6 +12423,7 @@ fn the_marked_total_is_pinned_above_the_disk_with_the_review(
 
 /// Preparation yields to the window; confirmation leaves fresh recursive
 /// inspection to the removal worker, which must still refuse new caches.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn raw_inspection_prepares_off_thread_and_execution_rechecks(
     cx: &mut TestAppContext,
@@ -12421,6 +12433,10 @@ fn raw_inspection_prepares_off_thread_and_execution_rechecks(
     cx.update(init);
     let temp = fixture();
     let (view, cx) = view_over(temp.path(), cx);
+    let bin = mock_uv(&temp.path().join("junk/deeper"));
+    update(&view, cx, |app, _| {
+        app.cleanup_path = Some(bin.path().display().to_string());
+    });
     let sockets = socket_dir();
     #[cfg(not(windows))]
     let socket = sockets.path().join("inspection.sock");
@@ -12500,6 +12516,7 @@ fn raw_inspection_prepares_off_thread_and_execution_rechecks(
 /// Review must agree with the worker's recursive oracle before consent.
 /// Unmarking a relocated cache must leave unrelated marks removable on
 /// every platform, including those without cleanup's Delete files option.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
     cx: &mut TestAppContext,
@@ -12510,6 +12527,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
     std::fs::create_dir_all(cache.parent().expect("parent")).unwrap();
     std::fs::write(&cache, b"cache payload").unwrap();
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join("project/vendor"));
     update(&view, cx, |app, cx| {
         for name in ["project", "junk"] {
             let crumbs = child_crumbs(app, &[], name);
@@ -12517,9 +12535,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
         }
         app.removal_mode = RemovalMode::Permanent;
         // Differential oracle: this is the check the worker would run.
-        assert!(
-            disktree_core::cleanup::check_raw(&app.plan().targets).is_err()
-        );
+        assert!(owner_would_clean(app));
         app.open_review(cx);
     });
     cx.run_until_parked();
@@ -12570,6 +12586,7 @@ fn review_routes_relocated_cache_before_confirmation_and_removes_unrelated_mark(
 /// Differential oracle: Review and the worker agree across names, layouts,
 /// nesting depths and ordinary build output. Pending inspection grants no
 /// confirmation, even if commit is called without the disabled button.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_inspection_agrees_with_worker_for_relocated_layouts(
     cx: &mut TestAppContext,
@@ -12595,13 +12612,16 @@ fn review_inspection_agrees_with_worker_for_relocated_layouts(
         }
     }
     let (view, cx) = view_over(temp.path(), cx);
+    // Only npm is installed, and its configured cache is that one copy:
+    // everything else that looks like a cache is an ordinary removal.
+    let _npm = npm_cleans(&view, cx, &temp.path().join("npm"));
     for (name, _) in layouts {
         let refused = update(&view, cx, |app, cx| {
             app.clear_marks(cx);
             let crumbs = child_crumbs(app, &[], name);
             app.toggle_mark(&crumbs, cx);
-            let refused =
-                disktree_core::cleanup::check_raw(&app.plan().targets).is_err();
+            let refused = owner_would_clean(app);
+            assert_eq!(refused, *name == "npm", "{name}");
             app.removal_mode = RemovalMode::Permanent;
             app.open_review(cx);
             app.commit(false, cx);
@@ -12624,8 +12644,170 @@ fn review_inspection_agrees_with_worker_for_relocated_layouts(
     }
 }
 
+/// Random sequences of what a person does around Review, with background
+/// inspections finishing at different points between the steps. The model
+/// is one fact per mark: only `.npm` is a cache npm would clean. No order
+/// lets a held mark reach a confirmation, and once the inspection is in,
+/// the hint and the script export agree with the model.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn review_never_confirms_a_held_cache_under_any_order_of_steps(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    npm_cache(temp.path());
+    npm_cache(&temp.path().join("project/run/home"));
+    let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
+    let seed = std::env::var("PWRDISK_SEED")
+        .ok()
+        .and_then(|seed| seed.parse().ok())
+        .unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        });
+    // A linear congruential step is random enough to pick the next one.
+    let mut state: u64 = seed;
+    let mut next = |bound: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % bound
+    };
+    // In Trash mode a commit is already the removal.
+    update(&view, cx, |app, _| {
+        app.removal_mode = RemovalMode::Permanent;
+    });
+    let (mut confirmed, mut held) = (0, 0);
+    for step in 0..300 {
+        let action = next(8);
+        let name = [".npm", "project", "junk"]
+            [usize::try_from(next(3)).expect("index")];
+        update(&view, cx, |app, cx| match action {
+            0..=2 => {
+                app.cancel_delete(cx);
+                let crumbs = child_crumbs(app, &[], name);
+                app.toggle_mark(&crumbs, cx);
+            }
+            3 => app.open_review(cx),
+            4 => app.removal_mode = RemovalMode::Permanent,
+            5 => app.prepare_raw_inspection(cx),
+            _ => app.commit(false, cx),
+        });
+        // Half the steps leave the inspection running into the next one.
+        let settled = next(2) == 0;
+        if settled {
+            cx.run_until_parked();
+        }
+        update(&view, cx, |app, _| {
+            let at = format!("seed {seed}, step {step}, action {action}");
+            let marks = app.marks.items();
+            let holds = marks.iter().any(|mark| mark.path.ends_with(".npm"));
+            assert!(app.run.is_none(), "{at}: nothing was confirmed");
+            if app.confirm_open && app.removal_mode == RemovalMode::Permanent {
+                confirmed += 1;
+                assert!(!holds, "{at}: a held cache can be confirmed");
+            }
+            let Some(found) =
+                app.raw_inspection_found_cache(&app.plan().targets)
+            else {
+                return;
+            };
+            if marks.is_empty() {
+                return;
+            }
+            held += usize::from(found);
+            assert_eq!(found, holds, "{at}");
+            assert_eq!(app.raw_inspection_hint().is_some(), holds, "{at}");
+            if app.removal_mode == RemovalMode::Permanent {
+                assert_eq!(app.export_text(true).is_err(), holds, "{at}");
+            }
+        });
+    }
+    assert!(confirmed > 0, "seed {seed}: never confirmed anything");
+    assert!(held > 0, "seed {seed}: never held anything back");
+    assert!(temp.path().join("junk/blob.bin").exists());
+}
+
+/// Leaving Review cancels an abandoned walk. A completed inspection for
+/// the same marks stays reusable when Review reopens.
+#[gpui_kit::test]
+fn leaving_review_cancels_pending_inspection_and_keeps_completed_result(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let escape = gpui_kit::KeyDownEvent {
+        keystroke: gpui_kit::Keystroke::parse("escape").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        for attempt in 0..3 {
+            app.open_review(cx);
+            assert!(app.raw_inspection.is_some());
+            app.on_key_down(&escape, cx);
+            assert_eq!(app.screen, Screen::Explore);
+            assert!(app.raw_inspection.is_none(), "abandoned walk {attempt}");
+        }
+    });
+    cx.run_until_parked();
+    update(&view, cx, Disktree::open_review);
+    cx.run_until_parked();
+    update(&view, cx, |app, cx| {
+        assert!(app.raw_inspection_hint().is_none());
+        app.on_key_down(&escape, cx);
+        assert_eq!(app.screen, Screen::Explore);
+        app.open_review(cx);
+        assert!(app.raw_inspection_hint().is_none(), "reuse the result");
+        assert!(app.run.is_none());
+    });
+}
+
+/// A successful linked Show exits Review and cancels its unfinished walk.
+/// A missing path leaves Review and its pending inspection intact.
+#[gpui_kit::test]
+fn linked_show_cancels_pending_review_inspection(cx: &mut TestAppContext) {
+    use disktree_link::{Request, Response};
+
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        let junk = child_crumbs(app, &[], "junk");
+        app.toggle_mark(&junk, cx);
+        app.open_review(cx);
+        let root = app.root_path.clone();
+        let missing = Request::Show {
+            path: root.join("absent"),
+            root: root.clone(),
+        };
+        assert!(matches!(
+            app.answer_agent(&missing, cx),
+            Response::Error { .. }
+        ));
+        assert_eq!(app.screen, Screen::Review);
+        assert!(app.raw_inspection.is_some());
+        let known = Request::Show {
+            path: root.join("keep"),
+            root,
+        };
+        assert!(matches!(app.answer_agent(&known, cx), Response::Ok));
+        assert_eq!(app.screen, Screen::Explore);
+        assert_eq!(app.marks.len(), 1);
+        assert!(app.raw_inspection.is_none());
+    });
+}
+
 /// A result from an old selection or tree cannot change the mode, permit
 /// confirmation or authorize removal of a later selection.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn review_inspection_discards_replaced_selection_and_scan(
     cx: &mut TestAppContext,
@@ -12634,6 +12816,7 @@ fn review_inspection_discards_replaced_selection_and_scan(
     let temp = fixture();
     npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let cache = child_crumbs(app, &[], ".npm");
         app.toggle_mark(&cache, cx);
@@ -12805,12 +12988,14 @@ fn review_keeps_raw_mode_when_inspection_fails_for_non_cache_reason(
 }
 
 /// Exporting a cache selection cannot substitute raw deletion for its owner.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn cache_exports_keep_marks_and_refuse_raw_scripts(cx: &mut TestAppContext) {
     cx.update(init);
     let temp = fixture();
     let selected = npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let file = app
             .crumbs_for_path(
@@ -12855,6 +13040,7 @@ fn cache_exports_keep_marks_and_refuse_raw_scripts(cx: &mut TestAppContext) {
 }
 
 /// Cache classification steers review, but grants no generic deletion.
+#[cfg(unix)]
 #[gpui_kit::test]
 fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     cx: &mut TestAppContext,
@@ -12863,6 +13049,7 @@ fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     let temp = fixture();
     let blob = npm_cache(temp.path());
     let (view, cx) = view_over(temp.path(), cx);
+    let _npm = npm_cleans(&view, cx, &temp.path().join(".npm"));
     update(&view, cx, |app, cx| {
         let cache = app
             .crumbs_for_path(&npm_cache_dir(&app.root_path))
@@ -12900,6 +13087,63 @@ fn cache_review_requires_owner_preview_and_never_falls_back_to_raw_removal(
     });
     draw(cx);
     assert!(blob.exists());
+    assert!(temp.path().join("junk/blob.bin").exists());
+}
+
+/// Worktrees whose runs left copies of tool caches under a fake home: no
+/// installed owner would clean those, so Review keeps the person's mode,
+/// exports a script, and Permanent deletes them.
+#[gpui_kit::test]
+fn a_worktree_with_a_copied_cache_is_deleted_like_any_other(
+    cx: &mut TestAppContext,
+) {
+    cx.update(init);
+    let temp = fixture();
+    let home = temp.path().join("project/.eval/runs/stage1/profile/home");
+    for path in [
+        ".cache/pip/wheels/blob",
+        ".cache/pip/http-v2/blob",
+        ".npm/_cacache/content-v2/blob",
+    ] {
+        let file = home.join(path);
+        std::fs::create_dir_all(file.parent().expect("parent")).unwrap();
+        std::fs::write(file, vec![b'x'; 10_000]).unwrap();
+    }
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        let project = child_crumbs(app, &[], "project");
+        app.toggle_mark(&project, cx);
+        app.removal_mode = RemovalMode::Permanent;
+        app.open_review(cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    let epoch = update(&view, cx, |app, cx| {
+        assert_eq!(app.raw_inspection_hint(), None);
+        assert_eq!(app.removal_mode, RemovalMode::Permanent);
+        app.export_text(true).expect("an ordinary script");
+        app.commit(false, cx);
+        assert!(app.confirm_open, "{:?}", app.notice());
+        app.confirm_delete(cx);
+        assert_eq!(app.screen, Screen::Running, "{:?}", app.notice());
+        app.run_epoch
+    });
+    let mut done = false;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done = update(&view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            app.screen == Screen::Done
+        });
+        if done {
+            break;
+        }
+    }
+    assert!(done, "the removal finished");
+    read(&view, cx, |app| {
+        assert_eq!(app.run_list.totals().failed, 0, "{:?}", app.notice());
+    });
+    assert!(!temp.path().join("project").exists());
     assert!(temp.path().join("junk/blob.bin").exists());
 }
 
@@ -14314,6 +14558,7 @@ fn taking_a_bar_stops_a_list_from_following(cx: &mut TestAppContext) {
                     reclaim: None,
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -15061,6 +15306,49 @@ fn uv_layout(root: &Path) {
     .expect("uv tag");
 }
 
+/// Install a fixture npm for `view` whose configured cache is `root`, so
+/// npm would clean `root/_cacache`. Keep the result while it is needed.
+#[cfg(unix)]
+fn npm_cleans(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    root: &Path,
+) -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = tempfile::TempDir::new().expect("fixture bin");
+    // PwrDisk runs npm only through its own npm-cli.js.
+    let cli = bin.path().join("npm-cli.js");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\nhere=${0%/*}\ncase \"$1 $2\" in\n  '--version ') printf '%s\\n' '11.6.2';;\n  'config get') /bin/cat \"$here/cache-root\";;\n  *) exit 97;;\nesac\n",
+    )
+    .expect("mock npm");
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o755))
+        .expect("executable");
+    std::os::unix::fs::symlink(&cli, bin.path().join("npm")).expect("npm");
+    std::fs::write(
+        bin.path().join("cache-root"),
+        format!("{}\n", root.display()),
+    )
+    .expect("cache root");
+    update(view, cx, |app, _| {
+        app.cleanup_path = Some(bin.path().display().to_string());
+    });
+    bin
+}
+
+/// The removal worker's own answer for the current marks.
+#[cfg(unix)]
+fn owner_would_clean(app: &Disktree) -> bool {
+    disktree_core::cleanup::inspect_raw_cancellable(
+        &app.plan().targets,
+        app.cleanup_path.as_deref(),
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+    .iter()
+    .any(Result::is_err)
+}
+
 /// Where `npm_cache` puts npm's package cache under `root`, joined part by
 /// part so it reads the same as a scanned path on Windows.
 fn npm_cache_dir(root: &Path) -> PathBuf {
@@ -15709,16 +15997,14 @@ fn size_units_settings_apply_and_save_every_choice(cx: &mut TestAppContext) {
     }
 }
 
-/// Settings › General › Memory persists disk-spill choices, updates any open
-/// window for the next scan, and keeps scratch paths out of Diagnostics.
+/// Disk spilling is self-configuring and automatic by default: Settings ›
+/// General has no manual spill-directory or budget controls, while Settings ›
+/// Diagnostics reports privacy-safe spill status without exposing paths.
 #[gpui_kit::test]
-fn disk_spill_settings_apply_save_and_notify_open_window(
+fn disk_spill_is_automatic_without_settings_ui_and_private_in_diagnostics(
     cx: &mut TestAppContext,
 ) {
-    use crate::settings::{
-        Pane, SPILL_CHOOSE_ID, SPILL_RESET_ID, SettingsWindow,
-    };
-    use crate::spill::{self, SpillMode, SpillSettings};
+    use crate::settings::{Pane, SettingsWindow};
     use disktree_core::tree::{SpillBudget, SpillPolicy};
 
     cx.update(init);
@@ -15726,167 +16012,44 @@ fn disk_spill_settings_apply_save_and_notify_open_window(
     let scratch_holder = removable_tempdir();
     let scratch = scratch_holder.path().join("private-spill-scratch");
     std::fs::create_dir(&scratch).expect("scratch dir");
-    let settings_dir = tempfile::tempdir().expect("settings dir");
 
     let (main, _) = view_over(temp.path(), cx);
-    let (settings, cx) = cx.add_window_view(|_, cx| {
-        let mut view = SettingsWindow::new(Pane::General, cx);
-        view.updates_dir = Some(settings_dir.path().to_path_buf());
-        view.reload_spill();
-        view
-    });
+    let (settings, cx) =
+        cx.add_window_view(|_, cx| SettingsWindow::new(Pane::General, cx));
     draw(cx);
-    assert!(cx.debug_bounds("disk-spill").is_some());
-    assert!(cx.debug_bounds("disk-spill-dir").is_some());
-    assert!(cx.debug_bounds(SPILL_CHOOSE_ID).is_some());
-    assert!(cx.debug_bounds(SPILL_RESET_ID).is_none());
-    assert_eq!(
-        main.read_with(cx, |app, _| app.options.spill.clone()),
-        SpillPolicy::Off
+    assert!(
+        cx.debug_bounds("disk-spill").is_none(),
+        "Settings > General must not expose manual disk-spill toggles"
     );
-
-    // Enable Bounded spill -> persists and notifies the main window.
-    settings.update(cx, |view, cx| {
-        view.pick_disk_spill(SpillMode::Bounded, cx);
-    });
-    draw(cx);
-    assert!(settings.read_with(cx, |view, _| view.note.is_none()));
-    assert_eq!(
-        spill::load(Some(settings_dir.path())).expect("saved"),
-        SpillSettings {
-            enabled: true,
-            dir: None,
-        }
+    assert!(
+        cx.debug_bounds("disk-spill-dir").is_none(),
+        "Settings > General must not expose manual scratch-folder pickers"
     );
     assert_eq!(
         main.read_with(cx, |app, _| app.options.spill.clone()),
-        SpillPolicy::Bounded(SpillBudget::default())
-    );
-
-    // Pick a custom scratch folder -> shows Use default, persists, updates
-    // main window, and never leaks the folder into Diagnostics.
-    settings.update(cx, |view, cx| {
-        view.pick_spill_dir(Some(scratch.clone()), cx);
-    });
-    draw(cx);
-    assert!(settings.read_with(cx, |view, _| view.note.is_none()));
-    assert!(cx.debug_bounds(SPILL_RESET_ID).is_some());
-    assert_eq!(
-        spill::load(Some(settings_dir.path())).expect("saved dir"),
-        SpillSettings {
-            enabled: true,
-            dir: Some(scratch.clone()),
-        }
-    );
-    assert_eq!(
-        main.read_with(cx, |app, _| app.options.spill.clone()),
-        SpillPolicy::Bounded(SpillBudget {
-            dir: Some(scratch.clone()),
-            ..SpillBudget::default()
-        })
+        SpillPolicy::Auto(SpillBudget::default())
     );
     let report = settings.read_with(cx, |view, _| view.diagnostics.report());
     assert!(
-        report.contains("Disk spill: Off (next scan: Bounded)"),
-        "{report}"
+        report.contains("Disk spill: Auto (kept in RAM)"),
+        "normal small scan stays in RAM under Auto: {report}"
     );
-    assert!(!report.contains("private-spill-scratch"), "{report}");
 
-    // Unavailable scratch folder is probed on update/show, never per draw.
-    let missing_scratch = scratch_holder.path().join("unmounted-scratch");
-    settings.update(cx, |view, cx| {
-        view.pick_spill_dir(Some(missing_scratch.clone()), cx);
-    });
-    draw(cx);
-    assert!(cx.debug_bounds("disk-spill-dir-missing").is_some());
-    std::fs::create_dir(&missing_scratch).expect("remount scratch");
-    // Drawing again does not re-stat on the UI thread.
-    draw(cx);
-    assert!(cx.debug_bounds("disk-spill-dir-missing").is_some());
-    // Re-entering General re-probes availability and clears the warning.
-    settings.update(cx, |view, cx| {
-        view.show(Pane::About, cx);
-        view.show(Pane::General, cx);
-    });
-    draw(cx);
-    assert!(cx.debug_bounds("disk-spill-dir-missing").is_none());
-
-    // Restore `scratch` before testing relative-path rejection.
-    settings.update(cx, |view, cx| {
-        view.pick_spill_dir(Some(scratch.clone()), cx);
-    });
-    draw(cx);
-
-    // Relative folder override is rejected without touching saved settings.
-    settings.update(cx, |view, cx| {
-        view.pick_spill_dir(Some(PathBuf::from("relative/bad")), cx);
-    });
-    draw(cx);
-    assert!(settings.read_with(cx, |view, _| view.note.is_some()));
-    assert_eq!(
-        spill::load(Some(settings_dir.path())).expect("unchanged"),
-        SpillSettings {
-            enabled: true,
+    // Even when a CLI/env override supplies a private scratch folder,
+    // Diagnostics never exposes the folder path.
+    main.update(cx, |app, _| {
+        app.options.spill = SpillPolicy::Auto(SpillBudget {
             dir: Some(scratch),
-        }
-    );
-
-    // Reset folder and disable back to Off.
+            ..SpillBudget::default()
+        });
+    });
     settings.update(cx, |view, cx| {
-        view.pick_spill_dir(None, cx);
-        view.pick_disk_spill(SpillMode::Off, cx);
+        view.show(Pane::Diagnostics, cx);
     });
     draw(cx);
-    assert!(cx.debug_bounds(SPILL_RESET_ID).is_none());
-    assert_eq!(
-        spill::load(Some(settings_dir.path())).expect("reset"),
-        SpillSettings::default()
-    );
-    assert_eq!(
-        main.read_with(cx, |app, _| app.options.spill.clone()),
-        SpillPolicy::Off
-    );
-
-    // Failed save still updates the open window for this session and reports a
-    // note without crashing, and navigating away and back to General preserves
-    // the session-only pick instead of reloading stale disk state.
-    let blocker = settings_dir.path().join("not-a-dir");
-    std::fs::write(&blocker, b"file").expect("blocker");
-    settings.update(cx, |view, cx| {
-        view.updates_dir = Some(blocker);
-        view.pick_disk_spill(SpillMode::Bounded, cx);
-    });
-    draw(cx);
-    assert!(settings.read_with(cx, |view, _| view.note.is_some()));
-    assert_eq!(
-        main.read_with(cx, |app, _| app.options.spill.clone()),
-        SpillPolicy::Bounded(SpillBudget::default())
-    );
-    settings.update(cx, |view, cx| {
-        view.show(Pane::About, cx);
-        view.show(Pane::General, cx);
-    });
-    draw(cx);
-    assert_eq!(
-        settings.read_with(cx, |view, _| view.spill.clone()),
-        Ok(SpillSettings {
-            enabled: true,
-            dir: None,
-        })
-    );
-
-    // Navigating to General on an isolated test SettingsWindow never reads the
-    // host's saved disk-spill.json.
-    let (isolated, iso_cx) =
-        cx.add_window_view(|_, cx| SettingsWindow::new(Pane::About, cx));
-    isolated.update(iso_cx, |view, cx| {
-        view.show(Pane::General, cx);
-    });
-    draw(iso_cx);
-    assert_eq!(
-        isolated.read_with(iso_cx, |view, _| view.spill.clone()),
-        Ok(SpillSettings::default())
-    );
+    let report = settings.read_with(cx, |view, _| view.diagnostics.report());
+    assert!(report.contains("Disk spill: Auto"), "{report}");
+    assert!(!report.contains("private-spill-scratch"), "{report}");
 }
 
 /// A saved report of a contrived tree under `/r`: `folders` are
@@ -19747,5 +19910,514 @@ fn root_is_a_volume_agrees_across_trailing_slashes_and_path_styles(
                 "remote={remote:?} mount={mount:?} root={root:?}"
             );
         }
+    }
+}
+
+#[cfg(unix)]
+fn restore_writable_test_tree(root: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let Ok(meta) = std::fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    let _ =
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o755));
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            restore_writable_test_tree(&entry.path());
+        }
+    }
+}
+
+/// Permanent removal pauses at user-owned read-only directories, names the
+/// starting path in a modal dialog where Stop is the default (Enter/Escape),
+/// and removes the subtree only when the person explicitly chooses Remove.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_directory_prompt_defaults_to_stop_and_allows_explicit_remove(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let worktree = root.join("worktree");
+    let mod_root = worktree.join(".eval/go/pkg/mod/tools@v0.38.0");
+    let nested = mod_root.join("present");
+    std::fs::create_dir_all(&nested).expect("mkdir");
+    std::fs::write(nested.join("a.go"), vec![b'a'; 4096]).expect("write");
+    std::fs::write(mod_root.join("go.mod"), b"module tools").expect("go.mod");
+    std::fs::create_dir_all(root.join("keep")).expect("keep");
+    std::fs::write(root.join("keep/notes.txt"), b"stay").expect("notes");
+
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod nested");
+    std::fs::set_permissions(&mod_root, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod mod_root");
+
+    let (view, cx) = view_over(&root, cx);
+
+    let mark_and_start = |view: &Entity<Disktree>, cx: &mut Window| {
+        update(view, cx, |app, cx| {
+            app.screen = Screen::Explore;
+            app.removal_mode = RemovalMode::Permanent;
+            let idx = app
+                .tree()
+                .and_then(|tree| {
+                    tree.children()
+                        .iter()
+                        .position(|child| child.name() == "worktree")
+                        .map(|index| vec![index])
+                })
+                .expect("worktree");
+            app.select(Some(idx.clone()), cx);
+            app.toggle_mark(&idx, cx);
+        });
+        press(cx, "c");
+        assert_eq!(read(view, cx, |app| app.screen), Screen::Review);
+        press(cx, "enter");
+        assert!(read(view, cx, |app| app.confirm_open));
+        press(cx, "enter");
+        assert_eq!(read(view, cx, |app| app.screen), Screen::Running);
+    };
+
+    let wait_for_prompt = |view: &Entity<Disktree>, cx: &mut Window| {
+        let epoch = read(view, cx, |app| app.run_epoch);
+        for _ in 0..400 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let prompted = update(view, cx, |app, cx| {
+                app.poll_removal_once(epoch, cx);
+                app.read_only_prompt.is_some()
+            });
+            if prompted {
+                draw(cx);
+                return;
+            }
+        }
+        panic!("expected read-only directory prompt");
+    };
+
+    let wait_for_done = |view: &Entity<Disktree>, cx: &mut Window| {
+        let epoch = read(view, cx, |app| app.run_epoch);
+        for _ in 0..400 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let done = update(view, cx, |app, cx| {
+                app.poll_removal_once(epoch, cx);
+                app.screen == Screen::Done
+            });
+            if done {
+                draw(cx);
+                return;
+            }
+        }
+        panic!("expected removal to finish");
+    };
+
+    // 1. Default choice (Enter) stops and leaves read-only directories intact.
+    mark_and_start(&view, cx);
+    wait_for_prompt(&view, cx);
+    let prompt =
+        read(&view, cx, |app| app.read_only_prompt.clone()).expect("prompt");
+    assert_eq!(prompt.target, worktree);
+    assert_eq!(prompt.path, mod_root);
+    assert!(read(&view, cx, Disktree::has_modal));
+    assert!(cx.debug_bounds("read-only-path").is_some());
+    assert!(cx.debug_bounds("read-only-stop").is_some());
+    assert!(cx.debug_bounds("read-only-remove").is_some());
+
+    press(cx, "enter");
+    wait_for_done(&view, cx);
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 0);
+    assert_eq!(totals.failed, 1);
+    let status = read(&view, cx, |app| app.run_list.items[0].status.clone());
+    assert!(
+        matches!(
+            status,
+            crate::run_list::Status::Failed(ref reason)
+                if reason.contains("tools@v0.38.0")
+        ),
+        "failure names starting read-only path: {status:?}"
+    );
+    assert!(mod_root.exists());
+    assert_eq!(
+        std::fs::metadata(&mod_root)
+            .expect("stat")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o555
+    );
+
+    // 2. Explicitly clicking "Remove read-only directories" deletes the tree.
+    mark_and_start(&view, cx);
+    wait_for_prompt(&view, cx);
+    click_on(cx, "read-only-remove");
+    wait_for_done(&view, cx);
+
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 1, "{totals:?}");
+    assert_eq!(totals.failed, 0, "{totals:?}");
+    assert!(!worktree.exists(), "read-only tree was removed");
+    assert!(
+        root.join("keep/notes.txt").exists(),
+        "unmarked sibling kept"
+    );
+}
+
+/// An MCP-initiated permanent removal must never open an interactive
+/// read-only override prompt or silently restore write permissions.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn agent_permanent_removal_stops_at_read_only_directory_without_prompt(
+    cx: &mut TestAppContext,
+) {
+    use disktree_link::{
+        ConfirmedRemoval, MarkRequest, RemovalChoice, Request, Response,
+    };
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let worktree = root.join("worktree");
+    let mod_root = worktree.join("go/pkg/mod/tools@v0.38.0");
+    std::fs::create_dir_all(&mod_root).expect("mkdir");
+    std::fs::write(mod_root.join("go.mod"), b"module tools").expect("go.mod");
+    std::fs::set_permissions(&mod_root, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod");
+
+    let (view, cx) = view_over(&root, cx);
+    let sockets = socket_dir();
+    let mut link = Some(link_agent(&view, sockets.path(), cx));
+    let mut ask = |cx: &mut Window, request: Request| -> Response {
+        ask_over(&view, &mut link, cx, request)
+    };
+    let hello = ask(
+        cx,
+        Request::Hello {
+            client: "Test Agent".into(),
+            version: disktree_link::VERSION,
+        },
+    );
+    assert!(matches!(hello, Response::State(_)), "{hello:?}");
+    let marked = ask(
+        cx,
+        Request::Mark {
+            root: root.clone(),
+            targets: vec![MarkRequest {
+                path: worktree.clone(),
+                bytes: 0,
+                is_dir: true,
+            }],
+        },
+    );
+    assert!(matches!(marked, Response::Marked { .. }), "{marked:?}");
+    let preview = await_removal_preview(
+        &mut ask,
+        cx,
+        &Request::PrepareRemoval {
+            mode: RemovalChoice::Permanent,
+            decisions: None,
+            files: None,
+        },
+    );
+    let started = ask(
+        cx,
+        Request::Remove(ConfirmedRemoval {
+            rescan: false,
+            preview_id: preview.preview_id,
+            mode: RemovalChoice::Permanent,
+            paths: preview.paths,
+            confirmation: preview.confirmation,
+        }),
+    );
+    assert!(matches!(started, Response::State(_)), "{started:?}");
+
+    let epoch = read(&view, cx, |app| app.run_epoch);
+    let mut finished = false;
+    for _ in 0..400 {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let (prompt_open, done) = update(&view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            (app.read_only_prompt.is_some(), app.screen == Screen::Done)
+        });
+        assert!(!prompt_open, "agent removal must not open read-only prompt");
+        if done {
+            finished = true;
+            break;
+        }
+    }
+    assert!(finished, "agent removal finished without hanging");
+    let totals = read(&view, cx, |app| app.run_list.totals());
+    assert_eq!(totals.removed, 0);
+    assert_eq!(totals.failed, 1);
+    let status = read(&view, cx, |app| app.run_list.items[0].status.clone());
+    assert!(
+        matches!(
+            status,
+            crate::run_list::Status::Failed(ref reason)
+                if reason.contains("read-only directory")
+                    && reason.contains("tools@v0.38.0")
+        ),
+        "failure explains read-only stop: {status:?}"
+    );
+    // The agent hears why, not only that one failed.
+    let Response::State(state) = ask(cx, Request::State) else {
+        panic!("state");
+    };
+    let failures = state.removal.expect("the last removal").failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].path, worktree);
+    assert!(disktree_core::removal::is_read_only_stop(
+        &failures[0].reason
+    ));
+    assert!(mod_root.exists());
+    restore_writable_test_tree(&worktree);
+}
+
+/// Mark the root's children `names` and start a permanent removal of them
+/// through Review and its confirmation, as a person does.
+#[cfg(unix)]
+fn start_permanent(view: &Entity<Disktree>, cx: &mut Window, names: &[&str]) {
+    update(view, cx, |app, cx| {
+        app.screen = Screen::Explore;
+        app.removal_mode = RemovalMode::Permanent;
+        for name in names {
+            let index = app
+                .tree()
+                .and_then(|tree| {
+                    tree.children().iter().position(|c| c.name() == *name)
+                })
+                .unwrap_or_else(|| panic!("{name} is scanned"));
+            app.select(Some(vec![index]), cx);
+            app.toggle_mark(&[index], cx);
+        }
+    });
+    press(cx, "c");
+    press(cx, "enter");
+    press(cx, "enter");
+    assert_eq!(read(view, cx, |app| app.screen), Screen::Running);
+}
+
+/// Poll the run until `ready`, then draw what it left on screen.
+#[cfg(unix)]
+fn poll_run_until(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    ready: impl Fn(&Disktree) -> bool,
+) {
+    let epoch = read(view, cx, |app| app.run_epoch);
+    for _ in 0..2_000 {
+        let reached = update(view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            ready(app)
+        });
+        if reached {
+            draw(cx);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the removal never got there");
+}
+
+/// Three items to delete, the second one part writable and part read-only,
+/// in the order the worker takes them.
+#[cfg(unix)]
+fn read_only_run(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    for name in ["aa", "bb", "cc"] {
+        std::fs::create_dir_all(root.join(name)).expect("mkdir");
+        std::fs::write(root.join(name).join("f"), b"x").expect("write");
+    }
+    std::fs::write(root.join("bb/g"), b"x").expect("write");
+    let locked = root.join("bb/.eval/go/pkg/mod/tools@v0.38.0");
+    std::fs::create_dir_all(&locked).expect("mkdir");
+    std::fs::write(locked.join("go.mod"), b"module tools").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod");
+    locked
+}
+
+/// The prompt opened without saying that files were already gone, that Stop
+/// ends the run for the items after it, or that Remove covers them too; and
+/// Done called the half-deleted item only "failed".
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_says_what_went_and_what_each_answer_does(
+    cx: &mut TestAppContext,
+) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let locked = read_only_run(&root);
+    let (view, cx) = view_over(&root, cx);
+    start_permanent(&view, cx, &["aa", "bb", "cc"]);
+    poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+
+    let copy = read(&view, cx, |app| {
+        let prompt = app.read_only_prompt.as_ref().expect("prompt");
+        assert_eq!(prompt.path, locked);
+        crate::views::read_only_copy(app, prompt)
+    });
+    assert_eq!(&copy.path[copy.known..], ".eval/go/pkg/mod/tools@v0.38.0");
+    let gone = copy.gone.expect("something already went");
+    assert!(gone.contains("1 of 3 items"), "{gone}");
+    assert!(
+        gone.contains("2 files and folders from this item"),
+        "{gone}"
+    );
+    assert!(copy.stop.contains("The item after it"), "{}", copy.stop);
+    assert!(copy.remove.contains("the one after it"), "{}", copy.remove);
+    assert!(cx.debug_bounds("read-only-gone").is_some());
+
+    press(cx, "escape");
+    poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+    let (partial, totals) = read(&view, cx, |app| {
+        (app.run_list.items[1].partial, app.run_list.totals())
+    });
+    assert_eq!(partial, 2, "f and g went before the pause");
+    assert_eq!((totals.removed, totals.failed), (1, 1));
+    assert!(locked.join("go.mod").exists());
+    assert!(root.join("cc/f").exists(), "Stop ends the whole run");
+    restore_writable_test_tree(&root);
+}
+
+/// Tab reaches Stop before Remove on every system, whatever the order they
+/// are drawn in, and only an answer Tab moved to can remove anything.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_tabs_to_stop_before_remove(cx: &mut TestAppContext) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    for (keys, removed) in [
+        ("tab enter", false),
+        ("tab escape", false),
+        ("tab tab enter", true),
+    ] {
+        let temp = removable_tempdir();
+        let root = temp.path().to_path_buf();
+        let locked = read_only_run(&root);
+        let (view, cx) = view_over(&root, cx);
+        start_permanent(&view, cx, &["bb"]);
+        poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+        press(cx, keys);
+        assert!(read(&view, cx, |app| app.read_only_prompt.is_none()));
+        poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+        assert_eq!(!locked.exists(), removed, "{keys}");
+        restore_writable_test_tree(&root);
+    }
+}
+
+/// A question that opens by itself takes over from Help, which shares its
+/// focus, and one Stop already answered never opens.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_replaces_help_and_respects_an_earlier_stop(
+    cx: &mut TestAppContext,
+) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    for stop_first in [false, true] {
+        let temp = removable_tempdir();
+        let root = temp.path().to_path_buf();
+        read_only_run(&root);
+        let (view, cx) = view_over(&root, cx);
+        start_permanent(&view, cx, &["bb"]);
+        // The worker reaches the directory before the window next polls.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if stop_first {
+            update(&view, cx, Disktree::stop_removal);
+            poll_run_until(&view, cx, |app| {
+                assert!(app.read_only_prompt.is_none(), "Stop answered it");
+                app.screen == Screen::Done
+            });
+        } else {
+            update(&view, cx, Disktree::open_help);
+            draw(cx);
+            poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+            assert!(!read(&view, cx, |app| app.show_help));
+            press(cx, "enter");
+            poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+        }
+        restore_writable_test_tree(&root);
+    }
+}
+
+/// However deep the path, small the window or large the zoom, both answers
+/// stay on screen and the keyboard can read the rest.
+#[gpui_kit::test]
+fn read_only_prompt_keeps_its_answers_in_view(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let target = temp.path().join("worktree");
+    let mut path = target.join(".eval/runs");
+    for index in 0..60 {
+        path.push(format!("2026-12-24-run-{index}"));
+    }
+    path.push("go/pkg/mod/golang.org/x/tools@v0.38.0");
+    update(&view, cx, |app, cx| {
+        app.screen = Screen::Running;
+        app.run_checked = true;
+        app.read_only_prompt =
+            Some(crate::state::ReadOnlyPrompt { target, path });
+        app.focus_request = Some(crate::state::FocusTarget::Dialog);
+        cx.notify();
+    });
+    for (width, height, rem) in [
+        (1200., 800., 16.),
+        (900., 600., 16.),
+        (900., 600., 28.),
+        (520., 420., 16.),
+    ] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        update(&view, cx, |app, cx| {
+            app.rem = rem;
+            app.confirm_scroll.set_offset(Point::default());
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let at = format!("{width}x{height} at {rem}");
+        let text = cx.debug_bounds("read-only-text").expect("text");
+        for name in ["read-only-stop", "read-only-remove"] {
+            let button = cx.debug_bounds(name).expect("button");
+            assert!(button.origin.x >= px(0.), "{at}: {name} {button:?}");
+            assert!(button.right() <= px(width), "{at}: {name} {button:?}");
+            assert!(button.bottom() <= px(height), "{at}: {name} {button:?}");
+            assert!(button.origin.y >= text.bottom(), "{at}: {name}");
+        }
+        let long = cx.debug_bounds("read-only-path").expect("path");
+        assert!(long.right() <= text.right(), "{at}: the path wraps");
+        press(cx, "end");
+        let (offset, max) = read(&view, cx, |app| {
+            (
+                app.confirm_scroll.offset().y,
+                app.confirm_scroll.max_offset().y,
+            )
+        });
+        assert_eq!(offset, -max, "{at}: End shows the last line");
+        assert!(read(&view, cx, |app| app.read_only_prompt.is_some()));
     }
 }

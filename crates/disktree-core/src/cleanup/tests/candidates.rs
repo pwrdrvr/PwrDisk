@@ -212,7 +212,7 @@ fn windows_native_and_batch_candidates_are_not_execution_adapters() {
         .insert("PATH".into(), bin.display().to_string());
     for name in ["uv", "pip", "npm", "playwright"] {
         assert_eq!(
-            process::SystemProbe
+            process::SystemProbe::new()
                 .executable(name, &fixture.env)
                 .expect_err("no audited Windows adapter")
                 .problem,

@@ -54,8 +54,11 @@ Cargo is one internal detector behind the generic query. It discovers custom
 output/build directories and profiles from scanned markers, then checks:
 
 - Parsed compiler-cache metadata or a valid cache-tag signature.
-- Cargo fingerprint JSON in a crate/hash directory.
-- A matching dependency directory.
+- Cargo fingerprint JSON in a crate/hash directory, in either Cargo layout:
+  `<profile>/.fingerprint/<crate>-<hash>/` with a `deps` directory beside
+  it, or Cargo 1.100's `<profile>/build/<crate>/<hash>/fingerprint/`.
+- A matching dependency directory: `deps`, or in the newer layout the
+  unit's `out` beside its `fingerprint`.
 - No Git-tracked contents; unavailable tracking checks exclude the candidate.
 
 Two-level cross-target profiles require compiler metadata at their own root.

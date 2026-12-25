@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
@@ -7,6 +6,7 @@ use std::time::{Duration, Instant};
 use super::*;
 use Decision::{DeleteFiles, Owner as Run, Skip};
 
+mod agreement;
 mod candidates;
 #[cfg(unix)]
 mod playwright;
@@ -49,7 +49,7 @@ fn raw_worker_refusal_does_not_inspect_later_marks() {
         "a refusal ends the worker check"
     );
     let (results, visited) = trace_raw_targets(|| {
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES)
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES)
     });
     assert_eq!(visited, [cache, sibling]);
     assert!(results[0].is_err());
@@ -64,7 +64,7 @@ fn raw_inspection_accepts_descendants_beyond_path_max() {
     let targets = [target(&tree.selected)];
     check_raw_with(&targets, &fixture.env).expect("worker inspection");
     assert_eq!(
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES),
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES),
         [Ok(())],
         "Review uses the same inspection"
     );
@@ -89,7 +89,7 @@ fn raw_inspection_recognizes_relocated_caches_beyond_path_max() {
     let targets = [target(&tree.selected)];
     for result in [
         check_raw_with(&targets, &fixture.env),
-        inspect_raw_with(&targets, &fixture.env, MAX_PREFLIGHT_ENTRIES)
+        inspect_raw_with(&targets, &fixture.env, RAW_PREFLIGHT_ENTRIES)
             .remove(0),
     ] {
         let reason = result.expect_err("cache remains protected");
@@ -168,6 +168,21 @@ impl Fixture {
     }
 }
 
+/// The production check, with `probe` answering for the installed owners.
+fn check_raw_asking(
+    targets: &[Target],
+    fixture: &Fixture,
+    probe: &MockProbe,
+) -> Result<(), String> {
+    let caches = Caches::answered_by(&fixture.env, |owner| {
+        configured(owner, &fixture.env, &mut probe.clone())
+            .ok()
+            .map(|configured| configured.scope)
+    });
+    check_raw_among(targets, caches, &AtomicBool::new(false))
+}
+
+#[derive(Clone)]
 struct MockProbe {
     executable: PathBuf,
     name: String,
@@ -541,6 +556,64 @@ fn raw_removal_holds_back_only_cleanable_caches() {
     assert!(unknown.join("payload").exists());
 }
 
+/// A worktree that ran pip under its own fake home holds a copy of pip's
+/// cache. Review refused to delete the worktree and pointed at Cache
+/// cleanup, which then said it had no command for it.
+#[test]
+fn a_copied_cache_its_owner_would_not_clean_is_an_ordinary_removal() {
+    let fixture = Fixture::new();
+    let worktree = fixture.dir("worktrees/mv466puo/eval");
+    let copy = fixture
+        .dir("worktrees/mv466puo/eval/runs/stage1/profile/home/.cache/pip");
+    for name in ["wheels", "http-v2"] {
+        std::fs::create_dir_all(copy.join(name)).expect("pip layout");
+    }
+    let configured = fixture.dir("Library/Caches/pip");
+    for (state, probe) in [
+        ("elsewhere", fixture.probe("pip", "pip 25.0", &configured)),
+        ("unsupported", fixture.probe("pip", "pip 21.2.4", &copy)),
+        ("missing", fixture.probe("other", "pip 25.0", &copy)),
+    ] {
+        for selected in [&worktree, &copy] {
+            check_raw_asking(&[target(selected)], &fixture, &probe)
+                .unwrap_or_else(|error| panic!("{state}: {error}"));
+        }
+    }
+    let probe = fixture.probe("pip", "pip 25.0", &copy);
+    let reason = check_raw_asking(&[target(&worktree)], &fixture, &probe)
+        .expect_err("the cache pip would really clean");
+    assert!(reason.contains("pip cache purge"), "{reason}");
+}
+
+/// The owner is asked only when a cache of its kind is seen, once however
+/// many there are, and a cancelled question never passes as an answer.
+#[test]
+fn owners_are_asked_once_and_only_about_caches_seen() {
+    let fixture = Fixture::new();
+    let plain = fixture.dir("plain/target");
+    let copies = fixture.dir("copies");
+    for index in 0..8 {
+        fixture.dir(&format!("copies/{index}/_cacache"));
+    }
+    let cancel = AtomicBool::new(false);
+    for (selected, expected) in [(&plain, vec![]), (&copies, vec![Owner::Npm])]
+    {
+        let asked = std::sync::Mutex::new(Vec::new());
+        let caches = Caches::answered_by(&fixture.env, |owner| {
+            asked.lock().expect("asked").push(owner);
+            None
+        });
+        check_raw_among(&[target(selected)], caches, &cancel)
+            .expect("no owner cleans these");
+        assert_eq!(asked.into_inner().expect("asked"), expected);
+    }
+    let caches = Caches::answered_by(&fixture.env, |_| {
+        cancel.store(true, Ordering::Relaxed);
+        None
+    });
+    assert!(check_raw_among(&[target(&copies)], caches, &cancel).is_err());
+}
+
 #[test]
 fn relocated_cache_ancestors_protect_subtrees_and_files() {
     let fixture = Fixture::new();
@@ -560,16 +633,20 @@ fn relocated_cache_ancestors_protect_subtrees_and_files() {
                 recognize::inspection_with(&selected, &fixture.env).is_some(),
                 "relocated ancestor must protect {selected:?}"
             );
-            assert!(check_raw(&[target(&selected)]).is_err());
+            assert!(
+                check_raw_with(&[target(&selected)], &fixture.env).is_err()
+            );
             assert!(selected.exists(), "inspection cannot delete");
         }
     }
     // PwrDisk recognizes pnpm's store but has no command for it, so it
     // has nothing better to offer than removing it.
     assert_eq!(recognize::inspection_with(&pnpm, &fixture.env), None);
-    check_raw(&[target(&pnpm)]).expect("no command, nothing held back");
+    check_raw_with(&[target(&pnpm)], &fixture.env)
+        .expect("no command, nothing held back");
     let ordinary = fixture.dir("ordinary/project/target");
-    check_raw(&[target(&ordinary)]).expect("unrelated build output");
+    check_raw_with(&[target(&ordinary)], &fixture.env)
+        .expect("unrelated build output");
 }
 
 /// Cargo tags every target directory as a cache, uv and virtualenv tag
@@ -653,8 +730,9 @@ fn tagged_build_outputs_stay_ordinary_removals() {
         recognize::inspection_with(&uv.join("wheels-v5/entries"), &fixture.env)
             .is_some()
     );
-    assert!(check_raw(&[target(&checkout)]).is_err());
-    assert!(check_raw(&[target(&deps)]).is_ok(), "a sibling stays free");
+    assert!(check_raw_with(&[target(&checkout)], &fixture.env).is_err());
+    check_raw_with(&[target(&deps)], &fixture.env)
+        .expect("a sibling stays free");
 }
 
 #[cfg(unix)]
@@ -753,7 +831,7 @@ fn owner_failure_reports_error_without_deletion_and_success_does_not_mean_root_r
             &[target(&cache)],
             &fixture.root,
             fixture.env.clone(),
-            &mut process::SystemProbe,
+            &mut process::SystemProbe::new(),
         )
         .expect("fixture preview");
         assert!(
@@ -812,7 +890,7 @@ fn owner_worker_applies_confirmed_ceilings_only_to_the_named_volume() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     )
     .expect("fixture preview");
     let mut prepared = owners(&prepared);
@@ -866,7 +944,7 @@ fn cancellation_stops_the_owner_process_group_without_raw_deletion() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     )
     .expect("preview");
     let handle = crate::removal::spawn_cleanup(
@@ -897,7 +975,7 @@ fn changed_executable_and_active_owner_revoke_execution() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     )
     .expect("preview");
     let mut active = std::process::Command::new(&fixture.executable)
@@ -970,7 +1048,7 @@ fn changed_configuration_and_capacity_failure_do_not_invoke_cleanup() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     )
     .expect("preview");
     let mut approved = owners(&prepared);
@@ -1097,7 +1175,7 @@ fn executable_resolution_uses_pip3_and_refuses_nonexecutable_files() {
     env.variables
         .insert("PATH".into(), format!("relative:{}", bin.display()));
     assert_eq!(
-        process::SystemProbe
+        process::SystemProbe::new()
             .executable("pip", &env)
             .expect("pip3 fallback"),
         pip3
@@ -1108,7 +1186,7 @@ fn executable_resolution_uses_pip3_and_refuses_nonexecutable_files() {
     )
     .expect("not executable");
     assert!(
-        process::SystemProbe
+        process::SystemProbe::new()
             .executable("uv", &env)
             .expect_err("unavailable command")
             .detail
@@ -1140,7 +1218,7 @@ fn preparation_refuses_installing_shims_and_shimmed_env_interpreters() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     ));
     assert_eq!(issue.problem, Problem::UnsupportedLauncher);
     assert!(issue.detail.contains("shim"));
@@ -1162,7 +1240,7 @@ fn preparation_refuses_installing_shims_and_shimmed_env_interpreters() {
             &[target(&cache)],
             &fixture.root,
             fixture.env.clone(),
-            &mut process::SystemProbe
+            &mut process::SystemProbe::new()
         ))
         .contains("shim"),
         "do not dispatch env node through a shim"
@@ -1193,7 +1271,7 @@ fn npm_installing_proxy_is_not_invoked_even_for_version_discovery() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     ));
     assert!(error.contains("proxy/wrapper"));
     assert!(!fixture.env.home.join("unwanted-install").exists());
@@ -1261,7 +1339,7 @@ fn non_utf8_probe_output_is_refused_without_lossy_path_conversion() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     ));
     assert!(error.contains("non-UTF-8"));
     assert!(cache.join("payload").exists());
@@ -1562,9 +1640,13 @@ fn run_fixture(
     env.variables
         .insert("PATH".into(), bin.to_str().expect("bin").into());
     let targets: Vec<_> = marks.iter().map(|path| target(path)).collect();
-    let prepared =
-        prepare_with(&targets, &fixture.root, env, &mut process::SystemProbe)
-            .expect("preview");
+    let prepared = prepare_with(
+        &targets,
+        &fixture.root,
+        env,
+        &mut process::SystemProbe::new(),
+    )
+    .expect("preview");
     let approved = prepared.approve(decisions, files).expect("decisions");
     let handle = crate::removal::spawn_cleanup(
         approved.clone(),

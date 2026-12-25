@@ -35,12 +35,22 @@ use std::sync::Arc;
 use crate::space::NativeSpace;
 use crate::space::{SpaceInfo, space_info};
 
-/// Minimum accumulated bytes before a scan opens a scratch file (32 MiB).
-/// Smaller scans stay completely in RAM and write zero bytes.
-pub const DEFAULT_MIN_SPILL_BYTES: u64 = 32 * 1024 * 1024;
+/// Minimum accumulated bytes before a scan opens a scratch file (64 MiB).
+///
+/// In [`SpillPolicy::Auto`], this acts as a hard lower floor even under
+/// critical OS memory pressure (normal scans use a much higher host-RAM
+/// watermark so scans that fit comfortably in RAM write 0 bytes). In
+/// [`SpillPolicy::Bounded`], spilling activates as soon as accumulated bytes
+/// reach this threshold.
+pub const DEFAULT_MIN_SPILL_BYTES: u64 = 64 * 1024 * 1024;
 
-/// Hard per-scan write ceiling across Stage 1 and Stage 2 (2 GiB).
-pub const DEFAULT_MAX_WRITE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Hard per-scan write ceiling across Stage 1 and Stage 2 (16 GiB).
+///
+/// Large enough for a 20 TB-scale volume (~6 GiB spilled across Stage 1 +
+/// Stage 2, with ~3× headroom for denser drives), while live free-space
+/// guardrails (`min_free_bytes`, `min_free_percent`, `max_free_divisor`)
+/// automatically scale the effective cap down on tighter volumes.
+pub const DEFAULT_MAX_WRITE_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 /// Minimum free space required on the spill volume before writing (4 GiB).
 pub const DEFAULT_MIN_FREE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -58,6 +68,17 @@ const WRITE_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// written during Stage 1 streaming.
 const SPACE_RECHECK_BYTES: usize = 32 * 1024 * 1024;
 
+/// Re-query host RAM / OS memory pressure at most once per 32 MiB of newly
+/// completed leaf chunks while waiting in [`SpillPolicy::Auto`].
+const MEMORY_CHECK_INTERVAL_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Fallback Stage 1 leaf watermark when the host OS does not report RAM (1 GiB).
+const FALLBACK_AUTO_STAGE1_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Fallback Stage 2 total-tree watermark when the host OS does not report RAM
+/// (2 GiB).
+const FALLBACK_AUTO_STAGE2_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 /// Alignment of each typed region inside the Stage 2 / snapshot container
 /// (64 KiB): a multiple of 4 KiB x86 pages, 16 KiB Apple Silicon pages, and
 /// 64 KiB Windows allocation granularity, as well as every `SpillPod`
@@ -68,7 +89,11 @@ pub(super) const REGION_ALIGN: usize = 64 * 1024;
 pub(super) const CONTAINER_MAGIC: [u8; 8] = *b"PWRDISK\0";
 
 /// Binary container format version.
-pub(super) const CONTAINER_VERSION: u32 = 1;
+///
+/// Version 2 stores 8-byte-aligned `BlockLoc` offsets inside `DirSlot`,
+/// expanding inline spillable leaf capacity from 2 GiB (512 chunks) to
+/// 16 GiB (4,096 chunks).
+pub(super) const CONTAINER_VERSION: u32 = 2;
 
 /// Fixed byte length of the container header at offset 0.
 pub(super) const FIXED_HEADER_LEN: usize = 96;
@@ -318,9 +343,11 @@ impl SectionTable {
                 elem_len: read_u64(pos)?,
             })
         };
-        let read_chunks = |pos: &mut usize| -> io::Result<Vec<ChunkSpan>> {
+        let read_chunks = |pos: &mut usize,
+                           max_chunks: usize|
+         -> io::Result<Vec<ChunkSpan>> {
             let count = read_u32(pos)? as usize;
-            if count > super::compact::MAX_CHUNKS {
+            if count > max_chunks {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "section table chunk count exceeds MAX_CHUNKS",
@@ -351,9 +378,12 @@ impl SectionTable {
         let dict_ids = read_span(&mut pos)?;
         let shared = read_span(&mut pos)?;
         let clones = read_span(&mut pos)?;
-        let leaves_chunks = read_chunks(&mut pos)?;
-        let dict_str_chunks = read_chunks(&mut pos)?;
-        let inline_str_chunks = read_chunks(&mut pos)?;
+        let leaves_chunks =
+            read_chunks(&mut pos, super::compact::MAX_LEAF_CHUNKS)?;
+        let dict_str_chunks =
+            read_chunks(&mut pos, super::compact::MAX_CHUNKS)?;
+        let inline_str_chunks =
+            read_chunks(&mut pos, super::compact::MAX_CHUNKS)?;
         if pos != bytes.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -517,15 +547,438 @@ pub(super) fn check_snapshot_write_budget(
 const STAGE2_MIN_USEFUL_BYTES: usize = 4 * 1024 * 1024;
 
 /// How a scan may spill cold tree buffers to ephemeral scratch files.
-#[derive(
-    Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize,
-)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SpillPolicy {
-    /// Keep all tree buffers in RAM (default). Zero scratch files, zero writes.
-    #[default]
+    /// Keep all tree buffers in RAM. Zero scratch files, zero writes.
     Off,
-    /// Spill cold buffers within an explicit write budget and free-space floor.
+    /// Smart default-on spilling: writes zero bytes while the tree fits
+    /// comfortably in RAM; activates automatically under OS memory pressure
+    /// or high tree-to-RAM watermark, self-selecting a real-disk scratch
+    /// directory and scaling writes within live free-space guardrails.
+    Auto(SpillBudget),
+    /// Explicit threshold-triggered bounded spilling (deterministic
+    /// [`SpillBudget::min_spill_bytes`] activation for tests, benchmarks, or
+    /// explicit `--disk-spill` overrides).
     Bounded(SpillBudget),
+}
+
+impl Default for SpillPolicy {
+    fn default() -> Self {
+        Self::Auto(SpillBudget::default())
+    }
+}
+
+impl SpillPolicy {
+    /// Underlying write/space budget when spilling is enabled.
+    pub const fn budget(&self) -> Option<&SpillBudget> {
+        match self {
+            Self::Off => None,
+            Self::Auto(budget) | Self::Bounded(budget) => Some(budget),
+        }
+    }
+
+    /// Whether spilling is enabled (automatic or explicit bounded).
+    pub const fn is_enabled(&self) -> bool {
+        !matches!(self, Self::Off)
+    }
+
+    /// Whether spilling uses automatic memory-pressure / RAM-watermark
+    /// activation.
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto(_))
+    }
+}
+
+/// Host OS memory pressure signal used by [`SpillPolicy::Auto`].
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+pub enum MemoryPressure {
+    /// RAM is plentiful; spill only above the high tree-to-RAM watermark.
+    #[default]
+    Normal,
+    /// Host memory is tight or OS reports warning pressure; spill earlier.
+    Warn,
+    /// Host memory is critically low or OS reports critical pressure; spill
+    /// as soon as accumulated bytes pass the minimum floor.
+    Critical,
+}
+
+/// Snapshot of host physical RAM and OS memory pressure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostMemory {
+    /// Total physical RAM in bytes.
+    pub total_bytes: u64,
+    /// Immediately available (free + clean reclaimable page cache) RAM in bytes.
+    pub available_bytes: u64,
+    /// OS-reported memory pressure level.
+    pub pressure: MemoryPressure,
+}
+
+/// Combine OS pressure signal with available-RAM ratios so every platform
+/// responds smoothly when free RAM gets tight even without a kernel pressure
+/// notification.
+#[must_use]
+pub fn effective_memory_pressure(host: HostMemory) -> MemoryPressure {
+    let mut pressure = host.pressure;
+    if host.total_bytes > 0 {
+        let avail_pct = (u128::from(host.available_bytes) * 100)
+            / u128::from(host.total_bytes);
+        if host.available_bytes < 512 * 1024 * 1024 || avail_pct < 6 {
+            pressure = pressure.max(MemoryPressure::Critical);
+        } else if host.available_bytes < 1536 * 1024 * 1024 || avail_pct < 12 {
+            pressure = pressure.max(MemoryPressure::Warn);
+        }
+    }
+    pressure
+}
+
+/// Stage 1 leaf-byte activation watermark for [`SpillPolicy::Auto`].
+///
+/// Under `Normal` pressure with plentiful RAM (for example, a 32 GiB machine
+/// scanning a 1 TB drive with ~175 MiB of packed leaves), returns ~1 GiB so
+/// normal scans write **0 bytes** and never open a scratch file. Under `Warn`
+/// or `Critical` pressure, or on 20 TB-scale scans whose leaf buffers grow
+/// past 1 GiB, activates automatically to cap peak RAM.
+#[must_use]
+pub fn auto_stage1_threshold(host: HostMemory) -> u64 {
+    auto_stage1_threshold_with_floor(host, DEFAULT_MIN_SPILL_BYTES)
+}
+
+fn auto_stage1_threshold_with_floor(host: HostMemory, floor: u64) -> u64 {
+    const NORMAL_MAX: u64 = 1024 * 1024 * 1024;
+    const WARN_MAX: u64 = 256 * 1024 * 1024;
+
+    let normal = (host.total_bytes / 32)
+        .min(NORMAL_MAX)
+        .min(host.available_bytes / 4)
+        .max(floor);
+    match effective_memory_pressure(host) {
+        MemoryPressure::Critical => floor,
+        MemoryPressure::Warn => (host.available_bytes / 8)
+            .min(WARN_MAX)
+            .min(normal)
+            .max(floor),
+        MemoryPressure::Normal => normal,
+    }
+}
+
+/// Stage 2 total-tree activation watermark for [`SpillPolicy::Auto`] when
+/// Stage 1 did not already spill.
+#[must_use]
+pub fn auto_stage2_threshold(host: HostMemory) -> u64 {
+    auto_stage2_threshold_with_floor(host, 2 * DEFAULT_MIN_SPILL_BYTES)
+}
+
+fn auto_stage2_threshold_with_floor(host: HostMemory, floor: u64) -> u64 {
+    const NORMAL_MAX: u64 = 2 * 1024 * 1024 * 1024;
+    const WARN_MAX: u64 = 512 * 1024 * 1024;
+
+    let normal = (host.total_bytes / 16)
+        .min(NORMAL_MAX)
+        .min(host.available_bytes / 3)
+        .max(floor);
+    match effective_memory_pressure(host) {
+        MemoryPressure::Critical => floor,
+        MemoryPressure::Warn => (host.available_bytes / 6)
+            .min(WARN_MAX)
+            .min(normal)
+            .max(floor),
+        MemoryPressure::Normal => normal,
+    }
+}
+
+/// Parse Linux `/proc/meminfo` into `(total_bytes, available_bytes)`.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(
+        dead_code,
+        reason = "used on Linux at runtime and tested everywhere"
+    )
+)]
+fn parse_linux_meminfo(contents: &str) -> Option<(u64, u64)> {
+    let mut total_kib = None;
+    let mut avail_kib = None;
+    let mut free_kib = 0_u64;
+    let mut buffers_kib = 0_u64;
+    let mut cached_kib = 0_u64;
+    for line in contents.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let val = rest
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.parse::<u64>().ok());
+        let Some(kib) = val else {
+            continue;
+        };
+        match key {
+            "MemTotal" => total_kib = Some(kib),
+            "MemAvailable" => avail_kib = Some(kib),
+            "MemFree" => free_kib = kib,
+            "Buffers" => buffers_kib = kib,
+            "Cached" => cached_kib = kib,
+            _ => {}
+        }
+    }
+    let total = total_kib?.saturating_mul(1024);
+    let avail = avail_kib
+        .unwrap_or_else(|| {
+            free_kib
+                .saturating_add(buffers_kib)
+                .saturating_add(cached_kib)
+        })
+        .saturating_mul(1024)
+        .min(total);
+    Some((total, avail))
+}
+
+/// Parse Linux `/proc/pressure/memory` PSI stalls into [`MemoryPressure`].
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(
+        dead_code,
+        reason = "used on Linux at runtime and tested everywhere"
+    )
+)]
+fn parse_linux_memory_psi(contents: &str) -> MemoryPressure {
+    let mut some_avg10 = 0.0_f64;
+    let mut full_avg10 = 0.0_f64;
+    for line in contents.lines() {
+        let is_full = line.starts_with("full ");
+        let is_some = line.starts_with("some ");
+        if !is_full && !is_some {
+            continue;
+        }
+        for tok in line.split_whitespace().skip(1) {
+            if let Some(raw) = tok.strip_prefix("avg10=")
+                && let Ok(val) = raw.parse::<f64>()
+            {
+                if is_full {
+                    full_avg10 = val;
+                } else {
+                    some_avg10 = val;
+                }
+            }
+        }
+    }
+    if full_avg10 >= 10.0 {
+        MemoryPressure::Critical
+    } else if some_avg10 >= 25.0 || full_avg10 >= 2.0 {
+        MemoryPressure::Warn
+    } else {
+        MemoryPressure::Normal
+    }
+}
+
+/// Query current host RAM and OS memory pressure.
+#[must_use]
+pub fn host_memory() -> Option<HostMemory> {
+    #[cfg(test)]
+    if let Some(overridden) = fault::host_memory_override() {
+        return Some(overridden);
+    }
+    query_host_memory_os()
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "sysctlbyname and Mach host_statistics64 for RAM and pressure"
+)]
+fn query_host_memory_os() -> Option<HostMemory> {
+    use std::ffi::CStr;
+
+    // Exact Darwin `<mach/vm_statistics.h>` rev1 layout (`HOST_VM_INFO64_REV1_COUNT`
+    // = 38 `natural_t` words, stable across all macOS 10.9+ / Apple Silicon SDKs).
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct VmStatistics64Rev1 {
+        free_count: u32,
+        active_count: u32,
+        inactive_count: u32,
+        wire_count: u32,
+        zero_fill_count: u64,
+        reactivations: u64,
+        pageins: u64,
+        pageouts: u64,
+        faults: u64,
+        cow_faults: u64,
+        lookups: u64,
+        hits: u64,
+        purges: u64,
+        purgeable_count: u32,
+        speculative_count: u32,
+        decompressions: u64,
+        compressions: u64,
+        swapins: u64,
+        swapouts: u64,
+        compressor_page_count: u32,
+        throttled_count: u32,
+        external_page_count: u32,
+        internal_page_count: u32,
+        total_uncompressed_pages_in_compressor: u64,
+    }
+
+    const HOST_VM_INFO64: i32 = 4;
+    const HOST_VM_INFO64_REV1_COUNT: u32 =
+        (size_of::<VmStatistics64Rev1>() / size_of::<u32>()) as u32;
+    const KERN_SUCCESS: i32 = 0;
+
+    unsafe extern "C" {
+        fn mach_host_self() -> u32;
+        fn mach_task_self() -> u32;
+        fn mach_port_deallocate(task: u32, name: u32) -> i32;
+        fn host_statistics64(
+            host_priv: u32,
+            flavor: i32,
+            host_info64_out: *mut u32,
+            host_info64_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    fn sysctl_u64(name: &CStr) -> Option<u64> {
+        let mut val = 0_u64;
+        let mut size = size_of::<u64>();
+        // SAFETY: valid NUL-terminated name and writable u64 buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut val).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && size == size_of::<u64>()).then_some(val)
+    }
+
+    fn sysctl_u32(name: &CStr) -> Option<u32> {
+        let mut val = 0_u32;
+        let mut size = size_of::<u32>();
+        // SAFETY: valid NUL-terminated name and writable u32 buffer.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                name.as_ptr(),
+                (&raw mut val).cast(),
+                &raw mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        (rc == 0 && size == size_of::<u32>()).then_some(val)
+    }
+
+    let total_bytes = sysctl_u64(c"hw.memsize")?;
+    let page_size = anon_page_size() as u64;
+
+    let mut stats = VmStatistics64Rev1::default();
+    let mut count = HOST_VM_INFO64_REV1_COUNT;
+    // SAFETY: `mach_host_self()` returns a host port send right; `stats` is
+    // aligned and sized for `HOST_VM_INFO64_REV1_COUNT` `u32` words.
+    let rc = unsafe {
+        let host = mach_host_self();
+        let rc = host_statistics64(
+            host,
+            HOST_VM_INFO64,
+            (&raw mut stats).cast::<u32>(),
+            &raw mut count,
+        );
+        let _ = mach_port_deallocate(mach_task_self(), host);
+        rc
+    };
+    if rc != KERN_SUCCESS {
+        return None;
+    }
+    // Per `<mach/vm_statistics.h>`, `free_count` already includes
+    // `speculative_count`. Adding `external_page_count` (clean file-backed
+    // cache) gives immediately available RAM without counting dirty anonymous
+    // inactive pages that require compression or swap.
+    let avail_pages = u64::from(stats.free_count)
+        .saturating_add(u64::from(stats.external_page_count));
+    let available_bytes =
+        avail_pages.saturating_mul(page_size).min(total_bytes);
+
+    // Darwin `NOTE_MEMORYSTATUS_PRESSURE_{NORMAL=1, WARN=2, CRITICAL=4}`.
+    let pressure = match sysctl_u32(c"kern.memorystatus_vm_pressure_level") {
+        Some(level) if level >= 4 => MemoryPressure::Critical,
+        Some(level) if level >= 2 => MemoryPressure::Warn,
+        _ => MemoryPressure::Normal,
+    };
+
+    Some(HostMemory {
+        total_bytes,
+        available_bytes,
+        pressure,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn query_host_memory_os() -> Option<HostMemory> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let (total_bytes, available_bytes) = parse_linux_meminfo(&meminfo)?;
+    let pressure = std::fs::read_to_string("/proc/pressure/memory")
+        .ok()
+        .map_or(MemoryPressure::Normal, |text| parse_linux_memory_psi(&text));
+    Some(HostMemory {
+        total_bytes,
+        available_bytes,
+        pressure,
+    })
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Win32 GlobalMemoryStatusEx queries physical and available RAM"
+)]
+fn query_host_memory_os() -> Option<HostMemory> {
+    use windows_sys::Win32::System::SystemInformation::{
+        GlobalMemoryStatusEx, MEMORYSTATUSEX,
+    };
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        dwMemoryLoad: 0,
+        ullTotalPhys: 0,
+        ullAvailPhys: 0,
+        ullTotalPageFile: 0,
+        ullAvailPageFile: 0,
+        ullTotalVirtual: 0,
+        ullAvailVirtual: 0,
+        ullAvailExtendedVirtual: 0,
+    };
+    // SAFETY: `dwLength` is initialized to `size_of::<MEMORYSTATUSEX>()`.
+    let ok = unsafe { GlobalMemoryStatusEx(&raw mut status) };
+    if ok == 0 || status.ullTotalPhys == 0 {
+        return None;
+    }
+    let pressure = if status.dwMemoryLoad >= 90 {
+        MemoryPressure::Critical
+    } else if status.dwMemoryLoad >= 82 {
+        MemoryPressure::Warn
+    } else {
+        MemoryPressure::Normal
+    };
+    Some(HostMemory {
+        total_bytes: status.ullTotalPhys,
+        available_bytes: status.ullAvailPhys.min(status.ullTotalPhys),
+        pressure,
+    })
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+const fn query_host_memory_os() -> Option<HostMemory> {
+    None
 }
 
 /// Limits governing bounded-write disk spilling.
@@ -544,11 +997,11 @@ pub struct SpillBudget {
     /// space on the spill volume (`0` disables the fractional cap).
     pub max_free_divisor: u64,
     /// After finalizing totals and classification, also spill the sealed
-    /// `dirs`, `names`, tail `leaves`, and cold clone tables if they fit
-    /// inside the remaining budget.
+    /// `dirs`, `names`, tail `leaves`, and cold clone/sharing tables if they
+    /// fit inside the remaining budget.
     pub spill_sealed_nodes: bool,
-    /// Optional explicit directory for unlinked scratch files; defaults to
-    /// [`std::env::temp_dir`].
+    /// Optional explicit directory for unlinked scratch files; `None`
+    /// auto-selects a local real-disk temporary folder.
     pub dir: Option<PathBuf>,
 }
 
@@ -593,6 +1046,7 @@ pub enum SpillFallback {
     serde::Serialize,
     serde::Deserialize,
 )]
+#[serde(default)]
 pub struct SpillStats {
     /// Total logical bytes written to scratch files while building and sealing
     /// this tree (including any bytes written before a mid-scan rollback).
@@ -605,6 +1059,9 @@ pub struct SpillStats {
     pub nodes_spilled_bytes: u64,
     /// Side-table allocation bytes currently backed by a read-only spill mapping.
     pub allocations_spilled_bytes: u64,
+    /// Directory sharing summary table bytes currently backed by a read-only
+    /// spill mapping.
+    pub sharings_spilled_bytes: u64,
     /// Reason spilling was skipped, capped, or rolled back, if any.
     pub fallback: Option<SpillFallback>,
 }
@@ -615,6 +1072,7 @@ impl SpillStats {
         self.names_spilled_bytes
             + self.nodes_spilled_bytes
             + self.allocations_spilled_bytes
+            + self.sharings_spilled_bytes
     }
 }
 
@@ -667,12 +1125,18 @@ fn apply_reclaimable_sample(
 }
 
 /// Per-tree spill configuration and cumulative write history.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct SpillState {
     pub(super) policy: SpillPolicy,
     pub(super) bytes_written: u64,
     pub(super) fallback: Option<SpillFallback>,
     pub(super) reclaimable_sample: Option<ReclaimableSample>,
+}
+
+impl Default for SpillState {
+    fn default() -> Self {
+        Self::new(SpillPolicy::Off)
+    }
 }
 
 impl SpillState {
@@ -760,28 +1224,264 @@ pub fn is_memory_backed_mount(
         .filter(|mount| path.starts_with(&mount.point))
         .max_by_key(|mount| mount.point.as_os_str().len())
         .is_some_and(|mount| {
-            matches!(mount.fstype.as_str(), "tmpfs" | "ramfs" | "devtmpfs")
+            matches!(
+                mount.fstype.as_str(),
+                "tmpfs" | "ramfs" | "devtmpfs" | "zram"
+            )
         })
 }
 
-fn resolve_spill_dir(budget: &SpillBudget) -> Result<PathBuf, SpillFallback> {
-    let dir = budget.dir.clone().unwrap_or_else(std::env::temp_dir);
-    if !dir.is_dir() {
-        return Err(SpillFallback::IoError);
+/// Whether `path` resolves onto a network or remote mount where an active
+/// read-only `mmap` could raise `SIGBUS` if the mount disconnects.
+#[cfg_attr(
+    not(any(target_os = "linux", test)),
+    allow(
+        dead_code,
+        reason = "used on Linux at runtime and tested on every platform"
+    )
+)]
+pub fn is_network_mount(mounts: &[crate::space::Mount], path: &Path) -> bool {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.point))
+        .max_by_key(|mount| mount.point.as_os_str().len())
+        .is_some_and(|mount| {
+            matches!(
+                mount.fstype.as_str(),
+                "nfs"
+                    | "nfs4"
+                    | "cifs"
+                    | "smb"
+                    | "smbfs"
+                    | "smb3"
+                    | "afpfs"
+                    | "webdav"
+                    | "fuse.sshfs"
+                    | "sshfs"
+                    | "9p"
+                    | "afs"
+                    | "ceph"
+                    | "glusterfs"
+            )
+        })
+}
+
+/// Classification of a candidate scratch directory's backing filesystem.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScratchMountKind {
+    LocalDisk,
+    MemoryBacked,
+    RemoteOrRemovable,
+}
+
+#[cfg(target_os = "linux")]
+fn classify_scratch_mount(dir: &Path) -> ScratchMountKind {
+    let Ok(table) = std::fs::read_to_string("/proc/self/mounts") else {
+        return ScratchMountKind::LocalDisk;
+    };
+    let mounts = crate::space::parse_mounts(&table);
+    let resolved = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    if is_memory_backed_mount(&mounts, &resolved) {
+        ScratchMountKind::MemoryBacked
+    } else if is_network_mount(&mounts, &resolved) {
+        ScratchMountKind::RemoteOrRemovable
+    } else {
+        ScratchMountKind::LocalDisk
     }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(
+    unsafe_code,
+    reason = "statfs checks MNT_LOCAL and filesystem type for scratch dir"
+)]
+fn classify_scratch_mount(dir: &Path) -> ScratchMountKind {
+    use std::ffi::{CStr, CString};
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let Ok(cpath) = CString::new(dir.as_os_str().as_bytes()) else {
+        return ScratchMountKind::LocalDisk;
+    };
+    // SAFETY: `statfs` writes into a zeroed `libc::statfs` struct.
+    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
+    // SAFETY: valid NUL-terminated path and writable struct pointer.
+    let rc = unsafe { libc::statfs(cpath.as_ptr(), &raw mut stat) };
+    if rc != 0 {
+        return ScratchMountKind::LocalDisk;
+    }
+    // SAFETY: `f_fstypename` is NUL-terminated by the Darwin kernel.
+    let fstype =
+        unsafe { CStr::from_ptr(stat.f_fstypename.as_ptr()) }.to_string_lossy();
+    if matches!(fstype.as_ref(), "tmpfs" | "ramfs" | "devfs") {
+        return ScratchMountKind::MemoryBacked;
+    }
+    if (stat.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+        return ScratchMountKind::RemoteOrRemovable;
+    }
+    ScratchMountKind::LocalDisk
+}
+
+#[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "Win32 GetDriveTypeW filters RAM disks and network/removable drives"
+)]
+fn classify_scratch_mount(dir: &Path) -> ScratchMountKind {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_REMOTE: u32 = 4;
+    const DRIVE_CDROM: u32 = 5;
+    const DRIVE_RAMDISK: u32 = 6;
+
+    let Some(root) = dir.ancestors().last() else {
+        return ScratchMountKind::LocalDisk;
+    };
+    let mut wide: Vec<u16> = root.as_os_str().encode_wide().collect();
+    if !wide.ends_with(&[b'\\' as u16]) {
+        wide.push(b'\\' as u16);
+    }
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated UTF-16.
+    match unsafe { GetDriveTypeW(wide.as_ptr()) } {
+        DRIVE_RAMDISK => ScratchMountKind::MemoryBacked,
+        DRIVE_REMOTE | DRIVE_REMOVABLE | DRIVE_CDROM => {
+            ScratchMountKind::RemoteOrRemovable
+        }
+        _ => ScratchMountKind::LocalDisk,
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+const fn classify_scratch_mount(_dir: &Path) -> ScratchMountKind {
+    ScratchMountKind::LocalDisk
+}
+
+/// Ordered automatic scratch directory candidates when `SpillBudget::dir` is
+/// `None`. Always prefers local disk-backed ephemeral directories and skips
+/// RAM-backed mounts (such as `/tmp` on Linux `tmpfs`).
+fn auto_scratch_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_unique = |path: PathBuf| {
+        if !path.as_os_str().is_empty() && !out.contains(&path) {
+            out.push(path);
+        }
+    };
+    push_unique(std::env::temp_dir());
     #[cfg(target_os = "linux")]
     {
-        if let Ok(table) = std::fs::read_to_string("/proc/self/mounts") {
-            let resolved = dir.canonicalize().unwrap_or_else(|_| dir.clone());
-            if is_memory_backed_mount(
-                &crate::space::parse_mounts(&table),
-                &resolved,
-            ) {
-                return Err(SpillFallback::MemoryBackedFs);
+        push_unique(PathBuf::from("/var/tmp"));
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+            push_unique(PathBuf::from(xdg));
+        } else if let Some(home) = std::env::home_dir() {
+            push_unique(home.join(".cache"));
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        push_unique(PathBuf::from("/tmp"));
+        if let Some(home) = std::env::home_dir() {
+            push_unique(home.join("Library/Caches"));
+        }
+    }
+    out
+}
+
+/// Choose the first local real-disk scratch directory candidate with enough
+/// free-space headroom and return `(dir, effective_write_cap)`.
+fn select_scratch_candidate<F, G>(
+    candidates: &[PathBuf],
+    budget: &SpillBudget,
+    already_written: u64,
+    mut classify: F,
+    mut space_of: G,
+) -> Result<(PathBuf, usize), SpillFallback>
+where
+    F: FnMut(&Path) -> Option<ScratchMountKind>,
+    G: FnMut(&Path) -> io::Result<SpaceInfo>,
+{
+    let mut saw_memory_backed = false;
+    let mut best_error: Option<SpillFallback> = None;
+    for dir in candidates {
+        match classify(dir) {
+            None | Some(ScratchMountKind::RemoteOrRemovable) => continue,
+            Some(ScratchMountKind::MemoryBacked) => {
+                saw_memory_backed = true;
+                continue;
+            }
+            Some(ScratchMountKind::LocalDisk) => {}
+        }
+        let Ok(space) = space_of(dir) else {
+            best_error.get_or_insert(SpillFallback::IoError);
+            continue;
+        };
+        match effective_write_cap(budget, space, already_written) {
+            Ok(cap) => return Ok((dir.clone(), cap)),
+            Err(reason) => {
+                best_error = Some(match best_error {
+                    Some(SpillFallback::BudgetReached) => {
+                        SpillFallback::BudgetReached
+                    }
+                    _ => reason,
+                });
             }
         }
     }
-    Ok(dir)
+    Err(best_error.unwrap_or(if saw_memory_backed {
+        SpillFallback::MemoryBackedFs
+    } else {
+        SpillFallback::IoError
+    }))
+}
+
+/// Resolve a safe, local real-disk scratch directory and compute its live
+/// effective write cap without creating any file.
+fn resolve_spill_dir_and_cap(
+    budget: &SpillBudget,
+    already_written: u64,
+    sample: &mut Option<ReclaimableSample>,
+) -> Result<(PathBuf, usize), SpillFallback> {
+    // Explicit override: honor strictly, never silently redirect to another volume.
+    if let Some(dir) = &budget.dir {
+        if !dir.is_dir() {
+            return Err(SpillFallback::IoError);
+        }
+        match classify_scratch_mount(dir) {
+            ScratchMountKind::MemoryBacked => {
+                return Err(SpillFallback::MemoryBackedFs);
+            }
+            ScratchMountKind::RemoteOrRemovable => {
+                return Err(SpillFallback::IoError);
+            }
+            ScratchMountKind::LocalDisk => {}
+        }
+        let space = query_space(dir, already_written, sample)
+            .map_err(|_| SpillFallback::IoError)?;
+        let cap = effective_write_cap(budget, space, already_written)?;
+        return Ok((dir.clone(), cap));
+    }
+
+    // Self-configuring mode: iterate prioritized local real-disk candidates
+    // (e.g. automatically falling back from tmpfs `/tmp` to `/var/tmp` on Linux).
+    let candidates = auto_scratch_candidates();
+    let initial_sample = *sample;
+    let mut winning_sample = initial_sample;
+    let selected = select_scratch_candidate(
+        &candidates,
+        budget,
+        already_written,
+        |dir| dir.is_dir().then(|| classify_scratch_mount(dir)),
+        |dir| {
+            let mut candidate_sample = initial_sample;
+            let space =
+                query_space(dir, already_written, &mut candidate_sample)?;
+            winning_sample = candidate_sample;
+            Ok(space)
+        },
+    )?;
+    *sample = winning_sample;
+    Ok(selected)
 }
 
 fn query_space(
@@ -1936,10 +2636,22 @@ impl StrChunk {
     }
 }
 
+/// Activation strategy for [`ChunkSpillWriter`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationMode {
+    /// Activate once accumulated leaf bytes cross `auto_stage1_threshold(host)`
+    /// (always at least `budget.min_spill_bytes`).
+    Auto,
+    /// Activate deterministically once accumulated leaf bytes reach
+    /// `budget.min_spill_bytes`.
+    Bounded,
+}
+
 /// Streaming Stage 1 writer for completed leaf chunks during `Tree::build`.
 #[derive(Debug)]
 pub(super) struct ChunkSpillWriter {
     budget: SpillBudget,
+    mode: ActivationMode,
     phase: SpillPhase,
     /// Includes committed writes even if the chunks later return to RAM.
     bytes_written: u64,
@@ -1961,6 +2673,8 @@ enum SpillPhase {
 struct SpillThreshold {
     counted: usize,
     bytes: u64,
+    last_mem_check_bytes: u64,
+    cached_auto_threshold: Option<u64>,
 }
 
 impl SpillThreshold {
@@ -1968,14 +2682,19 @@ impl SpillThreshold {
         Self {
             counted: 0,
             bytes: 0,
+            last_mem_check_bytes: 0,
+            cached_auto_threshold: None,
         }
     }
 
-    /// Size of the first nonempty chunk once enough completed bytes exist.
+    /// Size of the first nonempty chunk once enough completed bytes exist
+    /// (and, in `Auto` mode, host memory pressure / watermark allows spilling).
     fn first_ready(
         &mut self,
         completed: &[ByteChunk],
         minimum: u64,
+        mode: ActivationMode,
+        force_mem_check: bool,
     ) -> Option<usize> {
         for chunk in completed.iter().skip(self.counted) {
             #[cfg(test)]
@@ -1985,6 +2704,23 @@ impl SpillThreshold {
         }
         if self.bytes == 0 || self.bytes < minimum {
             return None;
+        }
+        if mode == ActivationMode::Auto {
+            let should_check = force_mem_check
+                || self.cached_auto_threshold.is_none()
+                || self.bytes.saturating_sub(self.last_mem_check_bytes)
+                    >= MEMORY_CHECK_INTERVAL_BYTES;
+            if should_check {
+                let threshold = host_memory().map_or_else(
+                    || FALLBACK_AUTO_STAGE1_BYTES.max(minimum),
+                    |host| auto_stage1_threshold_with_floor(host, minimum),
+                );
+                self.last_mem_check_bytes = self.bytes;
+                self.cached_auto_threshold = Some(threshold);
+            }
+            if self.bytes < self.cached_auto_threshold.unwrap_or(minimum) {
+                return None;
+            }
         }
         completed.iter().map(ByteChunk::len).find(|&len| len > 0)
     }
@@ -2010,6 +2746,17 @@ impl ChunkSpillWriter {
     pub(super) const fn new(budget: SpillBudget) -> Self {
         Self {
             budget,
+            mode: ActivationMode::Bounded,
+            phase: SpillPhase::Waiting(SpillThreshold::new()),
+            bytes_written: 0,
+            reclaimable_sample: None,
+        }
+    }
+
+    pub(super) const fn new_auto(budget: SpillBudget) -> Self {
+        Self {
+            budget,
+            mode: ActivationMode::Auto,
             phase: SpillPhase::Waiting(SpillThreshold::new()),
             bytes_written: 0,
             reclaimable_sample: None,
@@ -2036,6 +2783,15 @@ impl ChunkSpillWriter {
         chunks: &mut [ByteChunk],
         completed: usize,
     ) {
+        self.maybe_spill_inner(chunks, completed, false);
+    }
+
+    fn maybe_spill_inner(
+        &mut self,
+        chunks: &mut [ByteChunk],
+        completed: usize,
+        force_mem_check: bool,
+    ) {
         let phase = std::mem::replace(
             &mut self.phase,
             SpillPhase::Waiting(SpillThreshold::new()),
@@ -2045,6 +2801,8 @@ impl ChunkSpillWriter {
                 let Some(first_len) = threshold.first_ready(
                     &chunks[..completed],
                     self.budget.min_spill_bytes,
+                    self.mode,
+                    force_mem_check,
                 ) else {
                     self.phase = SpillPhase::Waiting(threshold);
                     return;
@@ -2098,7 +2856,7 @@ impl ChunkSpillWriter {
         chunks: &mut [ByteChunk],
         state: &mut SpillState,
     ) {
-        self.maybe_spill(chunks, chunks.len());
+        self.maybe_spill_inner(chunks, chunks.len(), true);
         let fallback = match self.phase {
             SpillPhase::Waiting(_) => None,
             SpillPhase::Ram(reason) => Some(reason),
@@ -2125,10 +2883,8 @@ impl ActiveSpill {
         first_len: usize,
         sample: &mut Option<ReclaimableSample>,
     ) -> Result<Self, SpillFallback> {
-        let dir = resolve_spill_dir(budget)?;
-        let space =
-            query_space(&dir, 0, sample).map_err(|_| SpillFallback::IoError)?;
-        let effective_cap = effective_write_cap(budget, space, 0)?;
+        let (dir, effective_cap) =
+            resolve_spill_dir_and_cap(budget, 0, sample)?;
         if first_len > effective_cap {
             return Err(SpillFallback::BudgetReached);
         }
@@ -2322,6 +3078,31 @@ impl<T: SpillPod> Deref for Buf<T> {
 }
 
 impl<T: SpillPod> Buf<T> {
+    /// Allocate a `len`-element buffer initialized with `value`, using direct
+    /// anonymous `mmap` on macOS once `len * size_of::<T>() >= 4 MiB` so
+    /// large temporary scratch vectors (`relayout`'s permutation table) unmap
+    /// immediately on drop instead of lingering in `MallocLargeCache`.
+    pub(super) fn filled(value: T, len: usize) -> Self {
+        #[cfg(target_os = "macos")]
+        if len.saturating_mul(size_of::<T>()) >= ANON_THRESHOLD_BYTES
+            && let Ok(mut anon) = AnonVec::try_with_capacity(len)
+        {
+            // SAFETY: `anon.cap >= len`, `T: Copy` (no drop glue).
+            #[allow(
+                unsafe_code,
+                reason = "initialize newly mapped AnonVec prefix with value"
+            )]
+            unsafe {
+                let slice =
+                    std::slice::from_raw_parts_mut(anon.ptr.as_ptr(), len);
+                slice.fill(value);
+                anon.len = len;
+            }
+            return Self::Anon(anon);
+        }
+        Self::Ram(vec![value; len])
+    }
+
     pub(super) fn as_slice(&self) -> &[T] {
         match self {
             Self::Ram(v) => v,
@@ -2421,6 +3202,29 @@ impl<T: SpillPod> Buf<T> {
             Self::Ram(v) => v,
             #[cfg(target_os = "macos")]
             Self::Anon(a) => a.as_mut_slice(),
+            Self::Spilled(_) => unreachable!(),
+        }
+    }
+
+    /// Obtain mutable `Vec` access, copying back to RAM on first mutation if
+    /// currently backed by a read-only spill mapping or anonymous mapping.
+    pub(super) fn make_mut_vec(&mut self) -> &mut Vec<T> {
+        match self {
+            Self::Ram(_) => {}
+            #[cfg(target_os = "macos")]
+            Self::Anon(anon) => {
+                *self = Self::Ram(super::copied(anon.as_slice()));
+            }
+            Self::Spilled(mapped) => {
+                #[cfg(test)]
+                BUF_COW_COPIES.set(BUF_COW_COPIES.get() + 1);
+                *self = Self::Ram(super::copied(mapped.as_slice()));
+            }
+        }
+        match self {
+            Self::Ram(v) => v,
+            #[cfg(target_os = "macos")]
+            Self::Anon(_) => unreachable!(),
             Self::Spilled(_) => unreachable!(),
         }
     }
@@ -2646,11 +3450,16 @@ fn pad_to(
 }
 
 /// Mutable bundle of sealed cold buffers passed into Stage 2 spilling.
-pub(super) struct Stage2Targets<'a, D, S, C>
+pub(super) struct Stage2Targets<'a, D, S, C, L, SS, SC, DS, DD>
 where
     D: SpillPod,
     S: SpillPod,
     C: SpillPod,
+    L: SpillPod,
+    SS: SpillPod,
+    SC: SpillPod,
+    DS: SpillPod,
+    DD: SpillPod,
 {
     pub(super) dirs: &'a mut Buf<D>,
     pub(super) leaves: &'a mut [ByteChunk],
@@ -2659,6 +3468,11 @@ where
     pub(super) dict_ids: &'a mut Buf<u32>,
     pub(super) shared: &'a mut Buf<S>,
     pub(super) clones: &'a mut Buf<C>,
+    pub(super) links: &'a mut Buf<L>,
+    pub(super) sharing_simple: &'a mut Buf<SS>,
+    pub(super) sharing_compact: &'a mut Buf<SC>,
+    pub(super) dir_sharing_sparse: &'a mut Buf<DS>,
+    pub(super) dir_sharing_dense: &'a mut Buf<DD>,
 }
 
 /// Stage 2: write sealed cold buffers once sequentially to one unlinked scratch
@@ -2667,17 +3481,24 @@ where
 ///
 /// On any space limit or I/O failure, the unlinked Stage 2 file is closed
 /// immediately and every in-RAM buffer remains untouched.
-pub(super) fn seal_stage2<D, S, C>(
+pub(super) fn seal_stage2<D, S, C, L, SS, SC, DS, DD>(
     state: &mut SpillState,
     total_tree_bytes: u64,
-    targets: &mut Stage2Targets<'_, D, S, C>,
+    targets: &mut Stage2Targets<'_, D, S, C, L, SS, SC, DS, DD>,
 ) where
     D: SpillPod,
     S: SpillPod,
     C: SpillPod,
+    L: SpillPod,
+    SS: SpillPod,
+    SC: SpillPod,
+    DS: SpillPod,
+    DD: SpillPod,
 {
-    let SpillPolicy::Bounded(budget) = &state.policy else {
-        return;
+    let (budget, is_auto) = match &state.policy {
+        SpillPolicy::Off => return,
+        SpillPolicy::Auto(budget) => (budget, true),
+        SpillPolicy::Bounded(budget) => (budget, false),
     };
     if !budget.spill_sealed_nodes {
         return;
@@ -2693,26 +3514,33 @@ pub(super) fn seal_stage2<D, S, C>(
     ) {
         return;
     }
-    // Small trees stay completely in RAM (zero scratch files, zero writes).
-    if total_tree_bytes < budget.min_spill_bytes {
+    if is_auto {
+        // When Stage 1 already spilled (memory pressure or high leaf watermark
+        // already crossed), also seal Stage 2 cold buffers inside remaining
+        // budget. Otherwise keep the tree completely in RAM (0 scratch files,
+        // 0 bytes written) unless total tree bytes cross the host-RAM Stage 2
+        // watermark.
+        if state.bytes_written == 0 {
+            let stage2_floor = budget.min_spill_bytes.saturating_mul(2);
+            let threshold = host_memory().map_or_else(
+                || FALLBACK_AUTO_STAGE2_BYTES.max(stage2_floor),
+                |host| auto_stage2_threshold_with_floor(host, stage2_floor),
+            );
+            if total_tree_bytes < threshold {
+                return;
+            }
+        }
+    } else if total_tree_bytes < budget.min_spill_bytes {
+        // Bounded mode: small trees stay completely in RAM.
         return;
     }
 
-    let dir = match resolve_spill_dir(budget) {
-        Ok(dir) => dir,
-        Err(reason) => {
-            state.fallback = Some(reason);
-            return;
-        }
-    };
-    let Ok(space) =
-        query_space(&dir, state.bytes_written, &mut state.reclaimable_sample)
-    else {
-        state.fallback = Some(SpillFallback::IoError);
-        return;
-    };
-    let cap = match effective_write_cap(budget, space, state.bytes_written) {
-        Ok(cap) => cap,
+    let (dir, cap) = match resolve_spill_dir_and_cap(
+        budget,
+        state.bytes_written,
+        &mut state.reclaimable_sample,
+    ) {
+        Ok(res) => res,
         Err(reason) => {
             state.fallback = Some(reason);
             return;
@@ -2748,19 +3576,65 @@ pub(super) fn seal_stage2<D, S, C>(
     let ids_plan = plan_region(targets.dict_ids, &mut cursor, data_cap);
     let clones_plan = plan_region(targets.clones, &mut cursor, data_cap);
     let shared_plan = plan_region(targets.shared, &mut cursor, data_cap);
+    let links_plan = plan_region(targets.links, &mut cursor, data_cap);
+    let sharing_simple_plan =
+        plan_region(targets.sharing_simple, &mut cursor, data_cap);
+    let sharing_compact_plan =
+        plan_region(targets.sharing_compact, &mut cursor, data_cap);
+    let dir_sharing_sparse_plan =
+        plan_region(targets.dir_sharing_sparse, &mut cursor, data_cap);
+    let dir_sharing_dense_plan =
+        plan_region(targets.dir_sharing_dense, &mut cursor, data_cap);
 
-    let dirs_skipped = dirs_plan.is_none()
-        && !matches!(targets.dirs, Buf::Spilled(_))
-        && !targets.dirs.is_empty();
-    let ids_skipped = ids_plan.is_none()
-        && !matches!(targets.dict_ids, Buf::Spilled(_))
-        && !targets.dict_ids.is_empty();
-    let clones_skipped = clones_plan.is_none()
-        && !matches!(targets.clones, Buf::Spilled(_))
-        && !targets.clones.is_empty();
-    let shared_skipped = shared_plan.is_none()
-        && !matches!(targets.shared, Buf::Spilled(_))
-        && !targets.shared.is_empty();
+    let was_skipped =
+        |plan: &Option<RegionPlan>, is_spilled: bool, is_empty: bool| {
+            plan.is_none() && !is_spilled && !is_empty
+        };
+    let dirs_skipped = was_skipped(
+        &dirs_plan,
+        matches!(targets.dirs, Buf::Spilled(_)),
+        targets.dirs.is_empty(),
+    );
+    let ids_skipped = was_skipped(
+        &ids_plan,
+        matches!(targets.dict_ids, Buf::Spilled(_)),
+        targets.dict_ids.is_empty(),
+    );
+    let clones_skipped = was_skipped(
+        &clones_plan,
+        matches!(targets.clones, Buf::Spilled(_)),
+        targets.clones.is_empty(),
+    );
+    let shared_skipped = was_skipped(
+        &shared_plan,
+        matches!(targets.shared, Buf::Spilled(_)),
+        targets.shared.is_empty(),
+    );
+    let links_skipped = was_skipped(
+        &links_plan,
+        matches!(targets.links, Buf::Spilled(_)),
+        targets.links.is_empty(),
+    );
+    let sharing_simple_skipped = was_skipped(
+        &sharing_simple_plan,
+        matches!(targets.sharing_simple, Buf::Spilled(_)),
+        targets.sharing_simple.is_empty(),
+    );
+    let sharing_compact_skipped = was_skipped(
+        &sharing_compact_plan,
+        matches!(targets.sharing_compact, Buf::Spilled(_)),
+        targets.sharing_compact.is_empty(),
+    );
+    let dir_sharing_sparse_skipped = was_skipped(
+        &dir_sharing_sparse_plan,
+        matches!(targets.dir_sharing_sparse, Buf::Spilled(_)),
+        targets.dir_sharing_sparse.is_empty(),
+    );
+    let dir_sharing_dense_skipped = was_skipped(
+        &dir_sharing_dense_plan,
+        matches!(targets.dir_sharing_dense, Buf::Spilled(_)),
+        targets.dir_sharing_dense.is_empty(),
+    );
 
     if dirs_skipped
         || leaves_skipped
@@ -2769,6 +3643,11 @@ pub(super) fn seal_stage2<D, S, C>(
         || ids_skipped
         || clones_skipped
         || shared_skipped
+        || links_skipped
+        || sharing_simple_skipped
+        || sharing_compact_skipped
+        || dir_sharing_sparse_skipped
+        || dir_sharing_dense_skipped
     {
         state.fallback = Some(SpillFallback::BudgetReached);
     }
@@ -2779,7 +3658,12 @@ pub(super) fn seal_stage2<D, S, C>(
         + inline_plans.iter().map(|p| p.len).sum::<usize>()
         + ids_plan.as_ref().map_or(0, |p| p.byte_len)
         + clones_plan.as_ref().map_or(0, |p| p.byte_len)
-        + shared_plan.as_ref().map_or(0, |p| p.byte_len);
+        + shared_plan.as_ref().map_or(0, |p| p.byte_len)
+        + links_plan.as_ref().map_or(0, |p| p.byte_len)
+        + sharing_simple_plan.as_ref().map_or(0, |p| p.byte_len)
+        + sharing_compact_plan.as_ref().map_or(0, |p| p.byte_len)
+        + dir_sharing_sparse_plan.as_ref().map_or(0, |p| p.byte_len)
+        + dir_sharing_dense_plan.as_ref().map_or(0, |p| p.byte_len);
 
     // Avoid creating a Stage 2 file when nothing meaningful fit in the
     // remaining budget (unless `dirs` itself fit).
@@ -2913,6 +3797,43 @@ pub(super) fn seal_stage2<D, S, C>(
             S::write_all_initialized(targets.shared.as_slice(), &mut file)?;
             written += plan.byte_len;
         }
+        if let Some(plan) = &links_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            L::write_all_initialized(targets.links.as_slice(), &mut file)?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &sharing_simple_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            SS::write_all_initialized(
+                targets.sharing_simple.as_slice(),
+                &mut file,
+            )?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &sharing_compact_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            SC::write_all_initialized(
+                targets.sharing_compact.as_slice(),
+                &mut file,
+            )?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &dir_sharing_sparse_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            DS::write_all_initialized(
+                targets.dir_sharing_sparse.as_slice(),
+                &mut file,
+            )?;
+            written += plan.byte_len;
+        }
+        if let Some(plan) = &dir_sharing_dense_plan {
+            pad_to(&mut file, &mut written, plan.offset)?;
+            DD::write_all_initialized(
+                targets.dir_sharing_dense.as_slice(),
+                &mut file,
+            )?;
+            written += plan.byte_len;
+        }
         pad_to(&mut file, &mut written, sections_offset)?;
         write_checked(&mut file, &sections_bytes)?;
         written += sections_bytes.len();
@@ -2973,6 +3894,41 @@ pub(super) fn seal_stage2<D, S, C>(
     }
     if let Some(plan) = shared_plan {
         *targets.shared = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = links_plan {
+        *targets.links = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = sharing_simple_plan {
+        *targets.sharing_simple = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = sharing_compact_plan {
+        *targets.sharing_compact = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = dir_sharing_sparse_plan {
+        *targets.dir_sharing_sparse = Buf::Spilled(Arc::new(MappedSlice::new(
+            Arc::clone(&mapping),
+            plan.offset,
+            plan.elem_len,
+        )));
+    }
+    if let Some(plan) = dir_sharing_dense_plan {
+        *targets.dir_sharing_dense = Buf::Spilled(Arc::new(MappedSlice::new(
             mapping,
             plan.offset,
             plan.elem_len,
@@ -2989,13 +3945,17 @@ pub mod fault {
     use std::io;
     use std::sync::{Mutex, RwLock};
 
+    use super::HostMemory;
     use crate::space::SpaceInfo;
 
-    /// Deterministic fault injection for testing full-disk and `ENOSPC`
-    /// fallback paths without needing a real full partition.
+    /// Deterministic fault injection for testing full-disk, `ENOSPC`, and
+    /// memory-pressure transitions without needing a real full partition or
+    /// host OOM.
     #[derive(Clone, Debug)]
     pub struct Plan {
         pub space: Option<SpaceInfo>,
+        pub host_memory: Option<HostMemory>,
+        pub host_memory_sequence: Vec<HostMemory>,
         pub fail_open: bool,
         pub fail_write_after: Option<usize>,
         pub written_so_far: usize,
@@ -3005,6 +3965,30 @@ pub mod fault {
         pub const fn space(space: SpaceInfo) -> Self {
             Self {
                 space: Some(space),
+                host_memory: None,
+                host_memory_sequence: Vec::new(),
+                fail_open: false,
+                fail_write_after: None,
+                written_so_far: 0,
+            }
+        }
+
+        pub const fn host_memory(host: HostMemory) -> Self {
+            Self {
+                space: None,
+                host_memory: Some(host),
+                host_memory_sequence: Vec::new(),
+                fail_open: false,
+                fail_write_after: None,
+                written_so_far: 0,
+            }
+        }
+
+        pub const fn host_memory_sequence(seq: Vec<HostMemory>) -> Self {
+            Self {
+                space: None,
+                host_memory: None,
+                host_memory_sequence: seq,
                 fail_open: false,
                 fail_write_after: None,
                 written_so_far: 0,
@@ -3014,6 +3998,8 @@ pub mod fault {
         pub const fn fail_open() -> Self {
             Self {
                 space: None,
+                host_memory: None,
+                host_memory_sequence: Vec::new(),
                 fail_open: true,
                 fail_write_after: None,
                 written_so_far: 0,
@@ -3023,6 +4009,8 @@ pub mod fault {
         pub const fn fail_write_after(bytes: usize) -> Self {
             Self {
                 space: None,
+                host_memory: None,
+                host_memory_sequence: Vec::new(),
                 fail_open: false,
                 fail_write_after: Some(bytes),
                 written_so_far: 0,
@@ -3077,6 +4065,28 @@ pub mod fault {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(plan);
         let _guard = ResetGlobal;
         f()
+    }
+
+    pub(super) fn host_memory_override() -> Option<HostMemory> {
+        let take = |plan: &mut Plan| -> Option<HostMemory> {
+            if plan.host_memory_sequence.is_empty() {
+                plan.host_memory
+            } else if plan.host_memory_sequence.len() > 1 {
+                Some(plan.host_memory_sequence.remove(0))
+            } else {
+                Some(plan.host_memory_sequence[0])
+            }
+        };
+        if let Some(host) =
+            ACTIVE.with_borrow_mut(|slot| slot.as_mut().and_then(take))
+        {
+            return Some(host);
+        }
+        GLOBAL_ACTIVE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+            .and_then(take)
     }
 
     pub(super) fn space_override() -> Option<SpaceInfo> {
@@ -3354,6 +4364,8 @@ mod tests {
             }),
             ..raw_only
         };
+        // 165 GiB / 10 (max_free_divisor) = 16.5 GiB > 16 GiB max_write_bytes,
+        // so the cap is bounded cleanly by `budget.max_write_bytes`.
         assert_eq!(
             effective_write_cap(&budget, with_purgeable, 0),
             Ok(usize::try_from(budget.max_write_bytes).expect("fits usize"))
@@ -3848,5 +4860,395 @@ mod tests {
             writer.read_staged_block(offset, len, len + 10).is_err(),
             "offset > chunk_len must return Err, not panic"
         );
+    }
+
+    #[test]
+    fn parse_linux_meminfo_and_psi_cover_normal_warn_critical() {
+        let with_avail = "\
+MemTotal:       33554432 kB
+MemFree:         2097152 kB
+MemAvailable:   16777216 kB
+Buffers:          524288 kB
+Cached:          8388608 kB
+";
+        assert_eq!(
+            parse_linux_meminfo(with_avail),
+            Some((32 * 1024 * 1024 * 1024, 16 * 1024 * 1024 * 1024))
+        );
+        let legacy = "\
+MemTotal:       16777216 kB
+MemFree:         1048576 kB
+Buffers:          524288 kB
+Cached:          2621440 kB
+";
+        assert_eq!(
+            parse_linux_meminfo(legacy),
+            Some((16 * 1024 * 1024 * 1024, 4 * 1024 * 1024 * 1024))
+        );
+        assert_eq!(parse_linux_meminfo("garbage"), None);
+
+        assert_eq!(
+            parse_linux_memory_psi(
+                "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n\
+                 full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"
+            ),
+            MemoryPressure::Normal
+        );
+        assert_eq!(
+            parse_linux_memory_psi(
+                "some avg10=30.50 avg60=10.00 avg300=2.00 total=99\n\
+                 full avg10=0.50 avg60=0.10 avg300=0.00 total=10\n"
+            ),
+            MemoryPressure::Warn
+        );
+        assert_eq!(
+            parse_linux_memory_psi(
+                "some avg10=50.00 avg60=20.00 avg300=5.00 total=100\n\
+                 full avg10=12.00 avg60=5.00 avg300=1.00 total=50\n"
+            ),
+            MemoryPressure::Critical
+        );
+    }
+
+    #[test]
+    fn auto_watermarks_stay_silent_for_normal_scans_and_drop_under_pressure() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+
+        // Healthy 32 GiB workstation with 16 GiB available:
+        // Stage 1 watermark is 1 GiB leaves, Stage 2 is 2 GiB total tree — so
+        // a 1 TB drive (~175 MiB leaves, ~303 MiB total) writes 0 bytes.
+        let healthy_32g = HostMemory {
+            total_bytes: 32 * gib,
+            available_bytes: 16 * gib,
+            pressure: MemoryPressure::Normal,
+        };
+        assert_eq!(
+            effective_memory_pressure(healthy_32g),
+            MemoryPressure::Normal
+        );
+        assert_eq!(auto_stage1_threshold(healthy_32g), gib);
+        assert_eq!(auto_stage2_threshold(healthy_32g), 2 * gib);
+
+        // Tight available RAM (< 12% or < 1.5 GiB) escalates to Warn even if
+        // OS pressure still says Normal.
+        let tight_32g = HostMemory {
+            total_bytes: 32 * gib,
+            available_bytes: 2 * gib,
+            pressure: MemoryPressure::Normal,
+        };
+        assert_eq!(effective_memory_pressure(tight_32g), MemoryPressure::Warn);
+        assert!(auto_stage1_threshold(tight_32g) <= 256 * mib);
+
+        // Critical OS pressure drops straight to the 64 MiB floor.
+        let critical = HostMemory {
+            total_bytes: 32 * gib,
+            available_bytes: 8 * gib,
+            pressure: MemoryPressure::Critical,
+        };
+        assert_eq!(
+            effective_memory_pressure(critical),
+            MemoryPressure::Critical
+        );
+        assert_eq!(auto_stage1_threshold(critical), DEFAULT_MIN_SPILL_BYTES);
+        assert_eq!(auto_stage2_threshold(critical), 128 * mib);
+    }
+
+    #[test]
+    fn self_configuring_scratch_skips_tmpfs_and_network_mounts() {
+        let mounts = vec![
+            Mount {
+                source: "/dev/nvme0n1p2".to_string(),
+                point: PathBuf::from("/"),
+                fstype: "ext4".to_string(),
+                options: String::new(),
+            },
+            Mount {
+                source: "tmpfs".to_string(),
+                point: PathBuf::from("/tmp"),
+                fstype: "tmpfs".to_string(),
+                options: String::new(),
+            },
+            Mount {
+                source: "/dev/zram0".to_string(),
+                point: PathBuf::from("/mnt/zram"),
+                fstype: "zram".to_string(),
+                options: String::new(),
+            },
+            Mount {
+                source: "nas:/export".to_string(),
+                point: PathBuf::from("/mnt/nfs"),
+                fstype: "nfs4".to_string(),
+                options: String::new(),
+            },
+        ];
+        assert!(is_memory_backed_mount(&mounts, Path::new("/tmp")));
+        assert!(is_memory_backed_mount(&mounts, Path::new("/mnt/zram/sub")));
+        assert!(is_network_mount(&mounts, Path::new("/mnt/nfs/scratch")));
+        assert!(!is_network_mount(&mounts, Path::new("/var/tmp")));
+
+        let gib = 1024_u64 * 1024 * 1024;
+        let ample = SpaceInfo {
+            total: 500 * gib,
+            free: 200 * gib,
+            available: 200 * gib,
+            native: None,
+        };
+        let full = SpaceInfo {
+            total: 500 * gib,
+            free: 0,
+            available: 0,
+            native: None,
+        };
+        let budget = SpillBudget::default();
+        let candidates = vec![
+            PathBuf::from("/tmp"),
+            PathBuf::from("/mnt/nfs"),
+            PathBuf::from("/var/tmp"),
+        ];
+        let classify_linux = |p: &Path| {
+            if is_memory_backed_mount(&mounts, p) {
+                Some(ScratchMountKind::MemoryBacked)
+            } else if is_network_mount(&mounts, p) {
+                Some(ScratchMountKind::RemoteOrRemovable)
+            } else {
+                Some(ScratchMountKind::LocalDisk)
+            }
+        };
+        // Skips tmpfs `/tmp` and network `/mnt/nfs`, automatically picks `/var/tmp`.
+        let (picked, cap) = select_scratch_candidate(
+            &candidates,
+            &budget,
+            0,
+            classify_linux,
+            |_| Ok(ample),
+        )
+        .expect("selects /var/tmp");
+        assert_eq!(picked, PathBuf::from("/var/tmp"));
+        assert_eq!(cap as u64, budget.max_write_bytes);
+
+        // If every candidate is memory-backed, reports MemoryBackedFs.
+        assert_eq!(
+            select_scratch_candidate(
+                &[PathBuf::from("/tmp"), PathBuf::from("/mnt/zram")],
+                &budget,
+                0,
+                |_| Some(ScratchMountKind::MemoryBacked),
+                |_| Ok(ample),
+            ),
+            Err(SpillFallback::MemoryBackedFs)
+        );
+
+        // If real disks are full, reports LowFreeSpace without picking tmpfs.
+        assert_eq!(
+            select_scratch_candidate(
+                &candidates,
+                &budget,
+                0,
+                classify_linux,
+                |_| Ok(full),
+            ),
+            Err(SpillFallback::LowFreeSpace)
+        );
+
+        // Missing explicit override never redirects to boot temp; returns IoError.
+        let missing = SpillBudget {
+            dir: Some(PathBuf::from("/nonexistent-pwrdisk-scratch-override")),
+            ..SpillBudget::default()
+        };
+        let mut sample = None;
+        assert_eq!(
+            resolve_spill_dir_and_cap(&missing, 0, &mut sample),
+            Err(SpillFallback::IoError)
+        );
+    }
+
+    #[test]
+    fn auto_stage1_transitions_from_normal_to_critical_mid_scan() {
+        let gib = 1024_u64 * 1024 * 1024;
+        let mib = 1024_u64 * 1024;
+        let ample = SpaceInfo {
+            total: 500 * gib,
+            free: 200 * gib,
+            available: 200 * gib,
+            native: None,
+        };
+        let normal = HostMemory {
+            total_bytes: 32 * gib,
+            available_bytes: 16 * gib,
+            pressure: MemoryPressure::Normal,
+        };
+        let critical = HostMemory {
+            total_bytes: 32 * gib,
+            available_bytes: 256 * mib,
+            pressure: MemoryPressure::Critical,
+        };
+        let budget = SpillBudget {
+            min_spill_bytes: 1024,
+            max_write_bytes: 512 * mib,
+            min_free_bytes: 0,
+            min_free_percent: 0,
+            max_free_divisor: 0,
+            spill_sealed_nodes: false,
+            dir: None,
+        };
+        let mut writer = ChunkSpillWriter::new_auto(budget);
+        // 10 chunks of 4 MiB each (40 MiB total > MEMORY_CHECK_INTERVAL_BYTES = 32 MiB):
+        // first check sees Normal (threshold 1 GiB -> 0 files opened);
+        // once 32 MiB more accumulates, second check sees Critical -> retroactively spills all chunks.
+        let mut chunks: Vec<ByteChunk> = (0..10_u8)
+            .map(|i| {
+                let mut v = vec![i; 4 * 1024 * 1024];
+                v[0] = 3;
+                ByteChunk::Ram(ChunkBytes::from_vec(v))
+            })
+            .collect();
+        let mut plan =
+            fault::Plan::host_memory_sequence(vec![normal, critical]);
+        plan.space = Some(ample);
+
+        SCRATCH_FILE_OPENS.set(0);
+        fault::with(plan, || {
+            writer.maybe_spill(&mut chunks, 2);
+            assert_eq!(
+                SCRATCH_FILE_OPENS.get(),
+                0,
+                "Normal pressure below watermark must open 0 scratch files"
+            );
+            assert!(matches!(writer.phase, SpillPhase::Waiting(_)));
+
+            // Reaching 10 chunks (40 MiB, >= 32 MiB delta) triggers re-check -> Critical.
+            writer.maybe_spill(&mut chunks, 10);
+            assert_eq!(SCRATCH_FILE_OPENS.get(), 1);
+            assert!(matches!(writer.phase, SpillPhase::Writing(_)));
+
+            let mut state = SpillState::default();
+            writer.finish(&mut chunks, &mut state);
+            assert_eq!(state.fallback, None);
+            assert_eq!(state.bytes_written, 10 * 4 * 1024 * 1024);
+            for (i, chunk) in chunks.iter().enumerate() {
+                assert_eq!(chunk.spilled_bytes(), 4 * 1024 * 1024);
+                assert_eq!(chunk.as_slice()[0], 3);
+                assert_eq!(chunk.as_slice()[1], i as u8);
+            }
+        });
+    }
+
+    #[test]
+    fn auto_thresholds_never_increase_when_pressure_worsens() {
+        let gib = 1024_u64 * 1024 * 1024;
+        // 4 GiB host with 1.6 GiB available (40% free): worsening OS pressure
+        // from Normal -> Warn -> Critical must never raise the spill threshold.
+        let normal = HostMemory {
+            total_bytes: 4 * gib,
+            available_bytes: 1638 * 1024 * 1024,
+            pressure: MemoryPressure::Normal,
+        };
+        let warn = HostMemory {
+            pressure: MemoryPressure::Warn,
+            ..normal
+        };
+        let critical = HostMemory {
+            pressure: MemoryPressure::Critical,
+            ..normal
+        };
+        assert!(
+            auto_stage1_threshold(warn) <= auto_stage1_threshold(normal),
+            "stage1 warn={} > normal={}",
+            auto_stage1_threshold(warn),
+            auto_stage1_threshold(normal)
+        );
+        assert!(
+            auto_stage1_threshold(critical) <= auto_stage1_threshold(warn),
+            "stage1 critical={} > warn={}",
+            auto_stage1_threshold(critical),
+            auto_stage1_threshold(warn)
+        );
+        assert!(
+            auto_stage2_threshold(warn) <= auto_stage2_threshold(normal),
+            "stage2 warn={} > normal={}",
+            auto_stage2_threshold(warn),
+            auto_stage2_threshold(normal)
+        );
+        assert!(
+            auto_stage2_threshold(critical) <= auto_stage2_threshold(warn),
+            "stage2 critical={} > warn={}",
+            auto_stage2_threshold(critical),
+            auto_stage2_threshold(warn)
+        );
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config {
+            cases: 256,
+            failure_persistence: None,
+            ..proptest::test_runner::Config::default()
+        })]
+
+        #[test]
+        fn proptest_auto_thresholds_are_monotone_in_pressure_and_free_space(
+            total_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            avail_a_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            avail_b_mib in proptest::prop_oneof![
+                0_u64..=(16 * 1024),
+                0_u64..=(512 * 1024),
+            ],
+            floor_mib in 0_u64..=512,
+        ) {
+            let mib = 1024_u64 * 1024;
+            let total = total_mib * mib;
+            let avail_lo = avail_a_mib.min(avail_b_mib).min(total_mib) * mib;
+            let avail_hi = avail_a_mib.max(avail_b_mib).min(total_mib) * mib;
+            let floor = floor_mib * mib;
+
+            let normal = HostMemory {
+                total_bytes: total,
+                available_bytes: avail_hi,
+                pressure: MemoryPressure::Normal,
+            };
+            let warn = HostMemory {
+                pressure: MemoryPressure::Warn,
+                ..normal
+            };
+            let critical = HostMemory {
+                pressure: MemoryPressure::Critical,
+                ..normal
+            };
+            let tighter = HostMemory {
+                total_bytes: total,
+                available_bytes: avail_lo,
+                pressure: MemoryPressure::Normal,
+            };
+
+            let s1_n = auto_stage1_threshold_with_floor(normal, floor);
+            let s1_w = auto_stage1_threshold_with_floor(warn, floor);
+            let s1_c = auto_stage1_threshold_with_floor(critical, floor);
+            let s1_tight = auto_stage1_threshold_with_floor(tighter, floor);
+            proptest::prop_assert!(s1_c >= floor);
+            proptest::prop_assert!(s1_c <= s1_w, "stage1 critical={s1_c} > warn={s1_w}");
+            proptest::prop_assert!(s1_w <= s1_n, "stage1 warn={s1_w} > normal={s1_n}");
+            proptest::prop_assert!(
+                s1_tight <= s1_n,
+                "stage1 tighter={s1_tight} > normal={s1_n}"
+            );
+
+            let s2_n = auto_stage2_threshold_with_floor(normal, floor);
+            let s2_w = auto_stage2_threshold_with_floor(warn, floor);
+            let s2_c = auto_stage2_threshold_with_floor(critical, floor);
+            let s2_tight = auto_stage2_threshold_with_floor(tighter, floor);
+            proptest::prop_assert!(s2_c >= floor);
+            proptest::prop_assert!(s2_c <= s2_w, "stage2 critical={s2_c} > warn={s2_w}");
+            proptest::prop_assert!(s2_w <= s2_n, "stage2 warn={s2_w} > normal={s2_n}");
+            proptest::prop_assert!(
+                s2_tight <= s2_n,
+                "stage2 tighter={s2_tight} > normal={s2_n}"
+            );
+        }
     }
 }

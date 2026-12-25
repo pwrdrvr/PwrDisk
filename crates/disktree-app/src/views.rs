@@ -12,7 +12,7 @@ use disktree_core::classify::Category;
 use disktree_core::filter::Keep;
 use disktree_core::insights::{Candidate, Finding, STALE_DAYS};
 use disktree_core::path_style::PathStyle;
-use disktree_core::removal::{Plan, RemovalMode, Target};
+use disktree_core::removal::{Plan, ReadOnlyDecision, RemovalMode, Target};
 use disktree_core::size::human_bytes;
 use disktree_core::tree::Metric;
 use gpui_kit::base::CheckboxState;
@@ -238,8 +238,7 @@ pub fn root(
         .on_action(cx.listener(
             |this, _: &crate::app_menu::ShowExplore, _, cx| {
                 if this.screen == Screen::Review && !this.has_modal() {
-                    this.screen = Screen::Explore;
-                    cx.notify();
+                    this.leave_review(cx);
                 }
             },
         ))
@@ -285,6 +284,7 @@ pub fn root(
             // An open menu owns the arrows before the page behind it scrolls.
             if this.app_menu_open && app_menu_key(this, event, window, cx) { return; }
             if !this.has_modal() && this.screen == Screen::Review && !this.editing_phrase(window, cx) && crate::ui::scroll_key(&event.keystroke.key, &this.review_scroll, window.rem_size()) { cx.stop_propagation(); cx.notify(); return; }
+            if this.read_only_prompt.is_some() && crate::ui::scroll_key(&event.keystroke.key, &this.confirm_scroll, window.rem_size()) { cx.stop_propagation(); cx.notify(); return; }
             if this.show_help && crate::ui::scroll_key(&event.keystroke.key, &this.help_scroll, window.rem_size()) { cx.stop_propagation(); cx.notify(); return; }
             // The Mark menu owns Escape while focus is inside it, and
             // returns it to the chevron; Tab is `tab_scope`'s.
@@ -370,6 +370,9 @@ pub fn root(
     }
     if app.confirm_open {
         root = root.child(delete_dialog(app, window, cx));
+    }
+    if let Some(prompt) = &app.read_only_prompt {
+        root = root.child(read_only_dialog(app, prompt, window, cx));
     }
     #[cfg(test)]
     {
@@ -1191,6 +1194,256 @@ fn delete_dialog(
         .on_cancel(move |_, window, cx| {
             let _ = cancel.update(cx, |this, cx| {
                 this.cancel_delete(cx);
+                this.apply_focus(window, cx);
+            });
+            false
+        })
+        .popup(centred)
+}
+
+/// What the read-only prompt says, in the order it is read: what paused,
+/// where, what is already gone, and what each answer does. Kept apart from
+/// the drawing so a screen reader hears exactly what is shown.
+pub struct ReadOnlyCopy {
+    pub lead: String,
+    /// The directory's whole path, and how much of its start is the marked
+    /// item the person already knows.
+    pub path: String,
+    pub known: usize,
+    pub gone: Option<String>,
+    pub stop: String,
+    pub remove: String,
+}
+
+pub fn read_only_copy(
+    app: &Disktree,
+    prompt: &crate::state::ReadOnlyPrompt,
+) -> ReadOnlyCopy {
+    let path = app.display_path(&prompt.path);
+    let target = app.display_path(&prompt.target);
+    // Only a whole leading item is dimmed, never the directory itself.
+    let known = path
+        .strip_prefix(&target)
+        .filter(|rest| rest.starts_with(app.path_style().separator()))
+        .map_or(0, |_| target.len() + 1);
+    let totals = app.run_list.totals();
+    let in_hand = app.run_list.in_hand();
+    let mut gone = Vec::new();
+    if totals.removed > 0 {
+        gone.push(format!("{} of {} items", totals.removed, totals.total));
+    }
+    if in_hand > 0 {
+        gone.push(format!(
+            "{} from this item",
+            crate::run_view::entries_phrase(in_hand)
+        ));
+    }
+    let gone = (!gone.is_empty()).then(|| {
+        format!(
+            "Already deleted, and not recoverable: {}.",
+            gone.join(" and ")
+        )
+    });
+    // A cache cleanup's later steps may be commands, which this answer
+    // does not decide, so only its Stop counts them.
+    let cleanup = app.removal_mode == RemovalMode::OwnerCleanup;
+    let (rest, scope) = match (app.run_list.after_current(), cleanup) {
+        (0, _) => (String::new(), "in this item".to_string()),
+        (1, true) => (
+            " The step after it does not run.".into(),
+            "in this item and any later one deleted in this run".into(),
+        ),
+        (count, true) => (
+            format!(" The {count} steps after it do not run."),
+            "in this item and any later one deleted in this run".into(),
+        ),
+        (1, false) => (
+            " The item after it is not deleted.".into(),
+            "in this item and the one after it".into(),
+        ),
+        (count, false) => (
+            format!(" The {count} items after it are not deleted."),
+            format!("in this item and the {count} after it"),
+        ),
+    };
+    ReadOnlyCopy {
+        lead: format!(
+            "Permanent removal of \u{201c}{}\u{201d} is paused. This \
+             directory is read-only, as Go module caches are, and is still \
+             in place:",
+            short_name(&prompt.target, app.path_style())
+        ),
+        path,
+        known,
+        gone,
+        stop: format!("Leaves it in place and ends the removal here.{rest}"),
+        remove: format!(
+            "Makes the read-only directories you own writable and \
+             permanently deletes them, {scope}, without asking again."
+        ),
+    }
+}
+
+/// Shown when permanent removal hits an owned read-only directory inside a
+/// marked target (for example Go's `0555` module cache). Stop is the default
+/// for both Enter and Escape; removing read-only directories requires an
+/// explicit choice.
+fn read_only_dialog(
+    app: &Disktree,
+    prompt: &crate::state::ReadOnlyPrompt,
+    window: &Window,
+    cx: &mut Context<'_, Disktree>,
+) -> impl IntoElement {
+    const REMOVE: &str = "Remove read-only directories";
+    let theme = cx.omarchy().clone();
+    let title = "Read-only directories found".to_string();
+    let copy = read_only_copy(app, prompt);
+    let gone = copy
+        .gone
+        .as_ref()
+        .map_or_else(String::new, |gone| format!(" {gone}"));
+    let aria_desc = format!(
+        "{} {}.{gone} Stop, the default: {} {REMOVE}: {}",
+        copy.lead, copy.path, copy.stop, copy.remove
+    );
+    let stop_ok = cx.entity().downgrade();
+    let stop_cancel = stop_ok.clone();
+
+    let remove_button = dialog_button("read-only-remove", REMOVE, ButtonVariant::Danger, cx)
+            .debug_selector(|| "read-only-remove".into())
+            // Drawn before Stop on macOS and Linux, but Tab reaches the
+            // safe answer first on every system.
+            .tab_index(1)
+            .map(|button| {
+                modal_action(
+                    button,
+                    |this, window, cx| {
+                        this.respond_read_only(ReadOnlyDecision::Remove, cx);
+                        this.apply_focus(window, cx);
+                    },
+                    cx,
+                )
+            });
+
+    let stop_button =
+        dialog_button("read-only-stop", "Stop", ButtonVariant::Primary, cx)
+            .debug_selector(|| "read-only-stop".into())
+            .tab_index(0)
+            .map(|button| {
+                modal_action(
+                    button,
+                    |this, window, cx| {
+                        this.respond_read_only(ReadOnlyDecision::Stop, cx);
+                        this.apply_focus(window, cx);
+                    },
+                    cx,
+                )
+            });
+
+    // The whole path, wrapped and never shortened: it is what the person
+    // is deciding about. The part they marked is dimmed, so the part they
+    // have not seen stands out.
+    let path_box = div()
+        .id("read-only-path")
+        .debug_selector(|| "read-only-path".into())
+        .min_w_0()
+        .flex_shrink_0()
+        .p(space::SM)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.inset)
+        .text_size(text::CAPTION)
+        .text_color(theme.bright)
+        .child(gpui_kit::StyledText::new(copy.path).with_highlights([(
+            0..copy.known,
+            gpui_kit::HighlightStyle {
+                color: Some(theme.secondary),
+                ..gpui_kit::HighlightStyle::default()
+            },
+        )]));
+    let choice = |name: &'static str, effect: String| {
+        div()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme.foreground)
+                    .child(name),
+            )
+            .child(div().text_color(theme.secondary).child(effect))
+    };
+    let viewport = window.viewport_size();
+    let scrolled = div()
+        .id("read-only-text")
+        .debug_selector(|| "read-only-text".into())
+        .flex()
+        .flex_col()
+        .gap(space::MD)
+        .min_w_0()
+        .max_h(Rems(
+            viewport.height.as_f32() / app.rem
+                * size::READ_ONLY_TEXT_HEIGHT_FRACTION,
+        ))
+        .overflow_y_scroll()
+        .track_scroll(&app.confirm_scroll)
+        .child(dialog_description(copy.lead, cx))
+        .child(path_box)
+        .children(copy.gone.map(|gone| {
+            div()
+                .debug_selector(|| "read-only-gone".into())
+                .flex_shrink_0()
+                .text_color(theme.warning)
+                .child(gone)
+        }))
+        .child(choice("Stop", copy.stop))
+        .child(choice(REMOVE, copy.remove));
+    let scrolled = crate::scroll_bar::framed(
+        div().min_w_0(),
+        scrolled,
+        crate::scroll_bar::bar(
+            "read-only-bar",
+            &app.confirm_scroll,
+            px(0.),
+            app.rem,
+            theme.foreground,
+        ),
+    );
+
+    let popup = dialog_popup(cx)
+        .w(size::CLEANUP_PREVIEW_WIDTH)
+        .max_w(Rems(
+            viewport.width.as_f32() / app.rem * size::SOURCE_VIEWPORT_FRACTION,
+        ))
+        .child(dialog_title(title.clone(), cx))
+        .child(scrolled)
+        .child(dialog_footer(
+            [],
+            Some(remove_button.into_any_element()),
+            Some(stop_button.into_any_element()),
+        ));
+
+    let centred = centred_popup(popup)
+        .role(gpui_kit::Role::AlertDialog)
+        .aria_label(title)
+        .aria_description(aria_desc)
+        .a11y_synthetic_children(|b| b.parent_node().set_modal());
+
+    alert_dialog(&app.confirm_focus, cx)
+        .open(true)
+        .on_ok(move |_, window, cx| {
+            let _ = stop_ok.update(cx, |this, cx| {
+                if this.read_only_prompt.is_some()
+                    && this.confirm_focus.is_focused(window)
+                {
+                    this.respond_read_only(ReadOnlyDecision::Stop, cx);
+                    this.apply_focus(window, cx);
+                }
+            });
+            false
+        })
+        .on_cancel(move |_, window, cx| {
+            let _ = stop_cancel.update(cx, |this, cx| {
+                this.respond_read_only(ReadOnlyDecision::Stop, cx);
                 this.apply_focus(window, cx);
             });
             false
@@ -7703,8 +7956,7 @@ fn review_actions(
     let back = button("back", "Back", ButtonVariant::Outline, cx)
         .debug_selector(|| "back".into())
         .on_click(cx.listener(|this, _, window, cx| {
-            this.screen = Screen::Explore;
-            cx.notify();
+            this.leave_review(cx);
             window.focus(&this.focus, cx);
         }));
     let unavailable = plan.is_empty()

@@ -38,6 +38,9 @@ pub struct Item {
     /// permanent removal reports against as it goes. `None` where the tree
     /// no longer has it.
     pub entries: Option<u64>,
+    /// Entries a permanent removal deleted from it before it failed. They
+    /// are gone although the item is still there.
+    pub partial: u64,
     pub status: Status,
 }
 
@@ -133,6 +136,17 @@ impl RunList {
         self.in_hand = self.in_hand.max(entries);
     }
 
+    /// Entries the worker has removed from the item in hand so far.
+    pub const fn in_hand(&self) -> u64 {
+        self.in_hand
+    }
+
+    /// Items after the one in hand, which a stop leaves alone.
+    pub fn after_current(&self) -> usize {
+        self.current()
+            .map_or(0, |index| self.items.len().saturating_sub(index + 1))
+    }
+
     /// How far along the run is, from 0 to 1, and whether that is counted
     /// in entries rather than items.
     ///
@@ -213,7 +227,10 @@ impl RunList {
         };
         self.items[index].status = match outcome {
             Ok(()) => Status::Removed,
-            Err(error) => Status::Failed(error.clone()),
+            Err(error) => {
+                self.items[index].partial = self.in_hand;
+                Status::Failed(error.clone())
+            }
         };
         self.in_hand = 0;
         self.next = index + 1;
@@ -273,6 +290,13 @@ impl RunList {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static ELIDE_CHAR_VISITS: std::cell::Cell<usize> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
 /// `text`, a path as a person reads it, in about `budget` characters:
 /// whole names are dropped from its middle into one `…`, keeping the first
 /// name after `~` or the root, which says where it lives, and as much of
@@ -291,15 +315,24 @@ pub fn elide_middle(text: &str, separator: char, budget: usize) -> String {
     }
     let sep = separator.to_string();
     let head_text = parts[..head].join(&sep);
-    let width = |tail: &[&str]| {
-        head_text.chars().count()
-            + 3
-            + tail.iter().map(|name| name.chars().count()).sum::<usize>()
-            + tail.len().saturating_sub(1)
-    };
+    let head_len = head_text.chars().count();
     let mut start = parts.len() - 1;
-    while start > head + 1 && width(&parts[start - 1..]) <= budget {
-        start -= 1;
+    let mut tail_len = parts[start].chars().count();
+    let mut tail_parts = 1_usize;
+    #[cfg(test)]
+    ELIDE_CHAR_VISITS.set(ELIDE_CHAR_VISITS.get() + head_len + tail_len);
+    while start > head + 1 {
+        let next_len = parts[start - 1].chars().count();
+        #[cfg(test)]
+        ELIDE_CHAR_VISITS.set(ELIDE_CHAR_VISITS.get() + next_len);
+        // `head_text` + `/…/` (3 chars) + joined tail components.
+        if head_len + 3 + tail_len + next_len + tail_parts <= budget {
+            tail_len += next_len;
+            tail_parts += 1;
+            start -= 1;
+        } else {
+            break;
+        }
     }
     format!("{head_text}{sep}\u{2026}{sep}{}", parts[start..].join(&sep))
 }
@@ -475,6 +508,7 @@ mod tests {
             reclaim: None,
             private,
             entries: None,
+            partial: 0,
             status: Status::Waiting,
         }
     }
@@ -699,5 +733,30 @@ mod tests {
         media.category = Category::Media;
         assert_eq!(media.kind(), Some("media"));
         assert_eq!(item("/r/x", 1, None).kind(), None);
+    }
+
+    /// Scaling audit: `elide_middle` must scan characters linearly in path
+    /// length across `n`, `2n`, `4n` deep paths rather than re-summing the
+    /// suffix on every step (`O(k^2)`).
+    #[test]
+    fn elide_middle_work_scales_linearly_with_depth() {
+        for depth in [64_usize, 128, 256] {
+            let path = (0..depth)
+                .map(|i| format!("seg{i:03}"))
+                .collect::<Vec<_>>()
+                .join("/");
+            // Budget just short of the full path so elision walks almost every
+            // component from the tail back toward the head.
+            let budget = path.chars().count().saturating_sub(1);
+            ELIDE_CHAR_VISITS.set(0);
+            let elided = elide_middle(&path, '/', budget);
+            let visits = ELIDE_CHAR_VISITS.get();
+            assert!(elided.contains('\u{2026}'), "{elided}");
+            assert!(
+                visits <= path.chars().count() * 2,
+                "depth={depth}: expected linear char visits (<= {}), got {visits}",
+                path.chars().count() * 2
+            );
+        }
     }
 }

@@ -1,0 +1,11 @@
+{
+  "size": [1180, 620],
+  "theme": "tokyo_night",
+  "steps": [
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/atlas/target/debug/deps"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/atlas/target/debug/incremental"}},
+    {"op": "setup", "state": {"type": "mark", "path": "Projects/atlas/target/CACHEDIR.TAG"}},
+    {"op": "setup", "state": {"type": "removal_read_only"}},
+    {"op": "capture", "name": "read-only-prompt.png"}
+  ]
+}

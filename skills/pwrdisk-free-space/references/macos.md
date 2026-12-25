@@ -198,6 +198,12 @@ the user empties the Trash; on an external disk, that disk's `.Trashes`.
 Removal preflight supports descendant paths longer than a full-path lookup
 allows. Cache inspection and fresh capacity measurement still apply to the
 whole selection; unreadable entries and nested mounts still stop removal.
+Permanent removal also stops at user-owned read-only directories (such as Go
+module caches) by default and names the starting path; an interactive window
+run can ask the user to restore owner write permission or stop, while MCP
+removals stop without overriding. `pwrdisk_status` then names the directory
+and how much of the item was already deleted. Report both, never change the
+permissions yourself, and let the user delete the item from Review.
 
 Never approve a removal with computer use (clicks, keys or accessibility
 actions). The user approves in the app, or explicitly confirms the exact
@@ -277,11 +283,13 @@ only after the user empties it.
 ## Owner-managed caches
 
 Cache cleanup is for caches PwrDisk can clean with their owner's own
-command (npm, npx, uv, pip, Cypress, Playwright): a marked path in one, or
-holding one, is refused for `trash` and `permanent` and goes through
-`owner_cleanup`. Anything else (a folder named `cache` or `Caches`, a
-`regenerable` hatch, a cache tag, a Cargo `target`, a `.venv`, or a cache
-whose owner has no command here, such as pnpm or Homebrew) is an ordinary
+command (npm, npx, uv, pip, Cypress, Playwright). When that owner is
+installed, supported and reports the cache as its configured one, a marked
+path in it, or holding it, is refused for `trash` and `permanent` and goes
+through `owner_cleanup`. Anything else (a copy of such a cache elsewhere,
+one whose owner is missing or unsupported, a folder named `cache` or
+`Caches`, a `regenerable` hatch, a cache tag, a Cargo `target`, a `.venv`,
+or a cache whose owner has no command here, such as pnpm or Homebrew) is an ordinary
 `trash` or `permanent` removal, proposed, agreed and confirmed like any
 other path. Cache cleanup is decided path by path. Call
 `pwrdisk_removal_preview` with `owner_cleanup` and no decisions: it returns

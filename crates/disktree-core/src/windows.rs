@@ -388,8 +388,10 @@ impl Records {
             };
 
         let units = name_bytes
-            .chunks_exact(2)
-            .map(|pair| u16::from_ne_bytes([pair[0], pair[1]]));
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_ne_bytes(*pair));
         let (name, exact) = decode_name(units);
         if &*name == "." || &*name == ".." {
             return Ok((None, next));

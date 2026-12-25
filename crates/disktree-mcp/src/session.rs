@@ -1370,9 +1370,15 @@ impl Session {
         let mut roots =
             std::collections::BTreeMap::<PathBuf, Vec<PathBuf>>::new();
         let mut truncated = false;
-        for (name, kind) in
-            [(".rustc_info.json", "file"), (".fingerprint", "dir")]
-        {
+        // A profile folder is marked by `.fingerprint` up to Cargo 1.99 and
+        // by `.cargo-lock` in every version. Cargo 1.100 moved fingerprints
+        // into one `fingerprint` folder per compiled unit, far too many to
+        // use as a marker; the lock file stays one per profile.
+        for (name, kind) in [
+            (".rustc_info.json", "file"),
+            (".fingerprint", "dir"),
+            (".cargo-lock", "file"),
+        ] {
             let request = FindRequest {
                 path: path.map(Path::to_path_buf),
                 kind: kind.into(),
@@ -1391,7 +1397,7 @@ impl Session {
                 let Some(parent) = item.path.parent() else {
                     continue;
                 };
-                if kind == "file" {
+                if name == ".rustc_info.json" {
                     if parent.starts_with(boundary) {
                         roots.entry(parent.into()).or_default();
                     }
@@ -1400,10 +1406,12 @@ impl Session {
                     // a profile/triple spelling, decides which root is real.
                     for root in parent.ancestors().skip(1).take(2) {
                         if root.starts_with(boundary) {
-                            roots
-                                .entry(root.into())
-                                .or_default()
-                                .push(parent.into());
+                            let profiles =
+                                roots.entry(root.into()).or_default();
+                            // Older Cargo leaves both markers in a profile.
+                            if !profiles.iter().any(|known| known == parent) {
+                                profiles.push(parent.into());
+                            }
                         }
                     }
                 }
@@ -2120,11 +2128,9 @@ impl Session {
                     }
                     None => (String::new(), ""),
                 };
-                let awaiting = state
-                    .awaiting_approval
-                    .as_ref()
-                    .map(|awaiting| format!("{}\n", awaiting.describe()))
-                    .unwrap_or_default();
+                let awaiting = state.awaiting_approval.as_ref().map_or_default(
+                    |awaiting| format!("{}\n", awaiting.describe()),
+                );
                 format!(
                     "Window: open on {}{tree}, {} screen{}{} (PwrDisk {}). Its tree is \
                      what pwrdisk_ls and pwrdisk_find read.\n{cached_notice}{awaiting}{}{}",
@@ -2787,11 +2793,14 @@ impl Session {
         // otherwise deletes; the agent has to say which before the user
         // presses Enter.
         let backend = detect_trash_backend();
-        let how = if self.marks.iter().any(|target| {
+        let caches = if self.marks.iter().any(|target| {
             disktree_core::cleanup::inspection_reason(&target.path).is_some()
         }) {
-            "Caches go through Cache cleanup: after Check owners the user chooses, for each path, Skip, the owner's exact command, or Delete files, which has its own tick in the confirmation. Unavailable or unsupported owners are reported per path and never fall back to deleting files".into()
-        } else if backend.is_available() {
+            "Marks that look like tool caches are checked with their owners first. If an installed, supported owner would clean one, the review goes to Cache cleanup: after Check owners the user chooses, for each path, Skip, the owner's exact command, or Delete files, which has its own tick in the confirmation. Unavailable or unsupported owners are reported per path and never fall back to deleting files. Otherwise they are ordinary marks: "
+        } else {
+            ""
+        };
+        let how = if backend.is_available() {
             format!(
                 "Enter moves the marks to {}, where they can be recovered \
                  and their space comes back only once it is emptied; \
@@ -2805,7 +2814,7 @@ impl Session {
         };
         Ok(format!(
             "The review screen is open in PwrDisk: {} marked. \
-             The user decides there. {how}. Afterwards pwrdisk_status \
+             The user decides there. {caches}{how}. Afterwards pwrdisk_status \
              reports what was actually freed.\n{}",
             self.marks.len(),
             self.plan_report()
@@ -2880,6 +2889,14 @@ impl Session {
                 crate::report::observed(removal.observed),
                 age(now, removal.at),
             );
+            // Cleanup steps already name their own reason above, but still
+            // need partial-deletion counts and read-only guidance when a
+            // permanent DeleteFiles step stopped mid-tree.
+            if removal.mode == "owner_cleanup" {
+                out.push_str(&crate::report::cleanup_failure_notes(&removal));
+            } else {
+                out.push_str(&crate::report::failures(&removal));
+            }
         }
         if let Some(ledger) = self
             .window
@@ -3956,6 +3973,61 @@ mod tests {
         assert!(session.marks().is_empty());
     }
 
+    /// Cargo 1.100's layout: no `.fingerprint` folder, fingerprints in
+    /// `build/<crate>/<hash>/fingerprint/`, and `.cargo-lock` marking the
+    /// profile. Discovery used to look only for `.fingerprint`.
+    #[test]
+    fn cargo_inventory_finds_the_cargo_1_100_build_dir_layout() {
+        use crate::outputs::{OutputType, Params};
+        let temp = tempfile::tempdir().expect("fixture");
+        let root = temp.path().canonicalize().expect("root");
+        let output = root.join("project/target");
+        let unit = output.join("debug/build/demo/0123456789abcdef");
+        std::fs::create_dir_all(unit.join("fingerprint")).expect("unit");
+        std::fs::create_dir_all(unit.join("out")).expect("out");
+        std::fs::write(output.join("debug/.cargo-lock"), "").expect("lock");
+        std::fs::write(
+            output.join(".rustc_info.json"),
+            r#"{"rustc_fingerprint":1,"outputs":{},"successes":{}}"#,
+        )
+        .expect("compiler metadata");
+        std::fs::write(
+            unit.join("fingerprint/lib-demo.json"),
+            r#"{"rustc":1,"features":"[]","target":2,"profile":3,"path":4,"deps":[]}"#,
+        )
+        .expect("fingerprint");
+        // The same skeleton holding user data instead of a fingerprint.
+        let decoy = root.join("decoy/target");
+        let decoy_unit = decoy.join("debug/build/demo/0123456789abcdef");
+        std::fs::create_dir_all(decoy_unit.join("fingerprint")).expect("unit");
+        std::fs::write(decoy.join("debug/.cargo-lock"), "").expect("lock");
+        std::fs::write(
+            decoy.join(".rustc_info.json"),
+            r#"{"rustc_fingerprint":1,"outputs":{},"successes":{}}"#,
+        )
+        .expect("compiler metadata");
+        std::fs::write(
+            decoy_unit.join("fingerprint/notes.json"),
+            r#"{"notes":"user data"}"#,
+        )
+        .expect("decoy");
+        let mut session = unlinked(&root);
+        scanned(&mut session, &root);
+        let text = session
+            .find_outputs(&Params {
+                types: vec![OutputType::Cargo],
+                ..Params::default()
+            })
+            .expect("inventory");
+        let report = cargo_json(&text);
+        assert_eq!(report["metadata_verified_roots"], 1, "{text}");
+        assert_eq!(
+            report["outputs"][0]["path"],
+            output.to_string_lossy().as_ref()
+        );
+        assert!(session.marks().is_empty());
+    }
+
     #[test]
     fn cargo_empty_results_preserve_scan_limits_and_protected_owners() {
         use crate::outputs::{OutputType, Params};
@@ -4951,6 +5023,7 @@ mod tests {
                     observed: Some(-28_311_552),
                     at: scanned_at + 120,
                     cleanup: vec![],
+                    failures: vec![],
                 }),
                 removals: Some(disktree_link::RemovalLedger {
                     cohorts: vec![disktree_link::RemovalCohort {
@@ -6907,5 +6980,61 @@ mod tests {
         let live_status = session.status();
         assert!(live_status.contains("live scan"), "{live_status}");
         assert!(!live_status.contains("Cached snapshot:"), "{live_status}");
+    }
+
+    #[test]
+    fn status_includes_partial_and_read_only_guidance_for_owner_cleanup() {
+        let mut session = Session::standalone();
+        session.window = Some(State {
+            version: VERSION,
+            app_version: "0.32.1".into(),
+            root: PathBuf::from("/tmp/root"),
+            current: PathBuf::from("/tmp/root"),
+            screen: "done".into(),
+            scanning: false,
+            scanned: true,
+            marks: vec![],
+            estimate: None,
+            space: None,
+            removal: Some(disktree_link::Removal {
+                mode: "owner_cleanup".into(),
+                removed: 0,
+                failed: 1,
+                bytes: 0,
+                freed: None,
+                observed: None,
+                at: now(),
+                cleanup: vec![],
+                failures: vec![disktree_link::RemovalFailure {
+                    path: PathBuf::from("/tmp/root/worktree"),
+                    reason: disktree_core::cleanup::Issue::new(
+                        disktree_core::cleanup::Problem::RemovalFailed,
+                        "stopped at read-only directory \
+                         go/pkg/mod/tools@v0.38.0",
+                    )
+                    .description(),
+                    partial: 17,
+                }],
+            }),
+            removal_operation: None,
+            awaiting_approval: None,
+            removals: None,
+            tree: None,
+            insights: vec![],
+            remote: None,
+        });
+        let status = session.status();
+        assert!(
+            status.contains(
+                "Partial deletion: /tmp/root/worktree \u{00b7} 17 files and \
+                 folders in it were already deleted"
+            ),
+            "{status}"
+        );
+        assert!(
+            status.contains("Do not change their permissions"),
+            "{status}"
+        );
+        assert!(status.contains("PwrDisk's Review"), "{status}");
     }
 }

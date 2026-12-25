@@ -647,6 +647,12 @@ fn invalid(message: impl Into<String>) -> ErrorData {
     ErrorData::new(ErrorCode::INVALID_PARAMS, message.into(), None)
 }
 
+#[allow(
+    clippy::unused_async_trait_impl,
+    reason = "rmcp's ServerHandler methods are async, and its tool and \
+              prompt macros generate more; a hand-built ready future per \
+              method would only obscure the trait's shape"
+)]
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for Server {

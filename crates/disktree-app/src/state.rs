@@ -16,8 +16,9 @@ use disktree_core::filter::{Keep, Matches, filter_with, find_ignoring_case};
 use disktree_core::insights::{Candidate, Weighing, worth_a_look};
 use disktree_core::path_style::PathStyle;
 use disktree_core::removal::{
-    Plan, RemovalEvent, RemovalHandle, RemovalMode, Target, TrashBackend,
-    detect_trash_backend, plan, plan_for_review,
+    Plan, ReadOnlyDecision, ReadOnlyPolicy, RemovalEvent, RemovalHandle,
+    RemovalMode, Target, TrashBackend, detect_trash_backend, plan,
+    plan_for_review,
 };
 use disktree_core::scan::{Known, ScanHandle, ScanOptions, ScanSnapshot};
 use disktree_core::space::{
@@ -482,6 +483,17 @@ struct KindCache {
     >,
 }
 
+/// A paused permanent removal asking whether to restore owner write
+/// permission on owned read-only directories inside the selected target.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReadOnlyPrompt {
+    /// The marked target being removed.
+    pub target: PathBuf,
+    /// The first read-only directory encountered inside `target` (or `target`
+    /// itself).
+    pub path: PathBuf,
+}
+
 /// Everything the app knows and everything it can do.
 pub struct Disktree {
     /// The directory the tree was scanned from.
@@ -647,8 +659,9 @@ pub struct Disktree {
     pub cleanup_results: Vec<disktree_core::cleanup::Report>,
     /// What each step of the running cleanup does, in run-list order.
     pub cleanup_actions: Vec<disktree_core::cleanup::Action>,
-    /// Where owners are looked for instead of PwrDisk's PATH. Only tests
-    /// set it, so their checks find fixture executables and nothing else.
+    /// Where owners are looked for instead of PwrDisk's PATH, by Review's
+    /// checks and the removal worker. Only tests set it, so they find
+    /// fixture executables and nothing else.
     pub cleanup_path: Option<String>,
     pub trash_backend: TrashBackend,
     /// The permanent-deletion alert dialog is open. Trash needs no dialog: it
@@ -686,6 +699,9 @@ pub struct Disktree {
     /// to follow interface zoom like the rest of the interface.
     pub rem: f32,
     pub run: Option<RemovalHandle>,
+    /// Permanent removal paused at an owned read-only directory, waiting for
+    /// the person to choose Stop (default) or Remove read-only directories.
+    pub read_only_prompt: Option<ReadOnlyPrompt>,
     /// Stop was asked for: the removal ends after the current item.
     pub stop_requested: bool,
     pub run_epoch: u64,
@@ -787,7 +803,6 @@ pub struct Disktree {
     /// mark is judged.
     _on_safety: gpui_kit::Subscription,
     _on_snapshot_setting: gpui_kit::Subscription,
-    _on_spill: gpui_kit::Subscription,
     /// Moves focus off a control that stopped being drawn (see
     /// [`Disktree::refocus_lost`]). Registered on the first frame, the
     /// first place a window is at hand.
@@ -1177,7 +1192,8 @@ impl Disktree {
             cleanup_review: None,
             cleanup_results: vec![],
             cleanup_actions: vec![],
-            cleanup_path: None,
+            // No test asks this machine's real tools about their caches.
+            cleanup_path: cfg!(test).then(String::new),
             confirm_open: false,
             confirm_plan: None,
             review_paths: None,
@@ -1194,6 +1210,7 @@ impl Disktree {
             content_edges: gpui_kit::Edges::default(),
             rem: crate::ui::BASE_REM,
             run: None,
+            read_only_prompt: None,
             stop_requested: false,
             run_epoch: 0,
             run_list: crate::run_list::RunList::default(),
@@ -1284,8 +1301,7 @@ impl Disktree {
             volume_highlight: 0,
             recent_roots: recent_roots_path
                 .as_deref()
-                .map(crate::recent_roots::load)
-                .unwrap_or_default(),
+                .map_or_default(crate::recent_roots::load),
             recent_roots_path,
             panel_rems: PANEL_REMS,
             scan_started: None,
@@ -1311,11 +1327,6 @@ impl Disktree {
                     this.reload_snapshot_cache_setting();
                     cx.notify();
                 }),
-            _on_spill: cx.observe_global::<crate::spill::Saved>(|this, cx| {
-                this.options.spill =
-                    cx.global::<crate::spill::Saved>().0.clone();
-                cx.notify();
-            }),
             on_focus_lost: None,
         };
         if local && start {
@@ -1763,8 +1774,7 @@ impl Disktree {
         let host = self
             .picker_host
             .as_ref()
-            .map(|input| input.read(cx).value().trim().to_owned())
-            .unwrap_or_default();
+            .map_or_default(|input| input.read(cx).value().trim().to_owned());
         self.load_volume_source(Some(host), cx);
     }
 
@@ -2243,11 +2253,18 @@ impl Disktree {
                 target: "pwrdisk::scan",
                 "{kind} scan failed after {elapsed:.1} s"
             ),
-            (None, Some(tree)) => log::info!(
-                target: "pwrdisk::scan",
-                "{kind} scan finished: {} files in {elapsed:.1} s",
-                tree.root().files
-            ),
+            (None, Some(tree)) => {
+                let spill = crate::spill::summary(
+                    &self.options.spill,
+                    Some((tree.spill_policy(), tree.spill_stats())),
+                );
+                log::info!(
+                    target: "pwrdisk::scan",
+                    "{kind} scan finished: {} files in {elapsed:.1} s \
+                     (disk spill: {spill})",
+                    tree.root().files
+                );
+            }
             (None, None) => {}
         }
     }
@@ -2317,6 +2334,13 @@ impl Disktree {
             self.route_inspected_caches(cx);
             self.focus_request = Some(FocusTarget::Root);
         }
+        cx.notify();
+    }
+
+    pub(crate) fn leave_review(&mut self, cx: &mut Context<'_, Self>) {
+        self.cancel_pending_raw_inspection();
+        self.screen = Screen::Explore;
+        self.focus_request = Some(FocusTarget::Root);
         cx.notify();
     }
 
@@ -3905,6 +3929,9 @@ impl Disktree {
             return;
         };
         run.cancel();
+        if self.read_only_prompt.take().is_some() {
+            self.focus_request = Some(FocusTarget::Root);
+        }
         self.stop_requested = true;
         self.say(
             if self.removal_mode == RemovalMode::OwnerCleanup {
@@ -3915,6 +3942,25 @@ impl Disktree {
             Status::Warning,
             cx,
         );
+        cx.notify();
+    }
+
+    /// Answer the read-only directory prompt during permanent removal.
+    pub fn respond_read_only(
+        &mut self,
+        decision: ReadOnlyDecision,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.read_only_prompt.take().is_none() {
+            return;
+        }
+        if decision == ReadOnlyDecision::Stop {
+            self.stop_requested = true;
+        }
+        if let Some(run) = &self.run {
+            run.respond_read_only(decision);
+        }
+        self.focus_request = Some(FocusTarget::Root);
         cx.notify();
     }
 
@@ -4059,8 +4105,7 @@ impl Disktree {
         let mut tiles = self
             .transition
             .as_ref()
-            .map(|transition| transition.outgoing_now(viewport))
-            .unwrap_or_default();
+            .map_or_default(|transition| transition.outgoing_now(viewport));
         let leaving = tiles.len();
         tiles.extend(current.into_iter().map(|tile| Tile {
             rect: self.animated_rect(tile.rect),
@@ -4217,7 +4262,7 @@ impl Disktree {
                         marked: is_marked || is_covered,
                         size_text,
                         detail_text,
-                        decoration: decoration.clone(),
+                        decoration,
                     });
                 }
                 TileKind::Others { count, .. } => sink.push(Label {
@@ -4230,7 +4275,7 @@ impl Disktree {
                     marked: false,
                     size_text: String::new(),
                     detail_text: String::new(),
-                    decoration: decoration.clone(),
+                    decoration,
                 }),
             }
         }
@@ -4930,6 +4975,7 @@ impl Disktree {
             cx.notify();
             return;
         }
+        plan.owner_path.clone_from(&self.cleanup_path);
         let limit = match by {
             Remover::Person => self.removal_limit(&plan, cx),
             Remover::Agent => self.agent_removal_limit(&plan),
@@ -4997,18 +5043,30 @@ impl Disktree {
                     .collect()
             });
         self.stop_requested = false;
+        self.read_only_prompt = None;
         // A confirmation is for this removal only: the next one past the
         // limit asks again, even for the same share and mode.
         self.over_phrase = None;
         self.over_ticked = None;
         self.screen = Screen::Running;
-        self.run = Some(if let Some(approved) = cleanup {
-            disktree_core::removal::spawn_cleanup(approved, limit)
+        // Only an interactive person-initiated removal may ask to restore
+        // permissions on owned read-only directories; an MCP agent removal
+        // stops at the first read-only directory without escalating.
+        let read_only = if by == Remover::Person {
+            ReadOnlyPolicy::Ask
         } else {
-            disktree_core::removal::spawn_limited(
+            ReadOnlyPolicy::Stop
+        };
+        self.run = Some(if let Some(approved) = cleanup {
+            disktree_core::removal::spawn_cleanup_with_policy(
+                approved, limit, read_only,
+            )
+        } else {
+            disktree_core::removal::spawn_limited_with_policy(
                 plan,
                 self.removal_mode,
                 limit,
+                read_only,
             )
         });
         Self::poll_removal(epoch, cx);
@@ -5065,7 +5123,23 @@ impl Disktree {
                 RemovalEvent::Progress { entries } => {
                     self.run_list.note_progress(entries);
                 }
+                // Stop was pressed as the worker reached it: that answers
+                // the question, and the worker already has the answer.
+                RemovalEvent::ReadOnlyDir { .. } if self.stop_requested => {}
+                RemovalEvent::ReadOnlyDir { target, path } => {
+                    // It opens by itself, over whatever is open. Those
+                    // share its focus handle, so they close first.
+                    self.show_help = false;
+                    self.app_menu_open = false;
+                    self.confirm_scroll.set_offset(gpui_kit::Point::default());
+                    self.read_only_prompt =
+                        Some(ReadOnlyPrompt { target, path });
+                    self.focus_request = Some(FocusTarget::Dialog);
+                }
                 RemovalEvent::Item { path, outcome, .. } => {
+                    if self.read_only_prompt.take().is_some() {
+                        self.focus_request = Some(FocusTarget::Root);
+                    }
                     if self.run_list.settle(&path, &outcome).is_some() {
                         self.scroll_to_focus();
                     }
@@ -5105,6 +5179,7 @@ impl Disktree {
         }
         if finished {
             self.run = None;
+            self.read_only_prompt = None;
             let removed = self.record_cohort();
             self.record_removal();
             self.marks.clear();
@@ -5320,9 +5395,7 @@ impl Disktree {
                     .map(|(_, node)| node);
                 crate::run_list::Item {
                     target: target.clone(),
-                    category: node
-                        .map(|node| node.category)
-                        .unwrap_or_default(),
+                    category: node.map_or_default(|node| node.category),
                     reclaim: node.and_then(|node| node.reclaim),
                     // As `private_estimate` reads one node, and never more
                     // than was reported for it.
@@ -5333,6 +5406,7 @@ impl Disktree {
                             .min(target.bytes)
                     }),
                     entries: node.map(|node| node.files + u64::from(node.dirs)),
+                    partial: 0,
                     status: crate::run_list::Status::Waiting,
                 }
             })
@@ -5730,7 +5804,10 @@ impl Disktree {
     }
 
     pub const fn has_modal(&self) -> bool {
-        self.confirm_open || self.volumes_open || self.show_help
+        self.confirm_open
+            || self.volumes_open
+            || self.show_help
+            || self.read_only_prompt.is_some()
     }
 
     /// The popover Tab and Shift-Tab keep focus inside, if any.
@@ -5911,12 +5988,19 @@ impl Disktree {
                 plan.targets.len(),
             ));
         }
+        // Review's inspection asked the owners. Before it finishes, only
+        // the cheap hint is known, and a script waits on the safe side.
+        let holds_cache = || {
+            self.raw_inspection_found_cache(&plan.targets)
+                .unwrap_or_else(|| {
+                    plan.targets.iter().any(|target| {
+                        disktree_core::cleanup::inspection_reason(&target.path)
+                            .is_some()
+                    })
+                })
+        };
         if self.removal_mode == RemovalMode::OwnerCleanup
-            || (self.remote.is_none()
-                && plan.targets.iter().any(|target| {
-                    disktree_core::cleanup::inspection_reason(&target.path)
-                        .is_some()
-                }))
+            || (self.remote.is_none() && holds_cache())
         {
             return Err("Cache selections require owner cleanup or inspection; a raw deletion script cannot replace owner cleanup".into());
         }
@@ -6035,7 +6119,7 @@ impl Disktree {
 
         // The alert dialog owns Enter and Escape while it is open; a key that
         // bubbles up to here must not also act on the screen behind it.
-        if self.confirm_open {
+        if self.confirm_open || self.read_only_prompt.is_some() {
             return;
         }
 
@@ -6173,6 +6257,7 @@ impl Disktree {
     pub fn press(&mut self, key: &str, cx: &mut Context<'_, Self>) {
         // What owns the keyboard owns it against a click behind it, too.
         if self.confirm_open
+            || self.read_only_prompt.is_some()
             || self.volumes_open
             || self.app_menu_open
             || self.path_open
@@ -6384,11 +6469,7 @@ impl Disktree {
             return;
         }
         match key {
-            "escape" => {
-                self.screen = Screen::Explore;
-                self.focus_request = Some(FocusTarget::Root);
-                cx.notify();
-            }
+            "escape" => self.leave_review(cx),
             "enter" => self.commit(shift, cx),
             "!" => self.clear_marks(cx),
             "u" => self.undo_unmark(cx),
@@ -6926,6 +7007,24 @@ pub fn restart_args(
         disktree_core::tree::SpillPolicy::Off => {
             args.push("--no-disk-spill".into());
         }
+        disktree_core::tree::SpillPolicy::Auto(budget) => {
+            match &budget.dir {
+                Some(dir) if dir.is_dir() => {
+                    args.push("--disk-spill=auto".into());
+                    args.push("--spill-dir".into());
+                    args.push(dir.as_os_str().to_owned());
+                }
+                // If an explicit scratch folder override is unavailable (for
+                // example an unmounted external volume), stay in RAM rather
+                // than failing CLI validation or spilling to boot temp.
+                Some(_) => {
+                    args.push("--no-disk-spill".into());
+                }
+                None => {
+                    args.push("--disk-spill=auto".into());
+                }
+            }
+        }
         disktree_core::tree::SpillPolicy::Bounded(budget) => {
             match &budget.dir {
                 Some(dir) if dir.is_dir() => {
@@ -6933,10 +7032,6 @@ pub fn restart_args(
                     args.push("--spill-dir".into());
                     args.push(dir.as_os_str().to_owned());
                 }
-                // If the user's configured scratch folder is unavailable (for
-                // example an unmounted external drive), keep the restarted process
-                // in RAM rather than failing CLI validation or silently spilling
-                // onto the boot volume's default temp folder.
                 Some(_) => {
                     args.push("--no-disk-spill".into());
                 }

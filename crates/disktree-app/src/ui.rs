@@ -125,6 +125,9 @@ pub mod size {
     /// Exact owner command previews need more room than a short delete alert.
     pub const CLEANUP_PREVIEW_WIDTH: Rems = Rems(44.0);
     pub const CLEANUP_PREVIEW_HEIGHT_FRACTION: f32 = 0.6;
+    /// The read-only directory prompt's text scrolls past this share of the
+    /// window's height, so its title and buttons stay in view.
+    pub const READ_ONLY_TEXT_HEIGHT_FRACTION: f32 = 0.5;
     /// The review list's share-bar lane.
     pub const SHARE_LANE: Rems = Rems(6.0);
     /// The review list's size lane: right-aligned, so sizes compare.

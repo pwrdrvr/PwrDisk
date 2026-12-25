@@ -19,7 +19,7 @@ fn playwright_scope_follows_queried_root_not_selected_name() {
                 &[target(path)],
                 &fixture.root,
                 fixture.env.clone(),
-                &mut process::SystemProbe,
+                &mut process::SystemProbe::new(),
             )
             .expect("preview");
             if path != &selected {
@@ -258,7 +258,7 @@ fn playwright_only_audited_versions_reach_configuration() {
             &[target(&cache)],
             &fixture.root,
             fixture.env.clone(),
-            &mut process::SystemProbe,
+            &mut process::SystemProbe::new(),
         ));
         assert_eq!(issue.problem, Problem::UnsupportedVersion, "{version}");
         assert!(!fixture.env.home.join("invocation").exists());
@@ -272,7 +272,7 @@ fn playwright_only_audited_versions_reach_configuration() {
             &[target(&cache)],
             &fixture.root,
             fixture.env.clone(),
-            &mut process::SystemProbe,
+            &mut process::SystemProbe::new(),
         )
         .expect("preview");
         assert_eq!(prepared.operations.len(), 1, "{version}");
@@ -360,7 +360,7 @@ fn playwright_lock_and_changed_configuration_revoke_approval() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     )
     .expect("preview");
     std::fs::create_dir(cache.join("__dirlock")).expect("install lock");
@@ -375,7 +375,7 @@ fn playwright_lock_and_changed_configuration_revoke_approval() {
         &[target(&cache)],
         &fixture.root,
         fixture.env.clone(),
-        &mut process::SystemProbe,
+        &mut process::SystemProbe::new(),
     ));
     assert_eq!(issue.problem, Problem::InUse);
     std::fs::remove_dir(cache.join("__dirlock")).expect("fixture lock");
@@ -423,7 +423,7 @@ fn playwright_mock_execution_is_pinned_and_never_falls_back_to_deletion() {
             &[target(&cache)],
             &fixture.root,
             fixture.env.clone(),
-            &mut process::SystemProbe,
+            &mut process::SystemProbe::new(),
         )
         .expect("preview");
         assert!(!fixture.env.home.join("invocation").exists());
@@ -463,7 +463,7 @@ fn playwright_non_js_launcher_is_refused_without_probing() {
         "#!/bin/sh\nprintf ran > \"$HOME/invocation\"\n",
     )
     .expect("proxy");
-    let error = process::SystemProbe
+    let error = process::SystemProbe::new()
         .executable("playwright", &fixture.env)
         .expect_err("unsupported launcher");
     assert_eq!(error.problem, Problem::UnsupportedLauncher);

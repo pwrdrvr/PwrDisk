@@ -1960,7 +1960,7 @@ mod tests {
                 } else {
                     raw.len()
                 };
-                prop_assert_eq!(range.clone(), (from < to).then_some(from..to));
+                prop_assert_eq!(range, (from < to).then_some(from..to));
                 if from < to {
                     parts.push(&raw[from..to]);
                 }

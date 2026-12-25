@@ -22,10 +22,11 @@ use super::spill::{Buf, StrChunk};
 
 /// Maximum repeated names kept in the dictionary.
 ///
-/// On a 55.6M-node whole disk, ~1.29M names repeat; capping at 2M captures all
-/// repeated names while keeping dictionary IDs inside 3 bytes (`< 1 << 24`) and
-/// bounding the temporary lookup table (dropped at `seal()`) to 16 MiB.
-const DICT_CAP: usize = 1 << 21;
+/// On a 55.6M-node whole disk, ~1.29M names repeat; at 20 TB (~292M entries),
+/// ~3–4M names repeat. Capping at 4M keeps dictionary IDs inside 3 bytes
+/// (`< 1 << 24`), grows dynamically from 4 KiB so small scans pay nothing, and
+/// drops the temporary lookup table (at most 32 MiB) in `seal()`.
+const DICT_CAP: usize = 1 << 22;
 
 /// Empty slot sentinel in the open-addressed table.
 const EMPTY: u32 = u32::MAX;
@@ -93,12 +94,13 @@ impl InternState {
     /// `false`. Grows the filter cleanly up to 8 MiB (67M bits) before
     /// saturation degrades singleton filtering.
     fn mark_seen(&mut self, hash: u64) -> bool {
-        // Grow up to 8 MiB (1M u64 words = 67M bits) when load exceeds
-        // ~12% (~8 bits per distinct name, < 4% false-positive rate).
-        // Doubling resets the filter once; any repeated name seen again
-        // after a resize simply takes one more hit to enter `dict`, which
-        // costs at most one inline copy of that name.
-        const MAX_WORDS: usize = 1 << 20;
+        // Grow up to 32 MiB (4M u64 words = 268M bits) when load exceeds
+        // ~12% (~8 bits per distinct name, < 4% false-positive rate), covering
+        // 30M+ distinct names on 20 TB drives while staying at 4–8 MiB on 1 TB
+        // scans and 4 KiB on small trees. Doubling resets the filter once; any
+        // repeated name seen again after a resize simply takes one more hit to
+        // enter `dict`, which costs at most one inline copy of that name.
+        const MAX_WORDS: usize = 1 << 22;
         let total_bits = (self.seen_bits.len() as u64) * 64;
         let mask = total_bits - 1;
         let b1 = (hash & mask) as usize;
@@ -200,11 +202,10 @@ impl NameDict {
         if let Some(id) = self.lookup_or_promote(name, hash) {
             return DirNameRef::dict(id);
         }
-        let loc = self.dir_inline.push(name);
-        // `ChunkedStrings::push` uses bit 31 for overflow; if `dir_inline` ever
-        // exceeds 2 GiB (impossible for directory names alone, which are ~20
-        // MiB on a whole disk), fall back to inserting directly into `dict`.
-        if loc & DIR_INLINE_BIT == 0 {
+        // Try the 2 GiB inline directory-name arena first without leaking into
+        // `dir_inline.overflow`; if full, fall back directly to `strings`/`ids`.
+        if let Some(loc) = self.dir_inline.try_push_inline(name) {
+            debug_assert_eq!(loc & DIR_INLINE_BIT, 0);
             DirNameRef::inline(loc)
         } else {
             let loc = self.strings.push(name);
@@ -250,7 +251,17 @@ impl NameDict {
         let Some(intern) = self.intern.as_mut() else {
             return;
         };
-        let new_len = intern.table.len() * 2;
+        // `intern_dir` can append directly to `self.ids` when `dir_inline`
+        // overflows without calling `grow_table`, so size the table from
+        // `self.ids.len()` (at least 2x + 1, power-of-two) to guarantee <50%
+        // load and prevent infinite probing.
+        let min_len = self
+            .ids
+            .len()
+            .saturating_mul(2)
+            .saturating_add(1)
+            .next_power_of_two();
+        let new_len = intern.table.len().saturating_mul(2).max(min_len);
         let mask = new_len - 1;
         let mut new_table = vec![EMPTY; new_len];
         for (id, &loc) in self.ids.iter().enumerate() {
@@ -380,5 +391,77 @@ mod tests {
         assert_eq!(dict.get_dict(id), "package.json");
         assert_eq!(dict.get_dir(d1), "unique-dir");
         assert_eq!(dict.get_dir(d2), "package.json");
+    }
+
+    #[test]
+    fn intern_dir_falls_back_to_dict_without_leaking_dir_inline_overflow() {
+        use super::super::compact::{CHUNK_SIZE, MAX_CHUNKS};
+        use super::super::spill::{ChunkStr, StrChunk};
+
+        // Simulate `dir_inline` having reached `MAX_CHUNKS` (2 GiB) with its
+        // last chunk full so the next singleton directory name cannot fit.
+        let mut chunks: Vec<StrChunk> = (0..MAX_CHUNKS - 1)
+            .map(|_| StrChunk::Ram(ChunkStr::from_string(String::new())))
+            .collect();
+        chunks
+            .push(StrChunk::Ram(ChunkStr::from_string("x".repeat(CHUNK_SIZE))));
+        let mut dict = NameDict {
+            dir_inline: ChunkedStrings::from_parts(chunks, Vec::new()),
+            ..NameDict::default()
+        };
+
+        let r = dict.intern_dir("overflow-dir", hash_name("overflow-dir"));
+        assert_eq!(dict.get_dir(r), "overflow-dir");
+        assert!(
+            dict.dir_inline.overflow().is_empty(),
+            "intern_dir must not leak unreachable copies into dir_inline.overflow"
+        );
+    }
+
+    #[test]
+    fn grow_table_resizes_past_dir_inline_overflow_burst() {
+        use super::super::compact::{CHUNK_SIZE, MAX_CHUNKS};
+        use super::super::spill::{ChunkStr, StrChunk};
+
+        // Simulate `dir_inline` full at `MAX_CHUNKS` so `intern_dir` falls back
+        // directly to `strings`/`ids`, growing `ids` past `intern.table.len()`.
+        let mut chunks: Vec<StrChunk> = (0..MAX_CHUNKS - 1)
+            .map(|_| StrChunk::Ram(ChunkStr::from_string(String::new())))
+            .collect();
+        chunks
+            .push(StrChunk::Ram(ChunkStr::from_string("x".repeat(CHUNK_SIZE))));
+        let mut dict = NameDict {
+            dir_inline: ChunkedStrings::from_parts(chunks, Vec::new()),
+            ..NameDict::default()
+        };
+        // Use a large Bloom filter (matching a multi-million-entry scan) so
+        // singleton directory names do not false-positive and trigger early
+        // table growth during the dir_inline overflow burst.
+        dict.intern.as_mut().expect("unsealed").seen_bits = vec![0; 65_536];
+
+        // Initial `intern.table.len()` is 1024; push 2,200 fallback dirs so
+        // `ids.len() = 2200` exceeds `2 * table.len()` (pre-fix `grow_table`
+        // only doubled to 2048 and spun forever trying to place the 2049th ID).
+        let mut refs = Vec::with_capacity(2200);
+        for i in 0..2200u32 {
+            let name = format!("overflow-dir-{i:04}");
+            refs.push((dict.intern_dir(&name, hash_name(&name)), name));
+        }
+
+        // Trigger `lookup_or_promote` -> `grow_table`.
+        let h = hash_name("repeated-trigger");
+        assert_eq!(dict.intern_leaf("repeated-trigger", h), LeafName::Inline);
+        let promoted = dict.intern_leaf("repeated-trigger", h);
+        assert!(matches!(promoted, LeafName::Dict(_)));
+
+        let table_len = dict.intern.as_ref().expect("unsealed").table.len();
+        assert!(
+            table_len >= dict.ids.len() * 2,
+            "grow_table must maintain <50% load after dir_inline fallback burst: table_len={table_len}, ids_len={}",
+            dict.ids.len()
+        );
+        for (r, expected) in &refs {
+            assert_eq!(dict.get_dir(*r), expected);
+        }
     }
 }

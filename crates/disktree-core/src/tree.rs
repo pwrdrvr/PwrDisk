@@ -65,9 +65,11 @@ impl Metric {
 pub use crate::index::{
     Block, Builder, Built, Children, DEFAULT_MAX_FREE_DIVISOR,
     DEFAULT_MAX_WRITE_BYTES, DEFAULT_MIN_FREE_BYTES, DEFAULT_MIN_FREE_PERCENT,
-    DEFAULT_MIN_SPILL_BYTES, Facts, Iter, MAX_NAME_BYTES, Node, NodeId,
-    NodeMut, PackedLeaves, Sibling, SpillBudget, SpillFallback, SpillPolicy,
-    SpillStats, StorageBytes, Tree, Unread,
+    DEFAULT_MIN_SPILL_BYTES, Facts, HostMemory, Iter, MAX_NAME_BYTES,
+    MemoryPressure, Node, NodeId, NodeMut, PackedLeaves, Sibling, SpillBudget,
+    SpillFallback, SpillPolicy, SpillStats, StorageBytes, Tree, Unread,
+    auto_stage1_threshold, auto_stage2_threshold, effective_memory_pressure,
+    host_memory,
 };
 
 /// A node and everything beneath it, owned and on the heap.
@@ -405,6 +407,14 @@ impl Seen {
         let shard = (number.wrapping_mul(0x9E37_79B9_7F4A_7C15)
             >> (u64::BITS - Self::SHARD_BITS)) as usize;
         crate::scan::lock(&self.rest[shard]).insert(key)
+    }
+
+    /// Release hash-table memory held by the sharded hardlink dedup sets once
+    /// a single-root scan finishes aggregation.
+    pub(crate) fn clear(&self) {
+        for shard in &self.rest {
+            *crate::scan::lock(shard) = FxHashSet::default();
+        }
     }
 }
 

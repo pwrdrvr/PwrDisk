@@ -750,8 +750,10 @@ impl Disktree {
         let Some(crumbs) = self.crumbs_for_path(path) else {
             return false;
         };
-        if matches!(self.screen, Screen::Review | Screen::Done) {
-            self.screen = Screen::Explore;
+        match self.screen {
+            Screen::Review => self.leave_review(cx),
+            Screen::Done => self.screen = Screen::Explore,
+            _ => {}
         }
         let is_dir = self.node_at(&crumbs).is_some_and(Node::is_dir);
         if is_dir {
@@ -798,6 +800,22 @@ impl Disktree {
             observed,
             at: now_seconds(),
             cleanup: self.cleanup_results.clone(),
+            failures: self
+                .run_list
+                .items
+                .iter()
+                .filter_map(|item| match &item.status {
+                    crate::run_list::Status::Failed(reason) => {
+                        Some(disktree_link::RemovalFailure {
+                            path: item.target.path.clone(),
+                            reason: reason.clone(),
+                            partial: item.partial,
+                        })
+                    }
+                    _ => None,
+                })
+                .take(disktree_link::MAX_REMOVAL_FAILURES)
+                .collect(),
         });
     }
 
@@ -893,33 +911,28 @@ impl Disktree {
                 include_hidden: self.options.include_hidden,
                 cached: self.is_cached_snapshot(),
             }),
-            insights: self
-                .tree
-                .as_deref()
-                .map(|tree| {
-                    // Chosen by allocated bytes, whatever the window's
-                    // Sizes choice, and largest first by what each row
-                    // reports once removals are discounted.
-                    let mut insights: Vec<_> =
-                        self.agent_insights.iter().collect();
-                    insights.sort_by_key(|candidate| {
-                        std::cmp::Reverse(candidate.bytes)
-                    });
-                    insights
-                        .into_iter()
-                        .map(|candidate| Insight {
-                            path: path_of(
-                                &self.root_path,
-                                tree.root(),
-                                &candidate.crumbs,
-                                PathStyle::Native,
-                            ),
-                            bytes: candidate.bytes,
-                            what: candidate.finding.describe(),
-                        })
-                        .collect()
-                })
-                .unwrap_or_default(),
+            insights: self.tree.as_deref().map_or_default(|tree| {
+                // Chosen by allocated bytes, whatever the window's
+                // Sizes choice, and largest first by what each row
+                // reports once removals are discounted.
+                let mut insights: Vec<_> = self.agent_insights.iter().collect();
+                insights.sort_by_key(|candidate| {
+                    std::cmp::Reverse(candidate.bytes)
+                });
+                insights
+                    .into_iter()
+                    .map(|candidate| Insight {
+                        path: path_of(
+                            &self.root_path,
+                            tree.root(),
+                            &candidate.crumbs,
+                            PathStyle::Native,
+                        ),
+                        bytes: candidate.bytes,
+                        what: candidate.finding.describe(),
+                    })
+                    .collect()
+            }),
             remote: self.remote.clone(),
         }
     }

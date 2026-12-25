@@ -8,11 +8,14 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
+#[cfg(any(not(unix), test))]
+use crate::removal::{DirStep, DirectoryWalk, ListingProgress, walk_bounded};
 use crate::removal::{Plan, Target, WalkBudget, WalkError, WalkMetrics};
 
 mod playwright;
@@ -23,8 +26,12 @@ mod tests;
 
 pub use recognize::inspection_reason;
 
-// Shared across the selection; one huge tree must not monopolize preflight.
-const MAX_PREFLIGHT_ENTRIES: usize = 2_000_000;
+// Raw inspection must finish even for large selections; it runs off the UI
+// thread and can be cancelled when Review or the selection changes.
+const RAW_PREFLIGHT_ENTRIES: usize = usize::MAX;
+// Owner commands can traverse links differently from PwrDisk. Their separate
+// preflight still needs a finite bound before handing a scope to the owner.
+const MAX_OWNER_PREFLIGHT_ENTRIES: usize = 2_000_000;
 
 /// Why raw removal (Trash or Permanent) cannot proceed for a marked path.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -56,22 +63,86 @@ impl RawRefusal {
     }
 }
 
-/// Keep caches PwrDisk can clean from the recursive remover.
+/// What a raw inspection looks for: where caches are kept, and which of
+/// those their installed owners would clean.
+///
+/// Recognizing a cache is not enough to hold a removal back. A copy of
+/// pip's cache in a project looks like pip's, but `pip cache purge` cleans
+/// only the configured one, and an owner that is missing or unsupported
+/// cleans nothing. Each owner is therefore asked with the lookup Cache
+/// cleanup uses, so a refusal never points at a command it cannot offer.
+struct Caches<'a> {
+    roots: Vec<(Owner, PathBuf)>,
+    ask: Box<dyn Fn(Owner) -> Option<PathBuf> + Sync + 'a>,
+    /// Asking runs the owner's CLI, so only once a cache of its kind is
+    /// seen, and once per inspection.
+    scopes: [OnceLock<Option<PathBuf>>; Owner::COUNT],
+}
+
+impl<'a> Caches<'a> {
+    fn new(environment: &'a Environment, cancel: &'a AtomicBool) -> Self {
+        Self::answered_by(environment, move |owner| {
+            configured(owner, environment, &mut process::SystemProbe { cancel })
+                .ok()
+                .map(|configured| configured.scope)
+        })
+    }
+
+    fn answered_by(
+        environment: &Environment,
+        ask: impl Fn(Owner) -> Option<PathBuf> + Sync + 'a,
+    ) -> Self {
+        Self {
+            roots: recognize::roots(environment),
+            ask: Box::new(ask),
+            scopes: std::array::from_fn(|_| OnceLock::new()),
+        }
+    }
+
+    /// Every recognized cache counts as its owner's configured one, for
+    /// tests of recognition and of the walk alone.
+    #[cfg(test)]
+    fn all_configured(environment: &Environment) -> Self {
+        // Every path starts with the empty one.
+        Self::answered_by(environment, |_| Some(PathBuf::new()))
+    }
+
+    /// Whether `owner`'s command would clean the cache at `cache`.
+    fn cleans(&self, owner: Owner, cache: &Path) -> bool {
+        self.scopes[owner as usize]
+            .get_or_init(|| (self.ask)(owner))
+            .as_ref()
+            .is_some_and(|scope| cache.starts_with(scope))
+    }
+}
+
+/// Keep caches their owner can clean from the recursive remover.
 ///
 /// Such a cache, marked itself or inside a marked folder, goes to Cache
 /// cleanup, which offers its owner's command first. Nothing else is held
-/// back, however cache-like its name.
+/// back, however cache-like its name or layout.
 pub fn check_raw(targets: &[Target]) -> Result<(), String> {
-    check_raw_with(targets, &Environment::current()?)
+    check_raw_cancellable(targets, None, &AtomicBool::new(false))
 }
 
-/// The same bounded inspection, with a result for each mark.
+/// `path` replaces PATH as the place owners are looked for, as in
+/// [`prepare_on_path`].
+pub(crate) fn check_raw_cancellable(
+    targets: &[Target],
+    path: Option<&str>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let environment = Environment::on_path(path)?;
+    check_raw_among(targets, Caches::new(&environment, cancel), cancel)
+}
+
+/// The same inspection, with a result for each mark.
 ///
 /// Review keeps these results until its scan or selection changes. The entry
-/// budget is shared by the whole selection, as on the removal worker.
+/// counter is shared by the whole selection, as on the removal worker.
 pub fn inspect_raw(targets: &[Target]) -> Vec<Result<(), String>> {
     let cancel = AtomicBool::new(false);
-    inspect_raw_cancellable(targets, &cancel)
+    inspect_raw_cancellable(targets, None, &cancel)
         .into_iter()
         .map(|result| result.map_err(RawRefusal::into_reason))
         .collect()
@@ -79,17 +150,21 @@ pub fn inspect_raw(targets: &[Target]) -> Vec<Result<(), String>> {
 
 /// Bounded per-mark inspection that stops early when `cancel` is raised and
 /// distinguishes cache refusals from non-cache preflight errors.
+///
+/// `path` replaces PATH as the place owners are looked for, as in
+/// [`prepare_on_path`].
 pub fn inspect_raw_cancellable(
     targets: &[Target],
+    path: Option<&str>,
     cancel: &AtomicBool,
 ) -> Vec<Result<(), RawRefusal>> {
-    match Environment::current() {
+    match Environment::on_path(path) {
         Ok(environment) => {
             let metrics = WalkMetrics::new();
             raw_inspections_with(
                 targets,
-                &environment,
-                MAX_PREFLIGHT_ENTRIES,
+                Caches::new(&environment, cancel),
+                RAW_PREFLIGHT_ENTRIES,
                 cancel,
                 &metrics,
                 false,
@@ -100,19 +175,31 @@ pub fn inspect_raw_cancellable(
     }
 }
 
+#[cfg(test)]
 fn check_raw_with(
     targets: &[Target],
     environment: &Environment,
 ) -> Result<(), String> {
-    let cancel = AtomicBool::new(false);
+    check_raw_among(
+        targets,
+        Caches::all_configured(environment),
+        &AtomicBool::new(false),
+    )
+}
+
+fn check_raw_among(
+    targets: &[Target],
+    caches: Caches<'_>,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let metrics = WalkMetrics::new();
     // A worker refuses the entire run on the first error, so later marks
     // must not be walked while preparing a refusal it already knows.
     raw_inspections_with(
         targets,
-        environment,
-        MAX_PREFLIGHT_ENTRIES,
-        &cancel,
+        caches,
+        RAW_PREFLIGHT_ENTRIES,
+        cancel,
         &metrics,
         false,
     )
@@ -130,7 +217,7 @@ fn inspect_raw_with(
     let metrics = WalkMetrics::new();
     raw_inspections_with(
         targets,
-        environment,
+        Caches::all_configured(environment),
         maximum,
         &cancel,
         &metrics,
@@ -142,19 +229,18 @@ fn inspect_raw_with(
 
 fn raw_inspections_with<'a>(
     targets: &'a [Target],
-    environment: &'a Environment,
+    caches: Caches<'a>,
     maximum: usize,
     cancel: &'a AtomicBool,
     metrics: &'a WalkMetrics,
     current_pool: bool,
 ) -> impl Iterator<Item = Result<(), RawRefusal>> + 'a {
-    let roots = recognize::roots(environment);
     let visited = AtomicUsize::new(0);
     let mut ancestor_cache = FxHashMap::default();
     targets.iter().map(move |target| {
         inspect_raw_target(
             target,
-            &roots,
+            &caches,
             &mut ancestor_cache,
             &visited,
             maximum,
@@ -193,8 +279,15 @@ fn inspect_raw_on_current_pool_cancellable(
     cancel: &AtomicBool,
     metrics: &WalkMetrics,
 ) -> Vec<Result<(), RawRefusal>> {
-    raw_inspections_with(targets, environment, maximum, cancel, metrics, true)
-        .collect()
+    raw_inspections_with(
+        targets,
+        Caches::all_configured(environment),
+        maximum,
+        cancel,
+        metrics,
+        true,
+    )
+    .collect()
 }
 
 #[allow(
@@ -207,7 +300,7 @@ fn inspect_raw_on_current_pool_cancellable(
 )]
 fn inspect_raw_target(
     target: &Target,
-    roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     ancestor_cache: &mut FxHashMap<PathBuf, Option<Owner>>,
     visited: &AtomicUsize,
     maximum: usize,
@@ -222,7 +315,7 @@ fn inspect_raw_target(
     tests::record_raw_target(&target.path);
     if let Some(reason) = recognize::inspection_ancestors_with(
         &target.path,
-        roots,
+        caches,
         ancestor_cache,
         metrics,
     ) {
@@ -230,13 +323,22 @@ fn inspect_raw_target(
     }
     inspect_raw_tree(
         target,
-        roots,
+        caches,
         visited,
         maximum,
         cancel,
         metrics,
         current_pool,
     )
+    .and_then(|()| {
+        // A cancelled owner query reads as an owner that cannot clean, so
+        // a walk that outlives it must not pass as inspected.
+        if cancel.load(Ordering::Relaxed) {
+            Err(WalkError::Cancelled)
+        } else {
+            Ok(())
+        }
+    })
     .map_err(|error| match error {
         WalkError::Visitor(message) => RawRefusal::Cache(message),
         WalkError::Io(_) | WalkError::Bound(_) | WalkError::Cancelled => {
@@ -257,6 +359,7 @@ fn raw_cache_refusal(path: &Path, owner: Owner) -> String {
 #[cfg(unix)]
 struct RawCacheVisitor<'a> {
     roots: &'a [(Owner, PathBuf)],
+    caches: &'a Caches<'a>,
 }
 
 #[cfg(unix)]
@@ -264,7 +367,11 @@ impl crate::removal::WalkVisitor for RawCacheVisitor<'_> {
     type DirState = recognize::ShapeScan;
 
     fn enter_dir(&self, path: &Path) -> Result<Self::DirState, String> {
-        if let Some(owner) = recognize::cleanable_direct(path, self.roots) {
+        if let Some(owner) =
+            recognize::cleanable_direct(path, self.roots, |owner| {
+                self.caches.cleans(owner, path)
+            })
+        {
             return Err(raw_cache_refusal(path, owner));
         }
         Ok(recognize::ShapeScan::default())
@@ -287,7 +394,8 @@ impl crate::removal::WalkVisitor for RawCacheVisitor<'_> {
         state: Self::DirState,
         metrics: &WalkMetrics,
     ) -> Result<(), String> {
-        if let Some(owner) = state.finish_at(dir, metrics) {
+        let cleans = |owner| self.caches.cleans(owner, path);
+        if let Some(owner) = state.finish_at(dir, metrics, cleans) {
             return Err(raw_cache_refusal(path, owner));
         }
         Ok(())
@@ -312,16 +420,17 @@ fn target_cleanable_roots(
 #[cfg(unix)]
 fn inspect_raw_tree(
     target: &Target,
-    roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     visited: &AtomicUsize,
     maximum: usize,
     cancel: &AtomicBool,
     metrics: &WalkMetrics,
     current_pool: bool,
 ) -> Result<(), WalkError> {
-    let target_roots = target_cleanable_roots(target, roots);
+    let target_roots = target_cleanable_roots(target, &caches.roots);
     let visitor = RawCacheVisitor {
         roots: &target_roots,
+        caches,
     };
     let budget = WalkBudget::with_cancel(visited, maximum, cancel);
     #[cfg(test)]
@@ -340,7 +449,7 @@ fn inspect_raw_tree(
 #[cfg(not(unix))]
 fn inspect_raw_tree(
     target: &Target,
-    roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     visited: &AtomicUsize,
     maximum: usize,
     cancel: &AtomicBool,
@@ -349,7 +458,7 @@ fn inspect_raw_tree(
 ) -> Result<(), WalkError> {
     inspect_raw_tree_portable(
         target,
-        roots,
+        caches,
         visited,
         maximum,
         cancel,
@@ -364,19 +473,20 @@ fn inspect_raw_tree(
 #[cfg(any(not(unix), test))]
 fn inspect_raw_tree_portable(
     target: &Target,
-    roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     visited: &AtomicUsize,
     maximum: usize,
     cancel: &AtomicBool,
     metrics: &WalkMetrics,
     current_pool: bool,
 ) -> Result<(), WalkError> {
-    let target_roots = target_cleanable_roots(target, roots);
+    let target_roots = target_cleanable_roots(target, &caches.roots);
     let budget = WalkBudget::with_cancel(visited, maximum, cancel);
     let run = || {
         inspect_raw_tree_portable_in_pool(
             &target.path,
             &target_roots,
+            caches,
             &budget,
             metrics,
         )
@@ -393,6 +503,7 @@ fn inspect_raw_tree_portable(
 fn inspect_raw_tree_portable_in_pool(
     path: &Path,
     target_roots: &[(Owner, PathBuf)],
+    caches: &Caches<'_>,
     budget: &WalkBudget<'_>,
     metrics: &WalkMetrics,
 ) -> Result<(), WalkError> {
@@ -410,138 +521,128 @@ fn inspect_raw_tree_portable_in_pool(
         return Ok(());
     }
     budget.claim(1)?;
-    let first_error = std::sync::OnceLock::new();
-    rayon::scope(|scope| {
-        walk_dir_portable(
-            scope,
-            path.to_owned(),
-            target_roots,
-            budget,
-            metrics,
-            &first_error,
-        );
-    });
-    if let Some(error) = first_error.into_inner() {
-        return Err(error);
-    }
-    if budget.externally_cancelled() {
-        return Err(WalkError::Cancelled);
-    }
-    Ok(())
+    let walker = PortableWalk {
+        target_roots,
+        caches,
+        budget,
+        metrics,
+    };
+    walk_bounded(&walker, || walker.begin(path.to_owned()), budget, metrics)
 }
 
 #[cfg(any(not(unix), test))]
-fn walk_dir_portable<'scope>(
-    scope: &rayon::Scope<'scope>,
-    mut current: PathBuf,
-    target_roots: &'scope [(Owner, PathBuf)],
-    budget: &'scope WalkBudget<'scope>,
-    metrics: &'scope WalkMetrics,
-    first_error: &'scope std::sync::OnceLock<WalkError>,
-) {
-    let record = |error: WalkError| {
-        let _ = first_error.set(error);
-        budget.cancel();
-    };
-    loop {
-        if budget.stopped() {
-            return;
-        }
-        if let Some(owner) = recognize::cleanable_direct(&current, target_roots)
-        {
-            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
-            return;
-        }
-        metrics.record_dir_listing();
-        let listing = match std::fs::read_dir(&current) {
-            Ok(listing) => listing,
-            Err(error) => {
-                record(WalkError::Io(error.to_string()));
-                return;
-            }
-        };
-        let mut scan = recognize::ShapeScan::default();
-        let mut subdirs: Vec<PathBuf> = Vec::new();
-        let mut pending_entries = 0_usize;
-        let mut flush_at = budget.batch_limit();
-        let mut bound_error: Option<WalkError> = None;
+struct PortableWalk<'a> {
+    target_roots: &'a [(Owner, PathBuf)],
+    caches: &'a Caches<'a>,
+    budget: &'a WalkBudget<'a>,
+    metrics: &'a WalkMetrics,
+}
 
-        for entry in listing {
-            if budget.stopped() {
-                return;
+#[cfg(any(not(unix), test))]
+struct PortableFrame {
+    path: PathBuf,
+    listing: std::fs::ReadDir,
+    shape: recognize::ShapeScan,
+    progress: ListingProgress<PathBuf>,
+}
+
+#[cfg(any(not(unix), test))]
+impl PortableWalk<'_> {
+    fn begin(&self, path: PathBuf) -> Result<PortableFrame, WalkError> {
+        if let Some(owner) =
+            recognize::cleanable_direct(&path, self.target_roots, |owner| {
+                self.caches.cleans(owner, &path)
+            })
+        {
+            return Err(WalkError::Visitor(raw_cache_refusal(&path, owner)));
+        }
+        self.metrics.record_dir_listing();
+        let listing = std::fs::read_dir(&path)
+            .map_err(|error| WalkError::Io(error.to_string()))?;
+        Ok(PortableFrame {
+            path,
+            listing,
+            shape: recognize::ShapeScan::default(),
+            progress: ListingProgress::new(self.budget),
+        })
+    }
+}
+
+#[cfg(any(not(unix), test))]
+impl DirectoryWalk for PortableWalk<'_> {
+    type Frame = PortableFrame;
+    type Child = PathBuf;
+    type Job = PathBuf;
+
+    fn step(
+        &self,
+        frame: &mut Self::Frame,
+    ) -> Result<DirStep<PathBuf>, WalkError> {
+        let mut bound = Ok(());
+        for entry in frame.listing.by_ref() {
+            if self.budget.stopped() {
+                return Ok(DirStep::Done);
             }
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(error) => {
-                    record(WalkError::Io(error.to_string()));
-                    return;
-                }
-            };
-            metrics.record_entry_read();
-            let kind = match entry.file_type() {
-                Ok(file_type) => recognize::EntryKind::from_std(file_type),
-                Err(error) => {
-                    record(WalkError::Io(error.to_string()));
-                    return;
-                }
-            };
-            scan.observe(&entry.file_name(), kind);
+            let entry =
+                entry.map_err(|error| WalkError::Io(error.to_string()))?;
+            self.metrics.record_entry_read();
+            let kind = entry
+                .file_type()
+                .map(recognize::EntryKind::from_std)
+                .map_err(|error| WalkError::Io(error.to_string()))?;
+            frame.shape.observe(&entry.file_name(), kind);
+            bound = frame.progress.count(self.budget);
+            if bound.is_err() {
+                break;
+            }
             if kind == recognize::EntryKind::Directory {
-                subdirs.push(entry.path());
-            }
-            pending_entries += 1;
-            if pending_entries >= flush_at {
-                if let Err(error) = budget.claim(pending_entries) {
-                    bound_error = Some(error);
-                    break;
-                }
-                pending_entries = 0;
-                flush_at = budget.batch_limit();
-            }
-        }
-
-        if let Some(owner) = scan.finish_in_path(&current, metrics) {
-            record(WalkError::Visitor(raw_cache_refusal(&current, owner)));
-            return;
-        }
-        if let Some(error) = bound_error {
-            record(error);
-            return;
-        }
-        if pending_entries > 0
-            && let Err(error) = budget.claim(pending_entries)
-        {
-            record(error);
-            return;
-        }
-        if budget.stopped() {
-            return;
-        }
-
-        match subdirs.len() {
-            0 => return,
-            1 => {
-                current = subdirs.pop().expect("single child directory");
-            }
-            _ => {
-                for child in subdirs {
-                    if budget.stopped() {
+                match frame.progress.offer(
+                    entry.path(),
+                    self.budget,
+                    self.metrics,
+                ) {
+                    Ok(Some(child)) => return Ok(DirStep::Branch(child)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        bound = Err(error);
                         break;
                     }
-                    scope.spawn(move |scope| {
-                        walk_dir_portable(
-                            scope,
-                            child,
-                            target_roots,
-                            budget,
-                            metrics,
-                            first_error,
-                        );
-                    });
                 }
-                return;
             }
         }
+        let shape = std::mem::take(&mut frame.shape);
+        let cleans = |owner| self.caches.cleans(owner, &frame.path);
+        if let Some(owner) =
+            shape.finish_in_path(&frame.path, self.metrics, cleans)
+        {
+            return Err(WalkError::Visitor(raw_cache_refusal(
+                &frame.path,
+                owner,
+            )));
+        }
+        bound?;
+        frame.progress.flush(self.budget)?;
+        Ok(frame.progress.finish())
+    }
+
+    fn descend(
+        &self,
+        _: &Self::Frame,
+        child: PathBuf,
+    ) -> Result<Self::Frame, WalkError> {
+        self.begin(child)
+    }
+
+    fn job(
+        &self,
+        _: &mut Self::Frame,
+        child: PathBuf,
+    ) -> Result<Self::Job, WalkError> {
+        Ok(child)
+    }
+
+    fn resume(&self, child: Self::Job) -> Result<Self::Frame, WalkError> {
+        self.begin(child)
     }
 }
 
@@ -561,6 +662,19 @@ pub enum Owner {
 }
 
 impl Owner {
+    /// How many owners there are, for a table indexed by one.
+    const COUNT: usize = Self::Puppeteer as usize + 1;
+
+    /// The owners with a command here; see [`Self::has_cleanup`].
+    const CLEANABLE: [Self; 6] = [
+        Self::Npm,
+        Self::Npx,
+        Self::Uv,
+        Self::Pip,
+        Self::Cypress,
+        Self::Playwright,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::Npm => "npm package cache",
@@ -1044,6 +1158,16 @@ impl Environment {
             variables,
         })
     }
+
+    /// [`Self::current`], with `path` as the only place owners are looked
+    /// for when one is given.
+    fn on_path(path: Option<&str>) -> Result<Self, String> {
+        let mut environment = Self::current()?;
+        if let Some(path) = path {
+            environment.variables.insert("PATH".into(), path.into());
+        }
+        Ok(environment)
+    }
 }
 
 pub(crate) trait Probe {
@@ -1063,7 +1187,7 @@ pub(crate) trait Probe {
 /// runs and nothing is deleted until a separately confirmed worker starts.
 pub fn prepare(targets: &[Target], root: &Path) -> Result<Prepared, String> {
     let environment = Environment::current()?;
-    prepare_with(targets, root, environment, &mut process::SystemProbe)
+    prepare_with(targets, root, environment, &mut process::SystemProbe::new())
         .map(where_checkable)
 }
 
@@ -1075,9 +1199,8 @@ pub fn prepare_on_path(
     root: &Path,
     path: &str,
 ) -> Result<Prepared, String> {
-    let mut environment = Environment::current()?;
-    environment.variables.insert("PATH".into(), path.into());
-    prepare_with(targets, root, environment, &mut process::SystemProbe)
+    let environment = Environment::on_path(Some(path))?;
+    prepare_with(targets, root, environment, &mut process::SystemProbe::new())
         .map(where_checkable)
 }
 
@@ -1111,6 +1234,7 @@ fn prepare_with(
     let selection = crate::removal::plan(targets, root);
     let mut operations: Vec<Operation> = Vec::new();
     let mut proposals = Vec::with_capacity(targets.len());
+    let mut answers = Answers::default();
     for target in targets {
         let hinted = recognize::hinted(&target.path, &environment);
         let mut proposal = Proposal {
@@ -1135,10 +1259,19 @@ fn prepare_with(
             proposals.push(proposal);
             continue;
         }
-        match resolve(&target.path, hinted.as_ref(), &environment, probe) {
+        match resolve(
+            &target.path,
+            hinted.as_ref(),
+            &environment,
+            probe,
+            &mut answers,
+        ) {
             Ok(found) => {
+                // The owner whose command is offered, over the hinted one.
+                if let Some(operation) = found.first() {
+                    proposal.owner = Some(operation.owner);
+                }
                 for operation in found {
-                    proposal.owner.get_or_insert(operation.owner);
                     let index = if let Some(index) = operations
                         .iter()
                         .position(|existing| existing.scope == operation.scope)
@@ -1286,6 +1419,24 @@ fn disclose(
     })
 }
 
+/// Each owner's answer, asked for at most once per check however many paths
+/// are marked: asking starts its CLI two or three times.
+#[derive(Default)]
+struct Answers([Option<Result<Configured, Issue>>; Owner::COUNT]);
+
+impl Answers {
+    fn get(
+        &mut self,
+        owner: Owner,
+        env: &Environment,
+        probe: &mut impl Probe,
+    ) -> Result<Configured, Issue> {
+        self.0[owner as usize]
+            .get_or_insert_with(|| configured(owner, env, probe))
+            .clone()
+    }
+}
+
 #[allow(
     clippy::unnecessary_debug_formatting,
     reason = "Safety errors quote selected paths including controls"
@@ -1295,37 +1446,79 @@ fn resolve(
     hint: Option<&(Owner, PathBuf)>,
     env: &Environment,
     probe: &mut impl Probe,
+    answers: &mut Answers,
 ) -> Result<Vec<Operation>, Issue> {
-    if let Some(reason) = hint.and_then(|(owner, _)| owner.unsupported()) {
-        return Err(Issue::new(Problem::NoCommand, reason));
-    }
-    // Probe all supported owners for nonstandard roots configured in user
-    // settings. A name is insufficient, and a default path is not authority.
-    let owners = hint.map_or_else(
-        || {
-            vec![
-                Owner::Npm,
-                Owner::Npx,
-                Owner::Uv,
-                Owner::Pip,
-                Owner::Cypress,
-                Owner::Playwright,
-            ]
-        },
-        |(owner, _)| vec![*owner],
-    );
-    let mut failures = Vec::new();
     let mut found = Vec::new();
-    for owner in owners {
-        match resolve_owner(owner, path, env, probe) {
-            Ok(Some(operation)) => found.push(operation),
-            Ok(None) => {}
-            Err(issue) => failures.push(Issue::new(
+    let mut inside = Vec::new();
+    let mut failures = Vec::new();
+    // The recognized owner first: when its command is for that cache, no
+    // other needs asking. Otherwise ask them all, for roots configured in
+    // user settings and for a cache around or inside the recognized one.
+    // A name is insufficient, and a default path is not authority.
+    let hinted = hint.map(|(owner, _)| *owner);
+    // An inspection-only owner is hinted only when no cleanable cache was
+    // recognized around the path. Start no CLI for it, not even another
+    // owner's, unless there is a cleanable cache inside to name.
+    let ask_rest = hinted.is_none_or(|owner| {
+        owner.unsupported().is_none()
+            || recognize::contained(path, env)
+                .is_ok_and(|inside| !inside.is_empty())
+    });
+    let rest = Owner::CLEANABLE
+        .into_iter()
+        .filter(|owner| ask_rest && Some(*owner) != hinted);
+    for owner in hinted.into_iter().chain(rest) {
+        let labelled = |issue: Issue| {
+            Issue::new(
                 issue.problem,
                 format!("{}: {}", owner.label(), issue.detail),
-            )),
+            )
+        };
+        let resolved = match answers.get(owner, env, probe) {
+            Ok(configured) => {
+                let scope = configured.scope.clone();
+                // Only the owner of a cache around the path refuses here.
+                // Another owner's wider command would clean it regardless.
+                let offered = offer(configured, path, env).map_err(labelled)?;
+                Ok((scope, offered))
+            }
+            Err(issue) => Err(issue),
+        };
+        match resolved {
+            Ok((scope, Some(operation))) => {
+                found.push(operation);
+                // Done only when the nearest recognized cache is the one
+                // cleaned. Otherwise it may be a copy, with a nearer cache
+                // still to come, or npm's whole root, with npx's half.
+                if hint.is_some_and(|hint| *hint == (owner, scope)) {
+                    break;
+                }
+            }
+            Ok((scope, None)) => {
+                if scope.starts_with(path)
+                    && std::fs::symlink_metadata(&scope)
+                        .is_ok_and(|meta| meta.is_dir())
+                {
+                    inside.push(format!(
+                        "Holds the {} at {scope:?}. Mark that folder on its own to run `{}` for it",
+                        owner.label(),
+                        owner.command_label()
+                    ));
+                }
+            }
+            Err(issue) if owner.has_cleanup() => {
+                failures.push((owner, labelled(issue)));
+            }
+            Err(issue) => failures.push((owner, issue)),
         }
     }
+    let failed = || {
+        failures
+            .iter()
+            .map(|(_, issue)| issue.detail.as_str())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     if !found.is_empty() {
         if found.iter().any(|operation| {
             operation.owner == Owner::Npm
@@ -1337,39 +1530,59 @@ fn resolve(
                 Problem::NoCommand,
                 format!(
                     "The npm wrapper also contains an npx cache without a supported cleanup command. Select _cacache explicitly or inspect with a supported npm version. {}",
-                    failures
-                        .iter()
-                        .map(|issue| issue.detail.as_str())
-                        .collect::<Vec<_>>()
-                        .join("; ")
+                    failed()
                 ),
             ));
         }
+        // Around one path, scopes nest: npx's cache can hold a project
+        // with its own. The innermost is the least beyond what was marked.
+        let scopes: Vec<_> = found
+            .iter()
+            .map(|operation| operation.scope.clone())
+            .collect();
+        found.retain(|operation| {
+            !scopes.iter().any(|scope| {
+                *scope != operation.scope && scope.starts_with(&operation.scope)
+            })
+        });
         return Ok(found);
     }
-    if let Some((owner, _)) = hint {
-        // The one owner asked either failed, which says why, or reported
+    if !inside.is_empty() {
+        // An owner command never stands in for a wider mark, so say which
+        // folder it is for instead of denying there is one.
+        return Err(Issue::new(
+            Problem::NoCommand,
+            format!(
+                "{}. Or choose Delete files to remove everything marked here",
+                inside.join("; ")
+            ),
+        ));
+    }
+    if let Some(owner) = hinted {
+        // The recognized owner either failed, which says why, or reported
         // a configured cache elsewhere, which is never redirected to.
-        return Err(failures.into_iter().next().unwrap_or_else(|| {
-            Issue::new(
-                Problem::NotConfiguredCache,
-                format!(
-                    "The {}'s configured cache is elsewhere, so its command would not clean {path:?}. Inspect it.",
-                    owner.label()
-                ),
-            )
-        }));
+        return Err(failures
+            .into_iter()
+            .find(|(failed, _)| *failed == owner)
+            .map_or_else(
+                || {
+                    Issue::new(
+                        Problem::NotConfiguredCache,
+                        format!(
+                            "The {}'s configured cache is elsewhere, so its command would not clean {path:?}. Inspect it.",
+                            owner.label()
+                        ),
+                    )
+                },
+                |(_, issue)| issue,
+            ));
     }
     Err(Issue::new(
         Problem::UnknownOwner,
         format!(
             "PwrDisk has no owner command for {:?}. Skip it, or choose Delete files to remove it like any other marked path. {}",
             path,
-            failures
-                .iter()
-                .map(|issue| issue.detail.as_str())
-                .collect::<Vec<_>>()
-                .join("; ")
+            failed()
         ),
     ))
 }
@@ -1380,6 +1593,28 @@ fn resolve_owner(
     env: &Environment,
     probe: &mut impl Probe,
 ) -> Result<Option<Operation>, Issue> {
+    offer(configured(owner, env, probe)?, selected, env)
+}
+
+/// An installed, supported owner and the cache its command would clean.
+#[derive(Clone)]
+struct Configured {
+    owner: Owner,
+    version: String,
+    cache_root: PathBuf,
+    scope: PathBuf,
+    /// The last query, with the overrides the cleanup keeps.
+    command: Command,
+}
+
+/// Ask an owner for its version and configured cache. Read-only, and the
+/// one answer both to whether a cache holds a plain removal back and to
+/// which command Cache cleanup offers.
+fn configured(
+    owner: Owner,
+    env: &Environment,
+    probe: &mut impl Probe,
+) -> Result<Configured, Issue> {
     // Keep the gate at resolution as well as hint routing: adding a new
     // discovery path must never start a candidate's executable config or
     // downloading launcher, even for an apparently read-only probe.
@@ -1419,17 +1654,6 @@ fn resolve_owner(
             ("PW_PROFILE_DIR".into(), String::new()),
             ("PW_CLI_DISPLAY_VERSION".into(), String::new()),
         ]);
-    }
-    if owner == Owner::Uv
-        && env
-            .variables
-            .get("UV_LINK_MODE")
-            .is_some_and(|mode| mode == "symlink")
-    {
-        return Err(Issue::new(
-            Problem::Refused,
-            "UV_LINK_MODE=symlink couples installed environments to this cache; inspect with uv before cleanup",
-        ));
     }
     let version_args = if owner == Owner::Cypress {
         vec!["version", "--component", "package"]
@@ -1485,6 +1709,28 @@ fn resolve_owner(
         Owner::Npx => cache_root.join("_npx"),
         _ => cache_root.clone(),
     };
+    Ok(Configured {
+        owner,
+        version,
+        cache_root,
+        scope,
+        command,
+    })
+}
+
+/// The command for `selected`, if it is in the owner's configured cache.
+fn offer(
+    configured: Configured,
+    selected: &Path,
+    env: &Environment,
+) -> Result<Option<Operation>, Issue> {
+    let Configured {
+        owner,
+        version,
+        cache_root,
+        scope,
+        mut command,
+    } = configured;
     // Never redirect an old/default cache selection into the active cache
     // elsewhere. Also never interpret the npm wrapper as just one cache.
     let npm_wrapper = matches!(owner, Owner::Npm | Owner::Npx)
@@ -1493,9 +1739,28 @@ fn resolve_owner(
     if !selected.starts_with(&scope) && !npm_wrapper {
         return Ok(None);
     }
+    if owner == Owner::Uv
+        && env
+            .variables
+            .get("UV_LINK_MODE")
+            .is_some_and(|mode| mode == "symlink")
+    {
+        return Err(Issue::new(
+            Problem::Refused,
+            "UV_LINK_MODE=symlink couples installed environments to this cache; inspect with uv before cleanup",
+        ));
+    }
+    if owner == Owner::Playwright {
+        playwright::check_lock(&cache_root)?;
+    }
     let root_arg = cache_root
         .to_str()
-        .ok_or_else(|| config("Non-UTF-8 cache roots are unsupported"))?
+        .ok_or_else(|| {
+            Issue::new(
+                Problem::ConfigCheckFailed,
+                "Non-UTF-8 cache roots are unsupported",
+            )
+        })?
         .to_owned();
     command.arguments = match owner {
         Owner::Npm => vec![
@@ -1532,7 +1797,12 @@ fn resolve_owner(
             strings(&["cache", "clear"])
         }
         Owner::Playwright => strings(&["uninstall", "--all"]),
-        _ => return Err(inspection_only()),
+        _ => {
+            return Err(Issue::new(
+                Problem::NoCommand,
+                "Owner is inspection-only",
+            ));
+        }
     };
     let effects = match owner {
         Owner::Npm => {
@@ -1655,7 +1925,9 @@ impl Prepared {
             proposal.selected,
             proposal.bytes
         );
-        if let Some(hint) = &proposal.hint {
+        if let Some(hint) = &proposal.hint
+            && !proposal.operations.is_empty()
+        {
             let _ = write!(text, "\n   Treated as a cache: {hint}");
         }
         for operation in &proposal.operations {
@@ -1927,7 +2199,7 @@ impl Prepared {
             operation.owner,
             &operation.scope,
             &self.environment,
-            &mut process::SystemProbe,
+            &mut process::SystemProbe::new(),
         )
         .map_err(|issue| {
             Issue::new(issue.problem, format!("Since the preview: {}", issue.detail))
