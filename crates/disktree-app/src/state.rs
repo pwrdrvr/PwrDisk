@@ -5045,6 +5045,9 @@ impl Disktree {
                     self.focus_request = Some(FocusTarget::Dialog);
                 }
                 RemovalEvent::Item { path, outcome, .. } => {
+                    if self.read_only_prompt.take().is_some() {
+                        self.focus_request = Some(FocusTarget::Root);
+                    }
                     if self.run_list.settle(&path, &outcome).is_some() {
                         self.scroll_to_focus();
                     }

@@ -2053,18 +2053,29 @@ fn run(
         };
         let before = (mode == RemovalMode::OwnerCleanup).then(sample).flatten();
         let progress = Progress::new(sender, PROGRESS_EVERY);
-        let remove_permanent = |allow: &mut bool| -> io::Result<()> {
+        let remove_permanent = |allow: &mut bool,
+                                recheck_cleanup: &dyn Fn() -> Result<
+            (),
+            Issue,
+        >|
+         -> Result<(), Issue> {
             let attempt = remove_permanently_counting(
                 &target.path,
                 &plan.root,
                 &pool,
                 *allow,
+                None,
                 &|count| progress.batch(count),
             );
             match attempt {
                 Ok(()) => Ok(()),
-                Err(RemoveError::Io(error)) => Err(error),
-                Err(RemoveError::ReadOnlyDir(ro_path)) => {
+                Err(RemoveError::Io(error)) => {
+                    Err(Issue::new(Problem::RemovalFailed, error.to_string()))
+                }
+                Err(RemoveError::ReadOnlyDir {
+                    path: ro_path,
+                    target_id,
+                }) => {
                     if read_only_policy == ReadOnlyPolicy::Ask
                         && !cancel.load(Ordering::Relaxed)
                     {
@@ -2079,27 +2090,38 @@ fn run(
                         if decision == ReadOnlyDecision::Remove
                             && !cancel.load(Ordering::Relaxed)
                         {
-                            // Re-check guards against a fresh mount read:
-                            // the prompt may have stayed open while mounts
-                            // or links changed.
+                            // Re-check guards and any cleanup identity
+                            // preflight against a fresh mount read: the
+                            // prompt may have stayed open while mounts,
+                            // links or the target itself changed.
                             let fresh_mounts = read_mount_table();
                             if let Some(reason) = check_guards(&fresh_mounts) {
-                                return Err(io::Error::other(reason));
+                                return Err(Issue::new(
+                                    Problem::Refused,
+                                    reason,
+                                ));
                             }
+                            recheck_cleanup()?;
                             *allow = true;
                             return remove_permanently_counting(
                                 &target.path,
                                 &plan.root,
                                 &pool,
                                 true,
+                                target_id,
                                 &|count| progress.batch(count),
                             )
-                            .map_err(|error| error.into_io(&target.path));
+                            .map_err(|error| {
+                                Issue::new(
+                                    Problem::RemovalFailed,
+                                    error.into_io(&target.path).to_string(),
+                                )
+                            });
                         }
                         cancel.store(true, Ordering::Relaxed);
                     }
-                    Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
+                    Err(Issue::new(
+                        Problem::RemovalFailed,
                         read_only_stopped_message(&target.path, &ro_path),
                     ))
                 }
@@ -2110,7 +2132,18 @@ fn run(
         } else {
             match mode {
                 RemovalMode::Permanent => {
-                    remove_permanent(&mut allow_read_only)
+                    remove_permanent(&mut allow_read_only, &|| Ok(())).map_err(
+                        |issue| {
+                            if is_read_only_stop(&issue.detail) {
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    issue.detail,
+                                )
+                            } else {
+                                io::Error::other(issue.detail)
+                            }
+                        },
+                    )
                 }
                 RemovalMode::Trash => move_to_trash(&target.path, backend),
                 RemovalMode::OwnerCleanup => Ok(()),
@@ -2134,16 +2167,21 @@ fn run(
                     Some(crate::cleanup::Step::Files { action, .. }) => {
                         match action {
                             Action::Trash => {
-                                move_to_trash(&target.path, backend)
+                                move_to_trash(&target.path, backend).map_err(
+                                    |error| {
+                                        Issue::new(
+                                            Problem::RemovalFailed,
+                                            error.to_string(),
+                                        )
+                                    },
+                                )
                             }
-                            _ => remove_permanent(&mut allow_read_only),
+                            _ => {
+                                remove_permanent(&mut allow_read_only, &|| {
+                                    approved.preflight(index)
+                                })
+                            }
                         }
-                        .map_err(|error| {
-                            Issue::new(
-                                Problem::RemovalFailed,
-                                error.to_string(),
-                            )
-                        })
                     }
                     None => Err(Issue::new(
                         Problem::Changed,
@@ -2195,27 +2233,39 @@ fn run(
 
 /// How every [`read_only_stopped_message`] starts.
 const READ_ONLY_STOP: &str = "stopped at read-only directory";
+/// Suffix used when the marked target itself is read-only rather than a
+/// descendant inside it.
+const READ_ONLY_SELF_DETAIL: &str = "(owner write permission is off)";
+
+/// Strip an optional `OwnerCleanup` `"Removal failed: "` wrapper before
+/// matching [`READ_ONLY_STOP`].
+fn read_only_stop_body(reason: &str) -> Option<&str> {
+    let body = reason
+        .strip_prefix(crate::cleanup::Problem::RemovalFailed.label())
+        .and_then(|rest| rest.strip_prefix(": "))
+        .unwrap_or(reason);
+    body.strip_prefix(READ_ONLY_STOP)
+}
 
 /// Whether a failure is a removal that stopped at an owned read-only
 /// directory, which the person can answer for in a new removal, rather than
 /// one PwrDisk cannot get past.
 pub fn is_read_only_stop(reason: &str) -> bool {
-    reason.starts_with(READ_ONLY_STOP)
+    read_only_stop_body(reason).is_some()
 }
 
 /// The directory a read-only stop names, under the item it was found in.
 /// `None` when it is the item itself, or for any other failure.
 pub fn read_only_stop_path(reason: &str) -> Option<&str> {
-    reason
-        .strip_prefix(READ_ONLY_STOP)?
+    read_only_stop_body(reason)?
         .strip_prefix(' ')
-        .filter(|rest| !rest.starts_with('('))
+        .filter(|rest| !rest.is_empty() && *rest != READ_ONLY_SELF_DETAIL)
 }
 
 /// Explain where permanent removal stopped on a user-owned read-only directory.
 fn read_only_stopped_message(target: &Path, ro_path: &Path) -> String {
     if ro_path == target {
-        return format!("{READ_ONLY_STOP} (owner write permission is off)");
+        return format!("{READ_ONLY_STOP} {READ_ONLY_SELF_DETAIL}");
     }
     match ro_path.strip_prefix(target) {
         Ok(rel) if !rel.as_os_str().is_empty() => {
@@ -2225,17 +2275,28 @@ fn read_only_stopped_message(target: &Path, ro_path: &Path) -> String {
     }
 }
 
+/// Device and inode identity of a marked target directory on Unix, used to
+/// ensure the target was not replaced while paused at a read-only prompt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TargetIdentity {
+    dev: u64,
+    ino: u64,
+}
+
 /// Internal error from permanent removal: either an owned read-only directory
 /// that the user can opt to make writable, or a plain I/O error.
 enum RemoveError {
-    ReadOnlyDir(PathBuf),
+    ReadOnlyDir {
+        path: PathBuf,
+        target_id: Option<TargetIdentity>,
+    },
     Io(io::Error),
 }
 
 impl RemoveError {
     fn into_io(self, target: &Path) -> io::Error {
         match self {
-            Self::ReadOnlyDir(path) => io::Error::new(
+            Self::ReadOnlyDir { path, .. } => io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 read_only_stopped_message(target, &path),
             ),
@@ -2306,6 +2367,7 @@ pub fn remove_permanently_with_policy(
         root,
         &SweepPool::new(DEFAULT_SWEEP_THREADS),
         policy == ReadOnlyPolicy::Remove,
+        None,
         &|_| {},
     )
     .map_err(|error| error.into_io(path))
@@ -2324,6 +2386,7 @@ fn remove_permanently_counting(
     root: &Path,
     pool: &SweepPool,
     allow_read_only: bool,
+    expected_identity: Option<TargetIdentity>,
     removed: &(dyn Fn(u64) + Sync),
 ) -> Result<(), RemoveError> {
     use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
@@ -2331,6 +2394,18 @@ fn remove_permanently_counting(
 
     let (parent, name) = open_parent(path, root)?;
     let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let target_id = TargetIdentity {
+        dev: u64::try_from(stat.st_dev).unwrap_or(0),
+        ino: stat.st_ino,
+    };
+    if let Some(expected) = expected_identity
+        && target_id != expected
+    {
+        return Err(io::Error::other(
+            "target changed while paused at read-only directory; nothing else was removed",
+        )
+        .into());
+    }
     let euid = rustix::process::geteuid();
     if FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         unlinkat(&parent, name, AtFlags::empty()).map_err(|error| {
@@ -2355,9 +2430,12 @@ fn remove_permanently_counting(
                 && fstat(&parent).is_ok_and(|p| p.st_dev == stat.st_dev) =>
         {
             if !allow_read_only {
-                return Err(RemoveError::ReadOnlyDir(path.to_path_buf()));
+                return Err(RemoveError::ReadOnlyDir {
+                    path: path.to_path_buf(),
+                    target_id: Some(target_id),
+                });
             }
-            make_dir_accessible(&parent, name, &stat, None)?;
+            make_dir_accessible(&parent, name, &stat, None, None)?;
             open_dir(&parent, name)?
         }
         Err(error) => {
@@ -2374,6 +2452,18 @@ fn remove_permanently_counting(
     };
     let top = Volume::of(&dir)?;
     let top_stat = top.device;
+    let opened_id = TargetIdentity {
+        dev: u64::try_from(top_stat.st_dev).unwrap_or(0),
+        ino: top_stat.st_ino,
+    };
+    if let Some(expected) = expected_identity
+        && opened_id != expected
+    {
+        return Err(io::Error::other(
+            "target changed while paused at read-only directory; nothing else was removed",
+        )
+        .into());
+    }
     let sweep = Sweep::new(
         top,
         pool.budget,
@@ -2381,9 +2471,17 @@ fn remove_permanently_counting(
         path.to_path_buf(),
         removed,
     );
-    sweep.run(pool, || {
-        remove_contents(&dir, &top_stat, &sweep, path, false)
-    })?;
+    sweep
+        .run(pool, || {
+            remove_contents(&dir, &top_stat, &sweep, path, false)
+        })
+        .map_err(|error| match error {
+            RemoveError::ReadOnlyDir { path, .. } => RemoveError::ReadOnlyDir {
+                path,
+                target_id: Some(opened_id),
+            },
+            other @ RemoveError::Io(_) => other,
+        })?;
     drop(dir);
     unlinkat(&parent, name, AtFlags::REMOVEDIR).map_err(|error| {
         describe_permission_error(
@@ -2511,6 +2609,8 @@ struct Sweep<'a> {
     /// keeps its way down open, and tests bound the total.
     open: std::sync::atomic::AtomicUsize,
     peak_open: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    chmod_calls: std::sync::atomic::AtomicUsize,
     /// Handles the threads may hold open together before the walk goes
     /// one thread at a time.
     budget: usize,
@@ -2553,6 +2653,8 @@ impl<'a> Sweep<'a> {
             removed,
             open: std::sync::atomic::AtomicUsize::new(0),
             peak_open: std::sync::atomic::AtomicUsize::new(0),
+            #[cfg(test)]
+            chmod_calls: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -2708,6 +2810,7 @@ fn remove_permanently_counting(
     root: &Path,
     _pool: &SweepPool,
     _allow_read_only: bool,
+    _expected_identity: Option<TargetIdentity>,
     _removed: &(dyn Fn(u64) + Sync),
 ) -> Result<(), RemoveError> {
     remove_permanently(path, root).map_err(RemoveError::Io)
@@ -2845,8 +2948,13 @@ const fn is_immutable(_stat: &rustix::fs::Stat) -> bool {
 fn make_fd_writable(
     dir: &std::os::fd::OwnedFd,
     stat: &rustix::fs::Stat,
+    sweep: &Sweep<'_>,
 ) -> rustix::io::Result<()> {
     use rustix::fs::{Mode, fchmod};
+    #[cfg(test)]
+    sweep.chmod_calls.fetch_add(1, Ordering::Relaxed);
+    #[cfg(not(test))]
+    let _ = sweep;
     let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
     fchmod(dir, mode)
 }
@@ -2859,9 +2967,16 @@ fn make_dir_accessible<P: rustix::path::Arg>(
     name: P,
     stat: &rustix::fs::Stat,
     expected_volume: Option<&Volume>,
+    sweep: Option<&Sweep<'_>>,
 ) -> Result<(), RemoveError> {
     use rustix::fs::Mode;
 
+    #[cfg(test)]
+    if let Some(sweep) = sweep {
+        sweep.chmod_calls.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(test))]
+    let _ = sweep;
     let mode = Mode::from_raw_mode(stat.st_mode) | Mode::RWXU;
 
     #[cfg(target_os = "linux")]
@@ -3014,9 +3129,12 @@ fn unlock_owned_dir(
         ));
     }
     if !sweep.allow_read_only {
-        return Err(sweep.fail(RemoveError::ReadOnlyDir(path.to_path_buf())));
+        return Err(sweep.fail(RemoveError::ReadOnlyDir {
+            path: path.to_path_buf(),
+            target_id: None,
+        }));
     }
-    make_fd_writable(dir, stat).map_err(|error| {
+    make_fd_writable(dir, stat, sweep).map_err(|error| {
         sweep.fail(
             describe_permission_error(
                 &sweep.target,
@@ -3060,8 +3178,27 @@ fn remove_contents(
     // Names first, then removal: unlinking while a directory stream is open
     // on the same directory may skip entries.
     let mut entries = Vec::new();
-    for entry in Dir::read_from(dir)? {
-        let entry = entry?;
+    let listing = Dir::read_from(dir).map_err(|error| {
+        describe_permission_error(
+            &sweep.target,
+            path,
+            None,
+            Some(stat),
+            false,
+            error,
+        )
+    })?;
+    for entry in listing {
+        let entry = entry.map_err(|error| {
+            describe_permission_error(
+                &sweep.target,
+                path,
+                None,
+                Some(stat),
+                false,
+                error,
+            )
+        })?;
         let name = entry.file_name();
         if name != c"." && name != c".." {
             entries.push((name.to_owned(), entry.file_type()));
@@ -3173,6 +3310,23 @@ fn remove_child_directory(
         Err(Errno::ACCESS) => {
             let failing = child_path();
             let stat = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).ok();
+            // On filesystems reporting `DT_UNKNOWN`, `openat(..., O_RDONLY |
+            // O_DIRECTORY)` on a `0000` regular file can return `EACCES`
+            // before checking `O_DIRECTORY`. Unlink non-directories directly.
+            if let Some(stat) = stat
+                && rustix::fs::FileType::from_raw_mode(stat.st_mode)
+                    != rustix::fs::FileType::Directory
+            {
+                unlink_child(
+                    dir,
+                    name,
+                    AtFlags::empty(),
+                    &sweep.target,
+                    || failing,
+                )?;
+                (sweep.removed)(1);
+                return Ok(());
+            }
             if let Some(stat) = stat
                 && !sweep.euid.is_root()
                 && is_owned_restricted_dir(&stat, sweep.euid)
@@ -3180,9 +3334,18 @@ fn remove_child_directory(
                 && stat.st_dev == sweep.top.device.st_dev
             {
                 if !sweep.allow_read_only {
-                    return Err(RemoveError::ReadOnlyDir(failing));
+                    return Err(RemoveError::ReadOnlyDir {
+                        path: failing,
+                        target_id: None,
+                    });
                 }
-                make_dir_accessible(dir, name, &stat, Some(&sweep.top))?;
+                make_dir_accessible(
+                    dir,
+                    name,
+                    &stat,
+                    Some(&sweep.top),
+                    Some(sweep),
+                )?;
                 match open_dir(dir, name) {
                     Ok(child) => child,
                     Err(Errno::NOENT) => return Ok(()),
@@ -6514,6 +6677,411 @@ mod tests {
                 b"stay"
             );
             restore_writable_tree(&ext_ro);
+        }
+
+        /// `is_read_only_stop` and `read_only_stop_path` round-trip every
+        /// relative directory path (including names starting with `(`) and
+        /// recognize the `OwnerCleanup` `Removal failed:` wrapper too.
+        #[test]
+        fn read_only_stop_path_round_trips_any_name_and_cleanup_prefix(
+            first in "[()a-zA-Z0-9._@-]{1,16}",
+            rest in proptest::collection::vec("[()a-zA-Z0-9._@-]{1,12}", 0..4),
+        ) {
+            proptest::prop_assume!(first != "." && first != "..");
+            proptest::prop_assume!(rest.iter().all(|p| p != "." && p != ".."));
+            let target = Path::new("/scratch/worktree");
+            let mut rel = PathBuf::from(&first);
+            for part in &rest {
+                rel.push(part);
+            }
+            let ro_path = target.join(&rel);
+            let rel_str = rel.to_string_lossy().into_owned();
+            let raw = read_only_stopped_message(target, &ro_path);
+            let wrapped = crate::cleanup::Issue::new(
+                crate::cleanup::Problem::RemovalFailed,
+                raw.clone(),
+            )
+            .description();
+
+            proptest::prop_assert!(is_read_only_stop(&raw), "{}", raw);
+            proptest::prop_assert_eq!(
+                read_only_stop_path(&raw),
+                Some(rel_str.as_str()),
+                "{}",
+                raw
+            );
+            proptest::prop_assert!(is_read_only_stop(&wrapped), "{}", wrapped);
+            proptest::prop_assert_eq!(
+                read_only_stop_path(&wrapped),
+                Some(rel_str.as_str()),
+                "{}",
+                wrapped
+            );
+
+            let self_raw = read_only_stopped_message(target, target);
+            let self_wrapped = crate::cleanup::Issue::new(
+                crate::cleanup::Problem::RemovalFailed,
+                self_raw.clone(),
+            )
+            .description();
+            proptest::prop_assert!(is_read_only_stop(&self_raw));
+            proptest::prop_assert_eq!(read_only_stop_path(&self_raw), None);
+            proptest::prop_assert!(is_read_only_stop(&self_wrapped));
+            proptest::prop_assert_eq!(read_only_stop_path(&self_wrapped), None);
+        }
+    }
+
+    /// Pinned regressions for `read_only_stop_path`: directory names starting
+    /// with `(` (such as Next.js route groups) and `OwnerCleanup` wrappers.
+    #[test]
+    fn read_only_stop_path_handles_parenthesized_dirs_and_cleanup_wrapper() {
+        let target = Path::new("/scratch/app");
+        let paren = read_only_stopped_message(
+            target,
+            &target.join("(marketing)/go/mod"),
+        );
+        assert!(is_read_only_stop(&paren), "{paren}");
+        assert_eq!(read_only_stop_path(&paren), Some("(marketing)/go/mod"));
+
+        let wrapped = crate::cleanup::Issue::new(
+            crate::cleanup::Problem::RemovalFailed,
+            paren,
+        )
+        .description();
+        assert!(is_read_only_stop(&wrapped), "{wrapped}");
+        assert_eq!(read_only_stop_path(&wrapped), Some("(marketing)/go/mod"));
+    }
+
+    /// A `0000` regular file inside a writable directory must be unlinked
+    /// even when the directory entry reports `FileType::Unknown`.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_regular_file_with_unknown_dirent_type_is_unlinked() {
+        use rustix::fs::FileType;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = removable_tempdir();
+        let target = temp.path().join("target");
+        fs::create_dir(&target).expect("target");
+        let secret = target.join("secret.bin");
+        fs::write(&secret, b"data").expect("write");
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let dir = open_root(&target).expect("open");
+        let sweep = Sweep::new(
+            Volume::of(&dir).expect("vol"),
+            8,
+            false,
+            target.clone(),
+            &|_| {},
+        );
+        let entries = vec![(c"secret.bin".to_owned(), FileType::Unknown)];
+        let result = sweep
+            .run(&SweepPool::new(1), || {
+                remove_listed_children(&dir, &sweep, &target, entries, false)
+            })
+            .map_err(|error| error.into_io(&target));
+        let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o644));
+        result.expect("0000 regular file should unlink cleanly");
+        assert!(!secret.exists());
+    }
+
+    /// DST interleaving: in `OwnerCleanup` (Delete these files myself), if
+    /// the target directory is replaced while the worker is paused on
+    /// `ReadOnlyDir`, answering `Remove` must re-run `approved.preflight` and
+    /// refuse the replacement instead of deleting it.
+    #[cfg(unix)]
+    #[test]
+    fn owner_cleanup_rechecks_preflight_after_read_only_pause() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = removable_tempdir();
+        let root = temp.path();
+        let target = root.join("cache_dir");
+        let ro = target.join("ro");
+        fs::create_dir_all(&ro).expect("mkdir");
+        fs::write(ro.join("blob"), b"old").expect("blob");
+        fs::set_permissions(&ro, fs::Permissions::from_mode(0o555))
+            .expect("chmod");
+
+        let targets = vec![Target {
+            path: target.clone(),
+            bytes: 100,
+            is_dir: true,
+            hidden: false,
+        }];
+        let prepared =
+            crate::cleanup::prepare(&targets, root).expect("prepare");
+        let approved = prepared
+            .approve(
+                &[crate::cleanup::Decision::DeleteFiles],
+                crate::cleanup::Action::Permanent,
+            )
+            .expect("approve");
+        let ceilings = crate::removal_limit::Ceilings::default();
+
+        let handle =
+            spawn_cleanup_with_policy(approved, ceilings, ReadOnlyPolicy::Ask);
+        let swapped_aside = root.join("original_aside");
+        let mut saw_prompt = false;
+        let mut events = Vec::new();
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle.poll() {
+                if matches!(event, RemovalEvent::ReadOnlyDir { .. }) {
+                    saw_prompt = true;
+                    // Swap the target while paused before answering Remove.
+                    fs::rename(&target, &swapped_aside).expect("swap aside");
+                    fs::create_dir(&target).expect("replacement dir");
+                    fs::write(target.join("fresh.txt"), b"keep me")
+                        .expect("fresh");
+                    handle.respond_read_only(ReadOnlyDecision::Remove);
+                }
+                let done = matches!(event, RemovalEvent::Done { .. });
+                events.push(event);
+                if done {
+                    break;
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        restore_writable_tree(&swapped_aside);
+        assert!(saw_prompt, "paused on read-only directory");
+        assert!(
+            target.join("fresh.txt").exists(),
+            "replacement created during pause must not be deleted: {events:?}"
+        );
+        assert!(
+            matches!(
+                events.last(),
+                Some(RemovalEvent::Done {
+                    removed: 0,
+                    failed: 1,
+                    ..
+                })
+            ),
+            "replacement refused: {events:?}"
+        );
+    }
+
+    /// DST interleaving across multi-target batches:
+    /// 1. Approving `Remove` on target 1 carries through target 2 without
+    ///    re-prompting.
+    /// 2. Answering `Stop` on target 2 leaves target 1 removed, target 2
+    ///    intact, and target 3 untouched (not reached).
+    #[cfg(unix)]
+    #[test]
+    fn read_only_prompt_state_machine_interleavings() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let make_ro_target = |root: &Path, name: &str| {
+            let dir = root.join(name);
+            let ro = dir.join("ro");
+            fs::create_dir_all(&ro).expect("mkdir");
+            fs::write(ro.join("f"), b"x").expect("write");
+            fs::set_permissions(&ro, fs::Permissions::from_mode(0o555))
+                .expect("chmod");
+            Target {
+                path: dir,
+                bytes: 10,
+                is_dir: true,
+                hidden: false,
+            }
+        };
+
+        // Case A: Two read-only targets; one Remove decision covers both.
+        let temp_a = removable_tempdir();
+        let t1 = make_ro_target(temp_a.path(), "t1");
+        let t2 = make_ro_target(temp_a.path(), "t2");
+        let planned_a = plan(&[t1.clone(), t2.clone()], temp_a.path());
+        let handle_a = spawn_with_policy(
+            planned_a,
+            RemovalMode::Permanent,
+            ReadOnlyPolicy::Ask,
+        );
+        let mut prompts_a = 0;
+        let mut done_a = None;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle_a.poll() {
+                match event {
+                    RemovalEvent::ReadOnlyDir { .. } => {
+                        prompts_a += 1;
+                        // Duplicate responses must be harmless.
+                        handle_a.respond_read_only(ReadOnlyDecision::Remove);
+                        handle_a.respond_read_only(ReadOnlyDecision::Remove);
+                    }
+                    RemovalEvent::Done {
+                        removed, failed, ..
+                    } => {
+                        done_a = Some((removed, failed));
+                        break;
+                    }
+                    _ => {}
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        assert_eq!(prompts_a, 1, "one prompt per run after Remove");
+        assert_eq!(done_a, Some((2, 0)));
+        assert!(!t1.path.exists() && !t2.path.exists());
+
+        // Case B: [writable, read-only, writable] -> Stop on #2 leaves #1
+        // gone, #2 failed, and #3 untouched.
+        let temp_b = removable_tempdir();
+        let b1 = temp_b.path().join("b1");
+        fs::create_dir_all(&b1).expect("b1");
+        fs::write(b1.join("ok"), b"1").expect("ok");
+        let b2 = make_ro_target(temp_b.path(), "b2");
+        let b3 = temp_b.path().join("b3");
+        fs::create_dir_all(&b3).expect("b3");
+        fs::write(b3.join("stay"), b"3").expect("stay");
+        let planned_b = plan(
+            &[
+                Target {
+                    path: b1.clone(),
+                    bytes: 10,
+                    is_dir: true,
+                    hidden: false,
+                },
+                b2.clone(),
+                Target {
+                    path: b3.clone(),
+                    bytes: 10,
+                    is_dir: true,
+                    hidden: false,
+                },
+            ],
+            temp_b.path(),
+        );
+        let handle_b = spawn_with_policy(
+            planned_b,
+            RemovalMode::Permanent,
+            ReadOnlyPolicy::Ask,
+        );
+        let mut done_b = None;
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(event) = handle_b.poll() {
+                match event {
+                    RemovalEvent::ReadOnlyDir { .. } => {
+                        handle_b.respond_read_only(ReadOnlyDecision::Stop);
+                    }
+                    RemovalEvent::Done {
+                        removed, failed, ..
+                    } => {
+                        done_b = Some((removed, failed));
+                        break;
+                    }
+                    _ => {}
+                }
+            } else {
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        restore_writable_tree(&b2.path);
+        assert_eq!(done_b, Some((1, 1)));
+        assert!(!b1.exists(), "target 1 was removed");
+        assert!(b2.path.join("ro/f").exists(), "target 2 read-only stayed");
+        assert!(b3.join("stay").exists(), "target 3 was not reached");
+    }
+
+    /// Scaling audit: `fchmod` work scales strictly linearly (`== count`)
+    /// across `n`, `2n`, `4n` deep and wide `0555` directory trees, and is
+    /// zero on writable trees.
+    #[cfg(unix)]
+    #[test]
+    fn read_only_removal_work_scales_linearly_across_n_2n_4n() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let sweep_chmods = |target: &Path, root: &Path| -> usize {
+            let (parent, name) = open_parent(target, root).expect("parent");
+            let dir = open_dir(&parent, name).expect("target");
+            let vol = Volume::of(&dir).expect("vol");
+            let stat = vol.device;
+            let sweep =
+                Sweep::new(vol, 16, true, target.to_path_buf(), &|_| {});
+            sweep
+                .run(&SweepPool::new(4), || {
+                    remove_contents(&dir, &stat, &sweep, target, false)
+                })
+                .map_err(|error| error.into_io(target))
+                .expect("remove contents");
+            let calls = sweep.chmod_calls.load(Ordering::Relaxed);
+            drop(dir);
+            fs::remove_dir(target).expect("remove empty target");
+            calls
+        };
+
+        // Happy path: writable tree performs zero chmod calls.
+        let writable_tmp = removable_tempdir();
+        let writable = writable_tmp.path().join("w");
+        fs::create_dir(&writable).expect("w");
+        for i in 0..32 {
+            let d = writable.join(format!("d{i}"));
+            fs::create_dir(&d).expect("d");
+            fs::write(d.join("f"), b"x").expect("f");
+        }
+        assert_eq!(
+            sweep_chmods(&writable, writable_tmp.path()),
+            0,
+            "no chmod on writable"
+        );
+
+        // Wide fanout and deep chain at n, 2n, 4n.
+        for n in [16_usize, 32, 64] {
+            // Wide fanout of n read-only dirs.
+            let wide_tmp = removable_tempdir();
+            let wide = wide_tmp.path().join("wide");
+            fs::create_dir(&wide).expect("wide");
+            for i in 0..n {
+                let d = wide.join(format!("d{i}"));
+                fs::create_dir(&d).expect("d");
+                fs::write(d.join("f"), b"x").expect("f");
+                fs::set_permissions(&d, fs::Permissions::from_mode(0o555))
+                    .expect("chmod");
+            }
+            assert_eq!(
+                sweep_chmods(&wide, wide_tmp.path()),
+                n,
+                "wide fanout n={n}: expected 1 fchmod per read-only dir"
+            );
+
+            // Deep chain of n nested read-only dirs.
+            let deep_tmp = removable_tempdir();
+            let deep = deep_tmp.path().join("deep");
+            let mut chain = vec![deep.clone()];
+            fs::create_dir(&deep).expect("deep");
+            for i in 0..n {
+                let next = chain.last().expect("last").join(format!("l{i}"));
+                fs::create_dir(&next).expect("next");
+                chain.push(next);
+            }
+            fs::write(chain.last().expect("leaf").join("f"), b"x").expect("f");
+            for dir in chain.iter().skip(1).rev() {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o555))
+                    .expect("chmod");
+            }
+            assert_eq!(
+                sweep_chmods(&deep, deep_tmp.path()),
+                n,
+                "deep chain n={n}: expected 1 fchmod per read-only dir"
+            );
         }
     }
 }
