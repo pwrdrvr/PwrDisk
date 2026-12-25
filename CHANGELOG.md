@@ -7,6 +7,13 @@ an update. Keep new entries under Unreleased until the version is cut.
 
 ## Unreleased
 
+## v0.34.0
+
+- Permanent removal on macOS and Linux - When removal reaches a read-only
+  folder you own inside a marked selection, PwrDisk pauses and shows the
+  full path and what has already been removed. Choose Stop or explicitly
+  allow removal of the read-only folders.
+
 ## v0.33.0
 
 - Review and removal - Keep Trash and Permanent available for folders that
