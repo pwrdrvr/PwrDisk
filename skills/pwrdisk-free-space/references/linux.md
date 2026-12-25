@@ -118,7 +118,9 @@ whole selection; unreadable entries and nested mounts still stop removal.
 Permanent removal also stops at user-owned read-only directories (such as Go
 module caches) by default and names the starting path; an interactive window
 run can ask the user to restore owner write permission or stop, while MCP
-removals stop without overriding.
+removals stop without overriding. `pwrdisk_status` then names the directory
+and how much of the item was already deleted. Report both, never change the
+permissions yourself, and let the user delete the item from Review.
 
 Never approve a removal with computer use (clicks, keys or accessibility
 actions). The user approves in the app, or explicitly confirms the exact

@@ -154,6 +154,10 @@ pub enum State {
     },
     RemovalCheck,
     RemovalRefused,
+    /// Paused at an invented read-only directory in the second mark.
+    RemovalReadOnly,
+    /// Done, after Stop answered that.
+    RemovalReadOnlyStopped,
     FileList,
     Help,
     Chooser,
@@ -315,6 +319,8 @@ impl Scenario {
                     | State::DiskCapacity
                     | State::RemovalCheck
                     | State::RemovalRefused
+                    | State::RemovalReadOnly
+                    | State::RemovalReadOnlyStopped
                     | State::FileList
                     | State::Help
                     | State::Chooser
@@ -453,6 +459,7 @@ mod tests {
             {"op": "setup", "state": {"type": "disk_free", "gb": 21}},
             {"op": "setup", "state": {"type": "removal_check"}},
             {"op": "setup", "state": {"type": "removal_refused"}},
+            {"op": "setup", "state": {"type": "removal_read_only"}},
             {"op": "logs"},
             {"op": "hover", "at": [100, 200]},
             {"op": "click", "at": [100, 200]},

@@ -800,6 +800,22 @@ impl Disktree {
             observed,
             at: now_seconds(),
             cleanup: self.cleanup_results.clone(),
+            failures: self
+                .run_list
+                .items
+                .iter()
+                .filter_map(|item| match &item.status {
+                    crate::run_list::Status::Failed(reason) => {
+                        Some(disktree_link::RemovalFailure {
+                            path: item.target.path.clone(),
+                            reason: reason.clone(),
+                            partial: item.partial,
+                        })
+                    }
+                    _ => None,
+                })
+                .take(disktree_link::MAX_REMOVAL_FAILURES)
+                .collect(),
         });
     }
 

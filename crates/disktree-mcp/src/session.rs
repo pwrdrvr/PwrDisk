@@ -2886,6 +2886,10 @@ impl Session {
                 crate::report::observed(removal.observed),
                 age(now, removal.at),
             );
+            // Cleanup steps already say why above.
+            if removal.mode != "owner_cleanup" {
+                out.push_str(&crate::report::failures(&removal));
+            }
         }
         if let Some(ledger) = self
             .window
@@ -5012,6 +5016,7 @@ mod tests {
                     observed: Some(-28_311_552),
                     at: scanned_at + 120,
                     cleanup: vec![],
+                    failures: vec![],
                 }),
                 removals: Some(disktree_link::RemovalLedger {
                     cohorts: vec![disktree_link::RemovalCohort {

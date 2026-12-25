@@ -27,6 +27,44 @@ pub fn observed(delta: Option<i64>) -> String {
     )
 }
 
+/// Why items of the last removal failed, one line each. A read-only stop is
+/// the person's to answer, in the window, so it says that and never invites
+/// a `chmod`.
+pub fn failures(removal: &disktree_link::Removal) -> String {
+    let mut out = String::new();
+    for failure in &removal.failures {
+        let _ = write!(
+            out,
+            "Failed: {} \u{00b7} {}",
+            failure.path.display(),
+            failure.reason
+        );
+        if failure.partial > 0 {
+            let _ = write!(
+                out,
+                " \u{00b7} {} files and folders in it were already deleted",
+                human_count(failure.partial)
+            );
+        }
+        out.push('\n');
+    }
+    let more = removal.failed.saturating_sub(removal.failures.len());
+    if more > 0 && !removal.failures.is_empty() {
+        let _ = writeln!(out, "{more} more failed.");
+    }
+    if removal.failures.iter().any(|failure| {
+        disktree_core::removal::is_read_only_stop(&failure.reason)
+    }) {
+        out.push_str(
+            "Read-only directories were left as they are. Do not change \
+             their permissions or delete them another way. The user can \
+             delete the item from PwrDisk's Review, which asks them before \
+             it removes read-only directories.\n",
+        );
+    }
+    out
+}
+
 /// `~/x` for a path under the home directory, else the path as it is.
 pub fn display(path: &Path, home: Option<&Path>) -> String {
     match home {
@@ -246,6 +284,38 @@ mod tests {
     use super::*;
     use disktree_core::tree::{Draft, Metric, NodeKind, Tree, aggregate};
     use std::path::PathBuf;
+
+    #[test]
+    fn a_read_only_stop_is_explained_and_left_to_the_user() {
+        let failure = |reason: &str, partial| disktree_link::RemovalFailure {
+            path: "/work/tree".into(),
+            reason: reason.into(),
+            partial,
+        };
+        let removal = |failures: Vec<_>, failed| disktree_link::Removal {
+            mode: "permanent".into(),
+            removed: 0,
+            failed,
+            bytes: 0,
+            freed: None,
+            observed: None,
+            at: 0,
+            cleanup: vec![],
+            failures,
+        };
+        let reason = "stopped at read-only directory go/tools@v0.38.0";
+        let text = failures(&removal(vec![failure(reason, 1_204)], 3));
+        assert!(text.contains("/work/tree"), "{text}");
+        assert!(text.contains("go/tools@v0.38.0"), "{text}");
+        assert!(text.contains("already deleted"), "{text}");
+        assert!(text.contains("2 more failed"), "{text}");
+        assert!(text.contains("Do not change their permissions"), "{text}");
+
+        let other = failures(&removal(vec![failure("Already gone", 0)], 1));
+        assert!(!other.contains("permissions"), "{other}");
+        assert!(!other.contains("already deleted"), "{other}");
+        assert_eq!(failures(&removal(vec![], 0)), "");
+    }
 
     #[test]
     fn paths_under_home_are_shortened() {

@@ -1617,6 +1617,16 @@ impl<'s> Progress<'s> {
             let _ = self.sender.send(RemovalEvent::Progress { entries });
         }
     }
+
+    /// Send the total however recent the last report was: a target that
+    /// pauses or fails part way must say how much of it already went, and
+    /// no later batch will. The walk has ended, so nothing newer is lost.
+    fn settle(&self) {
+        let entries = self.removed.load(Ordering::Relaxed);
+        if entries > 0 {
+            let _ = self.sender.send(RemovalEvent::Progress { entries });
+        }
+    }
 }
 
 /// A removal running on its own thread.
@@ -2058,6 +2068,7 @@ fn run(
                     if read_only_policy == ReadOnlyPolicy::Ask
                         && !cancel.load(Ordering::Relaxed)
                     {
+                        progress.settle();
                         let _ = sender.send(RemovalEvent::ReadOnlyDir {
                             target: target.path.clone(),
                             path: ro_path.clone(),
@@ -2154,6 +2165,7 @@ fn run(
             bytes += target.bytes;
         } else {
             failed += 1;
+            progress.settle();
         }
         let _ = sender.send(RemovalEvent::Item {
             path: target.path.clone(),
@@ -2181,17 +2193,35 @@ fn run(
     });
 }
 
+/// How every [`read_only_stopped_message`] starts.
+const READ_ONLY_STOP: &str = "stopped at read-only directory";
+
+/// Whether a failure is a removal that stopped at an owned read-only
+/// directory, which the person can answer for in a new removal, rather than
+/// one PwrDisk cannot get past.
+pub fn is_read_only_stop(reason: &str) -> bool {
+    reason.starts_with(READ_ONLY_STOP)
+}
+
+/// The directory a read-only stop names, under the item it was found in.
+/// `None` when it is the item itself, or for any other failure.
+pub fn read_only_stop_path(reason: &str) -> Option<&str> {
+    reason
+        .strip_prefix(READ_ONLY_STOP)?
+        .strip_prefix(' ')
+        .filter(|rest| !rest.starts_with('('))
+}
+
 /// Explain where permanent removal stopped on a user-owned read-only directory.
 fn read_only_stopped_message(target: &Path, ro_path: &Path) -> String {
     if ro_path == target {
-        return "stopped at read-only directory (owner write permission is off)"
-            .into();
+        return format!("{READ_ONLY_STOP} (owner write permission is off)");
     }
     match ro_path.strip_prefix(target) {
         Ok(rel) if !rel.as_os_str().is_empty() => {
-            format!("stopped at read-only directory {}", rel.display())
+            format!("{READ_ONLY_STOP} {}", rel.display())
         }
-        _ => format!("stopped at read-only directory {}", ro_path.display()),
+        _ => format!("{READ_ONLY_STOP} {}", ro_path.display()),
     }
 }
 
@@ -3069,7 +3099,7 @@ fn remove_listed_children(
             matches!(kind, FileType::Directory | FileType::Unknown)
         });
     let mut unreported = 0;
-    for (name, _) in files {
+    let unlinked = files.into_iter().try_for_each(|(name, _)| {
         if sweep.stopped() {
             return Err(Sweep::stop());
         }
@@ -3081,10 +3111,13 @@ fn remove_listed_children(
         if unreported == SWEEP_REPORT_EVERY {
             (sweep.removed)(std::mem::take(&mut unreported));
         }
-    }
+        Ok(())
+    });
+    // Before the error too: what went is counted even when the walk stops.
     if unreported > 0 {
         (sweep.removed)(unreported);
     }
+    unlinked?;
     let each = |(name, _): (std::ffi::CString, FileType)| {
         if sweep.stopped() {
             return Err(Sweep::stop());
@@ -6298,6 +6331,75 @@ mod tests {
         /// 2. `ReadOnlyPolicy::Remove` deletes the entire target tree while
         ///    leaving the symlinked external read-only directory and its mode
         ///    untouched.
+        /// The count sent before the question is what is gone from disk,
+        /// by an independent count of the tree, not the last timed report.
+        #[test]
+        fn a_pause_reports_everything_already_removed(
+            files in proptest::collection::vec(1_usize..300, 2..5),
+        ) {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            fn entries(path: &Path) -> u64 {
+                fs::read_dir(path).expect("list").flatten().fold(1, |n, e| {
+                    let dir = e.file_type().expect("type").is_dir();
+                    n + if dir { entries(&e.path()) } else { 1 }
+                })
+            }
+            if rustix::process::geteuid().is_root() {
+                return Ok(());
+            }
+            let temp = removable_tempdir();
+            let doomed = temp.path().join("doomed");
+            // One inside the next, so each level's files go in turn before
+            // the walk meets the locked directory at the bottom.
+            let mut level = doomed.clone();
+            for (depth, count) in files.iter().enumerate() {
+                fs::create_dir_all(&level).expect("mkdir");
+                for file in 0..*count {
+                    fs::write(level.join(file.to_string()), b"")
+                        .expect("write");
+                }
+                level.push(format!("d{depth}"));
+            }
+            let locked = level;
+            fs::create_dir_all(&locked).expect("mkdir");
+            fs::write(locked.join("f"), b"x").expect("write");
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o555))
+                .expect("chmod");
+            let before = entries(&doomed);
+            let target = Target {
+                path: doomed.clone(),
+                bytes: 1,
+                is_dir: true,
+                hidden: false,
+            };
+            let handle = spawn_with_policy(
+                plan(&[target], temp.path()),
+                RemovalMode::Permanent,
+                ReadOnlyPolicy::Ask,
+            );
+            let mut told = 0;
+            let mut gone = None;
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                match handle.poll() {
+                    Some(RemovalEvent::Progress { entries }) => {
+                        told = entries;
+                    }
+                    Some(RemovalEvent::ReadOnlyDir { .. }) => {
+                        gone = Some(before - entries(&doomed));
+                        break;
+                    }
+                    Some(_) => {}
+                    None => thread::sleep(std::time::Duration::from_millis(1)),
+                }
+            }
+            handle.cancel();
+            restore_writable_tree(&doomed);
+            proptest::prop_assert_eq!(Some(told), gone);
+        }
+
         #[test]
         fn read_only_policy_respects_boundaries_on_generated_trees(
             modes in proptest::collection::vec(

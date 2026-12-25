@@ -9149,6 +9149,7 @@ fn the_removal_list_follows_the_item_in_hand_like_the_live_log(
                     ),
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -10815,6 +10816,7 @@ fn the_follow_pill_hides_the_row_under_it(cx: &mut TestAppContext) {
                     reclaim: None,
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -14396,6 +14398,7 @@ fn taking_a_bar_stops_a_list_from_following(cx: &mut TestAppContext) {
                     reclaim: None,
                     private: None,
                     entries: None,
+                    partial: 0,
                     status: Status::Waiting,
                 })
                 .collect(),
@@ -19320,6 +19323,251 @@ fn agent_permanent_removal_stops_at_read_only_directory_without_prompt(
         ),
         "failure explains read-only stop: {status:?}"
     );
+    // The agent hears why, not only that one failed.
+    let Response::State(state) = ask(cx, Request::State) else {
+        panic!("state");
+    };
+    let failures = state.removal.expect("the last removal").failures;
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].path, worktree);
+    assert!(disktree_core::removal::is_read_only_stop(
+        &failures[0].reason
+    ));
     assert!(mod_root.exists());
     restore_writable_test_tree(&worktree);
+}
+
+/// Mark the root's children `names` and start a permanent removal of them
+/// through Review and its confirmation, as a person does.
+#[cfg(unix)]
+fn start_permanent(view: &Entity<Disktree>, cx: &mut Window, names: &[&str]) {
+    update(view, cx, |app, cx| {
+        app.screen = Screen::Explore;
+        app.removal_mode = RemovalMode::Permanent;
+        for name in names {
+            let index = app
+                .tree()
+                .and_then(|tree| {
+                    tree.children().iter().position(|c| c.name() == *name)
+                })
+                .unwrap_or_else(|| panic!("{name} is scanned"));
+            app.select(Some(vec![index]), cx);
+            app.toggle_mark(&[index], cx);
+        }
+    });
+    press(cx, "c");
+    press(cx, "enter");
+    press(cx, "enter");
+    assert_eq!(read(view, cx, |app| app.screen), Screen::Running);
+}
+
+/// Poll the run until `ready`, then draw what it left on screen.
+#[cfg(unix)]
+fn poll_run_until(
+    view: &Entity<Disktree>,
+    cx: &mut Window,
+    ready: impl Fn(&Disktree) -> bool,
+) {
+    let epoch = read(view, cx, |app| app.run_epoch);
+    for _ in 0..2_000 {
+        let reached = update(view, cx, |app, cx| {
+            app.poll_removal_once(epoch, cx);
+            ready(app)
+        });
+        if reached {
+            draw(cx);
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("the removal never got there");
+}
+
+/// Three items to delete, the second one part writable and part read-only,
+/// in the order the worker takes them.
+#[cfg(unix)]
+fn read_only_run(root: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    for name in ["aa", "bb", "cc"] {
+        std::fs::create_dir_all(root.join(name)).expect("mkdir");
+        std::fs::write(root.join(name).join("f"), b"x").expect("write");
+    }
+    std::fs::write(root.join("bb/g"), b"x").expect("write");
+    let locked = root.join("bb/.eval/go/pkg/mod/tools@v0.38.0");
+    std::fs::create_dir_all(&locked).expect("mkdir");
+    std::fs::write(locked.join("go.mod"), b"module tools").expect("write");
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
+        .expect("chmod");
+    locked
+}
+
+/// The prompt opened without saying that files were already gone, that Stop
+/// ends the run for the items after it, or that Remove covers them too; and
+/// Done called the half-deleted item only "failed".
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_says_what_went_and_what_each_answer_does(
+    cx: &mut TestAppContext,
+) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    let temp = removable_tempdir();
+    let root = temp.path().to_path_buf();
+    let locked = read_only_run(&root);
+    let (view, cx) = view_over(&root, cx);
+    start_permanent(&view, cx, &["aa", "bb", "cc"]);
+    poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+
+    let copy = read(&view, cx, |app| {
+        let prompt = app.read_only_prompt.as_ref().expect("prompt");
+        assert_eq!(prompt.path, locked);
+        crate::views::read_only_copy(app, prompt)
+    });
+    assert_eq!(&copy.path[copy.known..], ".eval/go/pkg/mod/tools@v0.38.0");
+    let gone = copy.gone.expect("something already went");
+    assert!(gone.contains("1 of 3 items"), "{gone}");
+    assert!(
+        gone.contains("2 files and folders from this item"),
+        "{gone}"
+    );
+    assert!(copy.stop.contains("The item after it"), "{}", copy.stop);
+    assert!(copy.remove.contains("the one after it"), "{}", copy.remove);
+    assert!(cx.debug_bounds("read-only-gone").is_some());
+
+    press(cx, "escape");
+    poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+    let (partial, totals) = read(&view, cx, |app| {
+        (app.run_list.items[1].partial, app.run_list.totals())
+    });
+    assert_eq!(partial, 2, "f and g went before the pause");
+    assert_eq!((totals.removed, totals.failed), (1, 1));
+    assert!(locked.join("go.mod").exists());
+    assert!(root.join("cc/f").exists(), "Stop ends the whole run");
+    restore_writable_test_tree(&root);
+}
+
+/// Tab reaches Stop before Remove on every system, whatever the order they
+/// are drawn in, and only an answer Tab moved to can remove anything.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_tabs_to_stop_before_remove(cx: &mut TestAppContext) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    for (keys, removed) in [
+        ("tab enter", false),
+        ("tab escape", false),
+        ("tab tab enter", true),
+    ] {
+        let temp = removable_tempdir();
+        let root = temp.path().to_path_buf();
+        let locked = read_only_run(&root);
+        let (view, cx) = view_over(&root, cx);
+        start_permanent(&view, cx, &["bb"]);
+        poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+        press(cx, keys);
+        assert!(read(&view, cx, |app| app.read_only_prompt.is_none()));
+        poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+        assert_eq!(!locked.exists(), removed, "{keys}");
+        restore_writable_test_tree(&root);
+    }
+}
+
+/// A question that opens by itself takes over from Help, which shares its
+/// focus, and one Stop already answered never opens.
+#[cfg(unix)]
+#[gpui_kit::test]
+fn read_only_prompt_replaces_help_and_respects_an_earlier_stop(
+    cx: &mut TestAppContext,
+) {
+    if rustix::process::geteuid().is_root() {
+        return;
+    }
+    cx.update(init);
+    for stop_first in [false, true] {
+        let temp = removable_tempdir();
+        let root = temp.path().to_path_buf();
+        read_only_run(&root);
+        let (view, cx) = view_over(&root, cx);
+        start_permanent(&view, cx, &["bb"]);
+        // The worker reaches the directory before the window next polls.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        if stop_first {
+            update(&view, cx, Disktree::stop_removal);
+            poll_run_until(&view, cx, |app| {
+                assert!(app.read_only_prompt.is_none(), "Stop answered it");
+                app.screen == Screen::Done
+            });
+        } else {
+            update(&view, cx, Disktree::open_help);
+            draw(cx);
+            poll_run_until(&view, cx, |app| app.read_only_prompt.is_some());
+            assert!(!read(&view, cx, |app| app.show_help));
+            press(cx, "enter");
+            poll_run_until(&view, cx, |app| app.screen == Screen::Done);
+        }
+        restore_writable_test_tree(&root);
+    }
+}
+
+/// However deep the path, small the window or large the zoom, both answers
+/// stay on screen and the keyboard can read the rest.
+#[gpui_kit::test]
+fn read_only_prompt_keeps_its_answers_in_view(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    let target = temp.path().join("worktree");
+    let mut path = target.join(".eval/runs");
+    for index in 0..60 {
+        path.push(format!("2026-12-24-run-{index}"));
+    }
+    path.push("go/pkg/mod/golang.org/x/tools@v0.38.0");
+    update(&view, cx, |app, cx| {
+        app.screen = Screen::Running;
+        app.run_checked = true;
+        app.read_only_prompt =
+            Some(crate::state::ReadOnlyPrompt { target, path });
+        app.focus_request = Some(crate::state::FocusTarget::Dialog);
+        cx.notify();
+    });
+    for (width, height, rem) in [
+        (1200., 800., 16.),
+        (900., 600., 16.),
+        (900., 600., 28.),
+        (520., 420., 16.),
+    ] {
+        cx.simulate_resize(gpui_kit::size(px(width), px(height)));
+        cx.update(|window, _| window.set_rem_size(px(rem)));
+        update(&view, cx, |app, cx| {
+            app.rem = rem;
+            app.confirm_scroll.set_offset(Point::default());
+            cx.notify();
+        });
+        draw(cx);
+        draw(cx);
+        let at = format!("{width}x{height} at {rem}");
+        let text = cx.debug_bounds("read-only-text").expect("text");
+        for name in ["read-only-stop", "read-only-remove"] {
+            let button = cx.debug_bounds(name).expect("button");
+            assert!(button.origin.x >= px(0.), "{at}: {name} {button:?}");
+            assert!(button.right() <= px(width), "{at}: {name} {button:?}");
+            assert!(button.bottom() <= px(height), "{at}: {name} {button:?}");
+            assert!(button.origin.y >= text.bottom(), "{at}: {name}");
+        }
+        let long = cx.debug_bounds("read-only-path").expect("path");
+        assert!(long.right() <= text.right(), "{at}: the path wraps");
+        press(cx, "end");
+        let (offset, max) = read(&view, cx, |app| {
+            (
+                app.confirm_scroll.offset().y,
+                app.confirm_scroll.max_offset().y,
+            )
+        });
+        assert_eq!(offset, -max, "{at}: End shows the last line");
+        assert!(read(&view, cx, |app| app.read_only_prompt.is_some()));
+    }
 }

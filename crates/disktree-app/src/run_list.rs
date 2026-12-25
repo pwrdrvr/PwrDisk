@@ -38,6 +38,9 @@ pub struct Item {
     /// permanent removal reports against as it goes. `None` where the tree
     /// no longer has it.
     pub entries: Option<u64>,
+    /// Entries a permanent removal deleted from it before it failed. They
+    /// are gone although the item is still there.
+    pub partial: u64,
     pub status: Status,
 }
 
@@ -133,6 +136,17 @@ impl RunList {
         self.in_hand = self.in_hand.max(entries);
     }
 
+    /// Entries the worker has removed from the item in hand so far.
+    pub const fn in_hand(&self) -> u64 {
+        self.in_hand
+    }
+
+    /// Items after the one in hand, which a stop leaves alone.
+    pub fn after_current(&self) -> usize {
+        self.current()
+            .map_or(0, |index| self.items.len().saturating_sub(index + 1))
+    }
+
     /// How far along the run is, from 0 to 1, and whether that is counted
     /// in entries rather than items.
     ///
@@ -213,7 +227,10 @@ impl RunList {
         };
         self.items[index].status = match outcome {
             Ok(()) => Status::Removed,
-            Err(error) => Status::Failed(error.clone()),
+            Err(error) => {
+                self.items[index].partial = self.in_hand;
+                Status::Failed(error.clone())
+            }
         };
         self.in_hand = 0;
         self.next = index + 1;
@@ -475,6 +492,7 @@ mod tests {
             reclaim: None,
             private,
             entries: None,
+            partial: 0,
             status: Status::Waiting,
         }
     }

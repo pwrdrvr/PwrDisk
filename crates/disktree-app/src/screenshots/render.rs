@@ -642,7 +642,10 @@ fn setup(
                     // without scanning or changing any system directory.
                     app.root_path = Path::new("/").to_path_buf();
                 }
-                State::RemovalCheck | State::RemovalRefused => {
+                State::RemovalCheck
+                | State::RemovalRefused
+                | State::RemovalReadOnly
+                | State::RemovalReadOnlyStopped => {
                     ensure!(
                         root == Path::new("/Volumes/Fixtures/Demo"),
                         "removal pictures require the contrived Fixtures image"
@@ -660,6 +663,7 @@ fn setup(
                                 reclaim: None,
                                 private: Some(target.bytes),
                                 entries: None,
+                                partial: 0,
                                 status: crate::run_list::Status::Waiting,
                             })
                             .collect(),
@@ -667,6 +671,37 @@ fn setup(
                     app.run_free_before =
                         app.space.map(|space| space.available);
                     app.screen = crate::state::Screen::Running;
+                    if matches!(
+                        state,
+                        State::RemovalReadOnly | State::RemovalReadOnlyStopped
+                    ) {
+                        // Drawn from invented reports: no worker runs, and
+                        // the directory named here does not exist.
+                        const BELOW: &str = ".eval/runs/2026-12-20/\
+                            sandbox-7/home/go/pkg/mod/golang.org/x/\
+                            tools@v0.38.0";
+                        ensure!(plan.targets.len() > 1, "mark two paths");
+                        app.run_checked = true;
+                        let first = &plan.targets[0].path;
+                        let second = plan.targets[1].path.clone();
+                        app.run_list.settle(first, &Ok(()));
+                        app.run_list.note_progress(1_204);
+                        if matches!(state, State::RemovalReadOnlyStopped) {
+                            let reason = format!(
+                                "stopped at read-only directory {BELOW}"
+                            );
+                            app.run_list.settle(&second, &Err(reason));
+                            app.screen = crate::state::Screen::Done;
+                        } else {
+                            app.read_only_prompt =
+                                Some(crate::state::ReadOnlyPrompt {
+                                    path: second.join(BELOW),
+                                    target: second,
+                                });
+                            app.focus_request =
+                                Some(crate::state::FocusTarget::Dialog);
+                        }
+                    }
                     if matches!(state, State::RemovalRefused) {
                         // Render a refusal, never spawn a removal worker or
                         // approve a confirmation. Every fixture file stays.

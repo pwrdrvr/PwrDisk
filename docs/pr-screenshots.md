@@ -223,7 +223,9 @@ simulated clock, so set `disk_free` after any `wait` that long.
 preflight and a simulated whole-selection limit refusal. They require the
 owned Fixtures image and never start a removal worker or approve deletion.
 The refusal uses a 1% fixture limit and a contrived negative free-space
-change so the zero-removal explanation is visible.
+change so the zero-removal explanation is visible. `removal_read_only` and
+`removal_read_only_stopped` need two marks and the same image. They draw the
+read-only directory prompt, and Done after Stop, from invented reports.
 
 Capture names are unique simple filenames: letters, digits, `_` and `-`,
 then `.png`. A scenario needs 1..256 steps and at least one capture. Each

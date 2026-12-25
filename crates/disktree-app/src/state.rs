@@ -3837,8 +3837,10 @@ impl Disktree {
         let Some(run) = &self.run else {
             return;
         };
-        self.read_only_prompt = None;
         run.cancel();
+        if self.read_only_prompt.take().is_some() {
+            self.focus_request = Some(FocusTarget::Root);
+        }
         self.stop_requested = true;
         self.say(
             if self.removal_mode == RemovalMode::OwnerCleanup {
@@ -5029,7 +5031,15 @@ impl Disktree {
                 RemovalEvent::Progress { entries } => {
                     self.run_list.note_progress(entries);
                 }
+                // Stop was pressed as the worker reached it: that answers
+                // the question, and the worker already has the answer.
+                RemovalEvent::ReadOnlyDir { .. } if self.stop_requested => {}
                 RemovalEvent::ReadOnlyDir { target, path } => {
+                    // It opens by itself, over whatever is open. Those
+                    // share its focus handle, so they close first.
+                    self.show_help = false;
+                    self.app_menu_open = false;
+                    self.confirm_scroll.set_offset(gpui_kit::Point::default());
                     self.read_only_prompt =
                         Some(ReadOnlyPrompt { target, path });
                     self.focus_request = Some(FocusTarget::Dialog);
@@ -5301,6 +5311,7 @@ impl Disktree {
                             .min(target.bytes)
                     }),
                     entries: node.map(|node| node.files + u64::from(node.dirs)),
+                    partial: 0,
                     status: crate::run_list::Status::Waiting,
                 }
             })

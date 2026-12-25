@@ -50,6 +50,8 @@ enum Phase {
 enum Row<'a> {
     Waiting,
     Current,
+    /// In hand, but waiting for an answer about read-only directories.
+    Paused,
     /// Never reached: the run was stopped first.
     Skipped,
     Removed,
@@ -82,6 +84,7 @@ impl Row<'_> {
         }
         match (self, mode) {
             (Self::Waiting, _) => "waiting",
+            (Self::Paused, _) => "paused",
             (Self::Current, RemovalMode::Trash) => "moving\u{2026}",
             (Self::Current, RemovalMode::Permanent) => "removing\u{2026}",
             (Self::Current, RemovalMode::OwnerCleanup) => "cleaning\u{2026}",
@@ -97,6 +100,7 @@ impl Row<'_> {
         match self {
             Self::Waiting | Self::Skipped => theme.secondary,
             Self::Current => theme.accent,
+            Self::Paused => theme.warning,
             Self::Removed => theme.success,
             Self::Failed(_) => theme.danger,
         }
@@ -144,6 +148,8 @@ pub fn running(
         .child(screen_header(
             if phase == Phase::Checking {
                 "Checking selection"
+            } else if app.read_only_prompt.is_some() {
+                "Paused"
             } else {
                 "Removing"
             },
@@ -152,6 +158,8 @@ pub fn running(
                 totals.total,
                 if phase == Phase::Checking {
                     "nothing removed yet"
+                } else if app.read_only_prompt.is_some() {
+                    "waiting for your answer"
                 } else {
                     mode_phrase(app.removal_mode, false)
                 }
@@ -432,7 +440,11 @@ fn list_column(
                             Status::Removed => Row::Removed,
                             Status::Failed(reason) => Row::Failed(reason),
                             Status::Waiting if current == Some(index) => {
-                                Row::Current
+                                if app.read_only_prompt.is_some() {
+                                    Row::Paused
+                                } else {
+                                    Row::Current
+                                }
                             }
                             Status::Waiting if phase == Phase::Done => {
                                 Row::Skipped
@@ -442,8 +454,8 @@ fn list_column(
                         let folder =
                             folder_line(app, &item.target.path, budget);
                         Some(row(
-                            index, item, state, folder, compact, app, &theme,
-                            cx,
+                            index, item, state, folder, budget, compact, app,
+                            &theme, cx,
                         ))
                     })
                     .collect::<Vec<_>>()
@@ -638,6 +650,7 @@ fn row(
     item: &Item,
     state: Row<'_>,
     folder: String,
+    budget: usize,
     compact: bool,
     app: &Disktree,
     theme: &Theme,
@@ -652,11 +665,26 @@ fn row(
         .path_style()
         .file_name(&item.target.path)
         .map_or_else(|| full.clone(), |name| name.to_string_lossy().into());
-    let second = match state {
-        Row::Failed(reason) => {
-            div().text_color(theme.warning).child(reason.to_string())
-        }
-        _ => div().text_color(theme.secondary).child(folder),
+    let failure = match state {
+        Row::Failed(reason) => Some(failure_line(reason, item.partial)),
+        _ => None,
+    };
+    // A failure often ends in the path that explains it, so its middle is
+    // what goes when the row is too narrow.
+    let second = match &state {
+        Row::Failed(reason) => div()
+            .text_color(theme.warning)
+            .text_ellipsis_middle()
+            .child(short_failure(
+                reason,
+                item.partial,
+                app.path_style().separator(),
+                budget,
+            )),
+        _ => div()
+            .text_color(theme.secondary)
+            .text_ellipsis()
+            .child(folder),
     };
     let row = div()
         .id(ElementId::Name(SharedString::from(format!(
@@ -665,9 +693,12 @@ fn row(
         .debug_selector(move || format!("run-row-{index}"))
         .role(gpui_kit::Role::ListItem)
         .aria_label(format!(
-            "{full}; {}; {}{label}",
+            "{full}; {}; {}{label}{}",
             human_bytes(item.target.bytes),
-            kind.map_or_else(String::new, |kind| format!("{kind}; "))
+            kind.map_or_else(String::new, |kind| format!("{kind}; ")),
+            failure
+                .as_ref()
+                .map_or_else(String::new, |failure| format!(": {failure}"))
         ))
         .relative()
         // A virtualized row is only as wide as its content otherwise, and
@@ -683,15 +714,16 @@ fn row(
         .border_b_1()
         .border_color(theme.divider())
         .when(state.dimmed(), |row| row.opacity(0.55))
-        .when(state == Row::Current, |row| {
-            row.bg(theme.accent.opacity(0.1)).child(
+        .when(matches!(state, Row::Current | Row::Paused), |row| {
+            let accent = state.color(theme);
+            row.bg(accent.opacity(0.1)).child(
                 div()
                     .absolute()
                     .left_0()
                     .top_0()
                     .bottom_0()
                     .w(px(2.))
-                    .bg(theme.accent),
+                    .bg(accent),
             )
         })
         .child(checkbox(state, theme))
@@ -718,8 +750,7 @@ fn row(
                     second
                         .text_size(text::CAPTION)
                         .whitespace_nowrap()
-                        .overflow_hidden()
-                        .text_ellipsis(),
+                        .overflow_hidden(),
                 ),
         )
         .children(
@@ -747,11 +778,54 @@ fn row(
                     .child(label),
             )
         });
-    let tip = match state {
-        Row::Failed(reason) => format!("{full}\n{reason}"),
-        _ => full,
+    let tip = match failure {
+        Some(failure) => format!("{full}\n{failure}"),
+        None => full,
     };
     with_tooltip(row, tip)
+}
+
+/// Why an item failed, after what had already gone from it: a failed item
+/// is still there, but it may not be whole.
+fn failure_line(reason: &str, partial: u64) -> String {
+    if partial == 0 {
+        return reason.to_string();
+    }
+    format!(
+        "partly deleted ({}) \u{b7} {reason}",
+        entries_phrase(partial)
+    )
+}
+
+/// [`failure_line`] for the row itself. A read-only stop leads with what
+/// happened and shortens only the path, by whole names; the tooltip and the
+/// screen reader have it all.
+fn short_failure(
+    reason: &str,
+    partial: u64,
+    separator: char,
+    budget: usize,
+) -> String {
+    let Some(path) = disktree_core::removal::read_only_stop_path(reason) else {
+        return failure_line(reason, partial);
+    };
+    let lead = if partial > 0 {
+        "partly deleted \u{b7} read-only: "
+    } else {
+        "read-only: "
+    };
+    let room = budget.saturating_sub(lead.chars().count());
+    let path = crate::run_list::elide_middle(path, separator, room);
+    format!("{lead}{path}")
+}
+
+/// "1 file or folder", "1204 files and folders".
+pub fn entries_phrase(count: u64) -> String {
+    if count == 1 {
+        "1 file or folder".to_string()
+    } else {
+        format!("{} files and folders", widgets::human_count(count))
+    }
 }
 
 /// A drawn checkbox, not a glyph: an outline while waiting, a dot in the
@@ -766,6 +840,7 @@ fn checkbox(state: Row<'_>, theme: &Theme) -> Div {
         _ => None,
     };
     let filled = mark.is_some();
+    let in_hand = matches!(state, Row::Current | Row::Paused);
     div()
         .flex_shrink_0()
         .size(icon::MD)
@@ -773,7 +848,7 @@ fn checkbox(state: Row<'_>, theme: &Theme) -> Div {
         .items_center()
         .justify_center()
         .border_1()
-        .border_color(if filled || state == Row::Current {
+        .border_color(if filled || in_hand {
             color
         } else {
             theme.control_border()
@@ -782,9 +857,7 @@ fn checkbox(state: Row<'_>, theme: &Theme) -> Div {
         .children(mark.map(|mark| {
             gpui_omarchy::icon(mark).size(icon::SM).text_color(ink)
         }))
-        .when(state == Row::Current, |box_| {
-            box_.child(div().size(space::XS).bg(color))
-        })
+        .when(in_hand, |box_| box_.child(div().size(space::XS).bg(color)))
 }
 
 /// What the run has done and what it is worth, beside the list: while it
@@ -1089,6 +1162,11 @@ fn note(app: &Disktree, phase: Phase) -> &'static str {
              was removed stays in the treemap, greyed out, until you \
              rescan."
         }
+        (Phase::Done, RemovalMode::Permanent) if stopped_read_only(app) => {
+            "Read-only directories were left in place. Anything already \
+             deleted is gone. To delete the rest, mark the item again and \
+             choose Remove read-only directories when PwrDisk asks."
+        }
         (Phase::Done, RemovalMode::Permanent) => {
             "What was removed stays in the treemap, greyed out, until you \
              rescan; it cannot be marked again."
@@ -1097,6 +1175,15 @@ fn note(app: &Disktree, phase: Phase) -> &'static str {
             "A succeeded command exited successfully; it does not mean its whole scope is gone. Reported is scope allocation; observed is the measured free-space change. Open files, APFS clones and snapshots can retain blocks. A failed or cancelled owner command deleted nothing else: inspect it, then decide again in a new review."
         }
     }
+}
+
+/// Whether an item was left because it holds read-only directories, which
+/// the person can still choose to remove.
+fn stopped_read_only(app: &Disktree) -> bool {
+    app.run_list.items.iter().any(|item| {
+        matches!(&item.status, Status::Failed(reason)
+            if disktree_core::removal::is_read_only_stop(reason))
+    })
 }
 
 /// Free space gained since the run started: sampled live while it runs,
@@ -1202,4 +1289,32 @@ fn caption(text_: impl Into<SharedString>, theme: &Theme) -> Div {
         .text_size(text::CAPTION)
         .text_color(theme.secondary)
         .child(text_.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The row once shortened "stopped at read-only directory" to
+    /// "stopped at read-on\u{2026}", losing the reason itself.
+    #[test]
+    fn a_read_only_failure_keeps_its_reason_and_the_directory_name() {
+        let reason = "stopped at read-only directory \
+                      .eval/runs/a/home/go/pkg/mod/golang.org/x/tools@v0.38.0";
+        let line = short_failure(reason, 1_204, '/', 60);
+        assert!(line.starts_with("partly deleted \u{b7} read-only: "));
+        assert!(line.ends_with("/x/tools@v0.38.0"), "{line}");
+        assert!(line.chars().count() <= 60, "{line}");
+        let whole = failure_line(reason, 1_204);
+        assert!(whole.contains(reason), "{whole}");
+        assert!(whole.contains("files and folders"), "{whole}");
+
+        // The item itself, and any other failure, are said in full.
+        for reason in [
+            "stopped at read-only directory (owner write permission is off)",
+            "Already gone",
+        ] {
+            assert_eq!(short_failure(reason, 0, '/', 60), reason);
+        }
+    }
 }
