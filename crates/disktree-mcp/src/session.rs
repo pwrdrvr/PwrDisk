@@ -2886,8 +2886,12 @@ impl Session {
                 crate::report::observed(removal.observed),
                 age(now, removal.at),
             );
-            // Cleanup steps already say why above.
-            if removal.mode != "owner_cleanup" {
+            // Cleanup steps already name their own reason above, but still
+            // need partial-deletion counts and read-only guidance when a
+            // permanent DeleteFiles step stopped mid-tree.
+            if removal.mode == "owner_cleanup" {
+                out.push_str(&crate::report::cleanup_failure_notes(&removal));
+            } else {
                 out.push_str(&crate::report::failures(&removal));
             }
         }
@@ -6973,5 +6977,61 @@ mod tests {
         let live_status = session.status();
         assert!(live_status.contains("live scan"), "{live_status}");
         assert!(!live_status.contains("Cached snapshot:"), "{live_status}");
+    }
+
+    #[test]
+    fn status_includes_partial_and_read_only_guidance_for_owner_cleanup() {
+        let mut session = Session::standalone();
+        session.window = Some(State {
+            version: VERSION,
+            app_version: "0.32.1".into(),
+            root: PathBuf::from("/tmp/root"),
+            current: PathBuf::from("/tmp/root"),
+            screen: "done".into(),
+            scanning: false,
+            scanned: true,
+            marks: vec![],
+            estimate: None,
+            space: None,
+            removal: Some(disktree_link::Removal {
+                mode: "owner_cleanup".into(),
+                removed: 0,
+                failed: 1,
+                bytes: 0,
+                freed: None,
+                observed: None,
+                at: now(),
+                cleanup: vec![],
+                failures: vec![disktree_link::RemovalFailure {
+                    path: PathBuf::from("/tmp/root/worktree"),
+                    reason: disktree_core::cleanup::Issue::new(
+                        disktree_core::cleanup::Problem::RemovalFailed,
+                        "stopped at read-only directory \
+                         go/pkg/mod/tools@v0.38.0",
+                    )
+                    .description(),
+                    partial: 17,
+                }],
+            }),
+            removal_operation: None,
+            awaiting_approval: None,
+            removals: None,
+            tree: None,
+            insights: vec![],
+            remote: None,
+        });
+        let status = session.status();
+        assert!(
+            status.contains(
+                "Partial deletion: /tmp/root/worktree \u{00b7} 17 files and \
+                 folders in it were already deleted"
+            ),
+            "{status}"
+        );
+        assert!(
+            status.contains("Do not change their permissions"),
+            "{status}"
+        );
+        assert!(status.contains("PwrDisk's Review"), "{status}");
     }
 }

@@ -1994,8 +1994,9 @@ fn run(
     let mut allow_read_only = read_only_policy == ReadOnlyPolicy::Remove;
     // The plan was judged against a mount table up to `MOUNTS_FRESH` old,
     // or, right after start, not read yet. Judged again against a fresh
-    // read, here on the worker, before anything is touched.
-    let mounts = read_mount_table();
+    // read, here on the worker, before anything is touched. Refreshed if a
+    // read-only prompt pauses the run so subsequent targets see current mounts.
+    let mut mounts = read_mount_table();
     // Links too: one put on the way down since the plan was made would lead
     // the trash out of the root. Permanent removal on Unix refuses that by
     // itself; see [`open_parent`].
@@ -2053,97 +2054,98 @@ fn run(
         };
         let before = (mode == RemovalMode::OwnerCleanup).then(sample).flatten();
         let progress = Progress::new(sender, PROGRESS_EVERY);
-        let remove_permanent = |allow: &mut bool,
-                                recheck_cleanup: &dyn Fn() -> Result<
-            (),
-            Issue,
-        >|
-         -> Result<(), Issue> {
-            let attempt = remove_permanently_counting(
-                &target.path,
-                &plan.root,
-                &pool,
-                *allow,
-                None,
-                &|count| progress.batch(count),
-            );
-            match attempt {
-                Ok(()) => Ok(()),
-                Err(RemoveError::Io(error)) => {
-                    Err(Issue::new(Problem::RemovalFailed, error.to_string()))
-                }
-                Err(RemoveError::ReadOnlyDir {
-                    path: ro_path,
-                    target_id,
-                }) => {
-                    if read_only_policy == ReadOnlyPolicy::Ask
-                        && !cancel.load(Ordering::Relaxed)
-                    {
-                        progress.settle();
-                        let _ = sender.send(RemovalEvent::ReadOnlyDir {
-                            target: target.path.clone(),
-                            path: ro_path.clone(),
-                        });
-                        let decision = decision_rx
-                            .recv()
-                            .unwrap_or(ReadOnlyDecision::Stop);
-                        if decision == ReadOnlyDecision::Remove
+        let remove_permanent =
+            |allow: &mut bool,
+             mounts: &mut MountTable,
+             recheck_cleanup: &dyn Fn() -> Result<(), Issue>|
+             -> Result<(), Issue> {
+                let attempt = remove_permanently_counting(
+                    &target.path,
+                    &plan.root,
+                    &pool,
+                    *allow,
+                    None,
+                    &|count| progress.batch(count),
+                );
+                match attempt {
+                    Ok(()) => Ok(()),
+                    Err(RemoveError::Io(error)) => Err(Issue::new(
+                        Problem::RemovalFailed,
+                        error.to_string(),
+                    )),
+                    Err(RemoveError::ReadOnlyDir {
+                        path: ro_path,
+                        target_id,
+                    }) => {
+                        if read_only_policy == ReadOnlyPolicy::Ask
                             && !cancel.load(Ordering::Relaxed)
                         {
-                            // Re-check guards and any cleanup identity
-                            // preflight against a fresh mount read: the
-                            // prompt may have stayed open while mounts,
-                            // links or the target itself changed.
-                            let fresh_mounts = read_mount_table();
-                            if let Some(reason) = check_guards(&fresh_mounts) {
-                                return Err(Issue::new(
-                                    Problem::Refused,
-                                    reason,
-                                ));
-                            }
-                            recheck_cleanup()?;
-                            *allow = true;
-                            return remove_permanently_counting(
-                                &target.path,
-                                &plan.root,
-                                &pool,
-                                true,
-                                target_id,
-                                &|count| progress.batch(count),
-                            )
-                            .map_err(|error| {
-                                Issue::new(
-                                    Problem::RemovalFailed,
-                                    error.into_io(&target.path).to_string(),
-                                )
+                            progress.settle();
+                            let _ = sender.send(RemovalEvent::ReadOnlyDir {
+                                target: target.path.clone(),
+                                path: ro_path.clone(),
                             });
+                            let decision = decision_rx
+                                .recv()
+                                .unwrap_or(ReadOnlyDecision::Stop);
+                            if decision == ReadOnlyDecision::Remove
+                                && !cancel.load(Ordering::Relaxed)
+                            {
+                                // Refresh the mount table for both this target
+                                // and any subsequent targets in the batch: the
+                                // prompt may have stayed open while mounts,
+                                // links or the target itself changed.
+                                *mounts = read_mount_table();
+                                if let Some(reason) = check_guards(mounts) {
+                                    return Err(Issue::new(
+                                        Problem::Refused,
+                                        reason,
+                                    ));
+                                }
+                                recheck_cleanup()?;
+                                *allow = true;
+                                return remove_permanently_counting(
+                                    &target.path,
+                                    &plan.root,
+                                    &pool,
+                                    true,
+                                    target_id,
+                                    &|count| progress.batch(count),
+                                )
+                                .map_err(|error| {
+                                    Issue::new(
+                                        Problem::RemovalFailed,
+                                        error.into_io(&target.path).to_string(),
+                                    )
+                                });
+                            }
+                            cancel.store(true, Ordering::Relaxed);
                         }
-                        cancel.store(true, Ordering::Relaxed);
+                        Err(Issue::new(
+                            Problem::RemovalFailed,
+                            read_only_stopped_message(&target.path, &ro_path),
+                        ))
                     }
-                    Err(Issue::new(
-                        Problem::RemovalFailed,
-                        read_only_stopped_message(&target.path, &ro_path),
-                    ))
                 }
-            }
-        };
+            };
         let outcome = if let Some(reason) = reason {
             Err(io::Error::other(reason))
         } else {
             match mode {
                 RemovalMode::Permanent => {
-                    remove_permanent(&mut allow_read_only, &|| Ok(())).map_err(
-                        |issue| {
-                            if is_read_only_stop(&issue.detail) {
-                                io::Error::new(
-                                    io::ErrorKind::PermissionDenied,
-                                    issue.detail,
-                                )
-                            } else {
-                                io::Error::other(issue.detail)
-                            }
-                        },
-                    )
+                    remove_permanent(&mut allow_read_only, &mut mounts, &|| {
+                        Ok(())
+                    })
+                    .map_err(|issue| {
+                        if is_read_only_stop(&issue.detail) {
+                            io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                issue.detail,
+                            )
+                        } else {
+                            io::Error::other(issue.detail)
+                        }
+                    })
                 }
                 RemovalMode::Trash => move_to_trash(&target.path, backend),
                 RemovalMode::OwnerCleanup => Ok(()),
@@ -2176,11 +2178,11 @@ fn run(
                                     },
                                 )
                             }
-                            _ => {
-                                remove_permanent(&mut allow_read_only, &|| {
-                                    approved.preflight(index)
-                                })
-                            }
+                            _ => remove_permanent(
+                                &mut allow_read_only,
+                                &mut mounts,
+                                &|| approved.preflight(index),
+                            ),
                         }
                     }
                     None => Err(Issue::new(
@@ -2389,7 +2391,7 @@ fn remove_permanently_counting(
     expected_identity: Option<TargetIdentity>,
     removed: &(dyn Fn(u64) + Sync),
 ) -> Result<(), RemoveError> {
-    use rustix::fs::{AtFlags, FileType, fstat, statat, unlinkat};
+    use rustix::fs::{AtFlags, FileType, statat, unlinkat};
     use rustix::io::Errno;
 
     let (parent, name) = open_parent(path, root)?;
@@ -2426,16 +2428,37 @@ fn remove_permanently_counting(
         Err(Errno::ACCESS)
             if !euid.is_root()
                 && is_owned_restricted_dir(&stat, euid)
-                && !is_immutable(&stat)
-                && fstat(&parent).is_ok_and(|p| p.st_dev == stat.st_dev) =>
+                && !is_immutable(&stat) =>
         {
+            let Ok(parent_vol) = Volume::of(&parent) else {
+                return Err(describe_permission_error(
+                    path,
+                    path,
+                    Some(&parent),
+                    Some(&stat),
+                    true,
+                    Errno::ACCESS,
+                )
+                .into());
+            };
+            if !parent_vol.contains(&Volume::of_child(&parent, name, &stat)) {
+                return Err(describe_permission_error(
+                    path,
+                    path,
+                    Some(&parent),
+                    Some(&stat),
+                    true,
+                    Errno::ACCESS,
+                )
+                .into());
+            }
             if !allow_read_only {
                 return Err(RemoveError::ReadOnlyDir {
                     path: path.to_path_buf(),
                     target_id: Some(target_id),
                 });
             }
-            make_dir_accessible(&parent, name, &stat, None, None)?;
+            make_dir_accessible(&parent, name, &stat, Some(&parent_vol), None)?;
             open_dir(&parent, name)?
         }
         Err(error) => {
@@ -2858,6 +2881,21 @@ impl Volume {
         })
     }
 
+    /// Volume identity for an unopened child entry (such as an unreadable
+    /// `0000`/`0111` directory), resolving Linux `stx_mnt_id` without opening
+    /// it for read so nested bind mounts are never misclassified as read-only
+    /// directories and unmounted btrfs subvolumes stay on the same mount.
+    fn of_child<P: rustix::path::Arg>(
+        parent: &std::os::fd::OwnedFd,
+        name: P,
+        stat: &rustix::fs::Stat,
+    ) -> Self {
+        Self {
+            device: *stat,
+            mount: child_mount_id(parent, name),
+        }
+    }
+
     /// Whether `other` is on the same mount. Where the kernel names mounts,
     /// that decides: a btrfs subvolume that is not mounted has its own
     /// `st_dev` but is the same mount, and the scan showed it as part of the
@@ -2881,8 +2919,28 @@ fn mount_id(dir: &std::os::fd::OwnedFd) -> Option<u64> {
         .map(|stat| stat.stx_mnt_id)
 }
 
+#[cfg(target_os = "linux")]
+fn child_mount_id<P: rustix::path::Arg>(
+    parent: &std::os::fd::OwnedFd,
+    name: P,
+) -> Option<u64> {
+    use rustix::fs::{AtFlags, StatxFlags, statx};
+    statx(parent, name, AtFlags::SYMLINK_NOFOLLOW, StatxFlags::MNT_ID)
+        .ok()
+        .filter(|stat| stat.stx_mask & StatxFlags::MNT_ID.bits() != 0)
+        .map(|stat| stat.stx_mnt_id)
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 const fn mount_id(_dir: &std::os::fd::OwnedFd) -> Option<u64> {
+    None
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn child_mount_id<P: rustix::path::Arg>(
+    _parent: &std::os::fd::OwnedFd,
+    _name: P,
+) -> Option<u64> {
     None
 }
 
@@ -3327,46 +3385,65 @@ fn remove_child_directory(
                 (sweep.removed)(1);
                 return Ok(());
             }
-            if let Some(stat) = stat
-                && !sweep.euid.is_root()
-                && is_owned_restricted_dir(&stat, sweep.euid)
-                && !is_immutable(&stat)
-                && stat.st_dev == sweep.top.device.st_dev
-            {
-                if !sweep.allow_read_only {
-                    return Err(RemoveError::ReadOnlyDir {
-                        path: failing,
-                        target_id: None,
-                    });
+            if let Some(stat) = stat {
+                let child_vol = Volume::of_child(dir, name, &stat);
+                if !sweep.top.contains(&child_vol) {
+                    return Err(io::Error::other(format!(
+                        "stopped at {}: another filesystem is mounted there, \
+                         and nothing on it was touched",
+                        failing.display()
+                    ))
+                    .into());
                 }
-                make_dir_accessible(
-                    dir,
-                    name,
-                    &stat,
-                    Some(&sweep.top),
-                    Some(sweep),
-                )?;
-                match open_dir(dir, name) {
-                    Ok(child) => child,
-                    Err(Errno::NOENT) => return Ok(()),
-                    Err(error) => {
-                        return Err(describe_permission_error(
-                            &sweep.target,
-                            &failing,
-                            Some(dir),
-                            Some(&stat),
-                            false,
-                            error,
-                        )
-                        .into());
+                if !sweep.euid.is_root()
+                    && is_owned_restricted_dir(&stat, sweep.euid)
+                    && !is_immutable(&stat)
+                {
+                    if !sweep.allow_read_only {
+                        return Err(RemoveError::ReadOnlyDir {
+                            path: failing,
+                            target_id: None,
+                        });
                     }
+                    make_dir_accessible(
+                        dir,
+                        name,
+                        &stat,
+                        Some(&sweep.top),
+                        Some(sweep),
+                    )?;
+                    match open_dir(dir, name) {
+                        Ok(child) => child,
+                        Err(Errno::NOENT) => return Ok(()),
+                        Err(error) => {
+                            return Err(describe_permission_error(
+                                &sweep.target,
+                                &failing,
+                                Some(dir),
+                                Some(&stat),
+                                false,
+                                error,
+                            )
+                            .into());
+                        }
+                    }
+                } else {
+                    return Err(describe_permission_error(
+                        &sweep.target,
+                        &failing,
+                        Some(dir),
+                        Some(&stat),
+                        false,
+                        Errno::ACCESS,
+                    )
+                    .into());
                 }
             } else {
                 return Err(describe_permission_error(
                     &sweep.target,
                     &failing,
                     Some(dir),
-                    stat.as_ref(),
+                    None,
                     false,
                     Errno::ACCESS,
                 )
@@ -6785,6 +6862,78 @@ mod tests {
         let _ = fs::set_permissions(&secret, fs::Permissions::from_mode(0o644));
         result.expect("0000 regular file should unlink cleanly");
         assert!(!secret.exists());
+    }
+
+    /// An unreadable (`0000`) owned child directory whose volume/mount differs
+    /// from the target's `Volume` (e.g. a Linux bind mount or separate
+    /// filesystem) must stop immediately with the nested-mount error rather
+    /// than being misclassified as `ReadOnlyDir` or having `chmod` called.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_child_on_other_volume_is_not_classified_as_read_only() {
+        use rustix::fs::{AtFlags, statat};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if rustix::process::geteuid().is_root() {
+            return;
+        }
+        let temp = removable_tempdir();
+        let target = temp.path().join("target");
+        let child = target.join("mounted");
+        fs::create_dir_all(&child).expect("mkdir");
+        fs::set_permissions(&child, fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+
+        let dir = open_root(&target).expect("open");
+        let stat =
+            statat(&dir, c"mounted", AtFlags::SYMLINK_NOFOLLOW).expect("stat");
+        let parent_vol = Volume::of(&dir).expect("parent vol");
+        let child_vol = Volume::of_child(&dir, c"mounted", &stat);
+        assert!(
+            parent_vol.contains(&child_vol),
+            "unreadable child on the same mount must match parent volume"
+        );
+
+        for allow_read_only in [false, true] {
+            let mut top = Volume::of(&dir).expect("vol");
+            top.device.st_dev = top.device.st_dev.wrapping_add(1);
+            top.mount = top.mount.map(|id| id.wrapping_add(1));
+            let sweep =
+                Sweep::new(top, 8, allow_read_only, target.clone(), &|_| {});
+            let err = sweep
+                .run(&SweepPool::new(1), || {
+                    remove_child_directory(
+                        &dir, &sweep, &target, c"mounted", false,
+                    )
+                })
+                .expect_err("must stop at foreign mount");
+            match err {
+                RemoveError::Io(io_err) => {
+                    assert!(
+                        io_err
+                            .to_string()
+                            .contains("another filesystem is mounted there"),
+                        "expected nested-mount stop, got: {io_err}"
+                    );
+                }
+                RemoveError::ReadOnlyDir { path, .. } => {
+                    panic!(
+                        "foreign mount misclassified as ReadOnlyDir: {}",
+                        path.display()
+                    );
+                }
+            }
+            assert_eq!(
+                sweep.chmod_calls.load(Ordering::Relaxed),
+                0,
+                "must never chmod a foreign mount"
+            );
+        }
+
+        let mode =
+            fs::metadata(&child).expect("meta").permissions().mode() & 0o777;
+        let _ = fs::set_permissions(&child, fs::Permissions::from_mode(0o755));
+        assert_eq!(mode, 0o000, "foreign mount mode must remain untouched");
     }
 
     /// DST interleaving: in `OwnerCleanup` (Delete these files myself), if

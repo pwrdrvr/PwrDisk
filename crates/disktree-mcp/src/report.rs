@@ -27,6 +27,11 @@ pub fn observed(delta: Option<i64>) -> String {
     )
 }
 
+const READ_ONLY_GUIDANCE: &str = "Read-only directories were left as they are. \
+Do not change their permissions or delete them another way. The user can \
+delete the item from PwrDisk's Review, which asks them before it removes \
+read-only directories.\n";
+
 /// Why items of the last removal failed, one line each. A read-only stop is
 /// the person's to answer, in the window, so it says that and never invites
 /// a `chmod`.
@@ -55,12 +60,30 @@ pub fn failures(removal: &disktree_link::Removal) -> String {
     if removal.failures.iter().any(|failure| {
         disktree_core::removal::is_read_only_stop(&failure.reason)
     }) {
-        out.push_str(
-            "Read-only directories were left as they are. Do not change \
-             their permissions or delete them another way. The user can \
-             delete the item from PwrDisk's Review, which asks them before \
-             it removes read-only directories.\n",
-        );
+        out.push_str(READ_ONLY_GUIDANCE);
+    }
+    out
+}
+
+/// Partial-deletion counts and read-only guidance for an `owner_cleanup` run,
+/// whose per-step reasons were already rendered from `removal.cleanup`.
+pub fn cleanup_failure_notes(removal: &disktree_link::Removal) -> String {
+    let mut out = String::new();
+    for failure in &removal.failures {
+        if failure.partial > 0 {
+            let _ = writeln!(
+                out,
+                "Partial deletion: {} \u{00b7} {} files and folders in it \
+                 were already deleted",
+                failure.path.display(),
+                human_count(failure.partial)
+            );
+        }
+    }
+    if removal.failures.iter().any(|failure| {
+        disktree_core::removal::is_read_only_stop(&failure.reason)
+    }) {
+        out.push_str(READ_ONLY_GUIDANCE);
     }
     out
 }
@@ -488,5 +511,40 @@ mod tests {
         assert!(lines[1].contains("30 B  c "), "{}", lines[1]);
         assert!(lines[2].contains("1 more"), "{}", lines[2]);
         assert!(lines[2].contains("10 B"), "{}", lines[2]);
+    }
+
+    #[test]
+    fn cleanup_failure_notes_report_partial_deletions_and_read_only_guidance() {
+        let removal = disktree_link::Removal {
+            mode: "owner_cleanup".into(),
+            removed: 0,
+            failed: 1,
+            bytes: 0,
+            freed: None,
+            observed: None,
+            at: 0,
+            cleanup: vec![],
+            failures: vec![disktree_link::RemovalFailure {
+                path: PathBuf::from("/scratch/worktree"),
+                reason: disktree_core::cleanup::Issue::new(
+                    disktree_core::cleanup::Problem::RemovalFailed,
+                    "stopped at read-only directory go/mod",
+                )
+                .description(),
+                partial: 42,
+            }],
+        };
+        let notes = cleanup_failure_notes(&removal);
+        assert!(
+            notes.contains(
+                "Partial deletion: /scratch/worktree \u{00b7} 42 files and folders in it were already deleted"
+            ),
+            "{notes}"
+        );
+        assert!(notes.contains("Do not change their permissions"), "{notes}");
+        assert!(
+            !notes.contains("Failed: /scratch/worktree"),
+            "does not duplicate cleanup step failure line: {notes}"
+        );
     }
 }
