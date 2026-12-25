@@ -2285,9 +2285,30 @@ struct TargetIdentity {
     ino: u64,
 }
 
+#[cfg(unix)]
+impl TargetIdentity {
+    #[allow(
+        clippy::useless_conversion,
+        reason = "st_dev is i32 on macOS and u64 on Linux"
+    )]
+    fn of(stat: &rustix::fs::Stat) -> Self {
+        Self {
+            dev: u64::try_from(stat.st_dev).unwrap_or(0),
+            ino: stat.st_ino,
+        }
+    }
+}
+
 /// Internal error from permanent removal: either an owned read-only directory
 /// that the user can opt to make writable, or a plain I/O error.
 enum RemoveError {
+    #[cfg_attr(
+        not(unix),
+        expect(
+            dead_code,
+            reason = "only Unix permanent removal pauses on read-only directories"
+        )
+    )]
     ReadOnlyDir {
         path: PathBuf,
         target_id: Option<TargetIdentity>,
@@ -2396,10 +2417,7 @@ fn remove_permanently_counting(
 
     let (parent, name) = open_parent(path, root)?;
     let stat = statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    let target_id = TargetIdentity {
-        dev: u64::try_from(stat.st_dev).unwrap_or(0),
-        ino: stat.st_ino,
-    };
+    let target_id = TargetIdentity::of(&stat);
     if let Some(expected) = expected_identity
         && target_id != expected
     {
@@ -2475,10 +2493,7 @@ fn remove_permanently_counting(
     };
     let top = Volume::of(&dir)?;
     let top_stat = top.device;
-    let opened_id = TargetIdentity {
-        dev: u64::try_from(top_stat.st_dev).unwrap_or(0),
-        ino: top_stat.st_ino,
-    };
+    let opened_id = TargetIdentity::of(&top_stat);
     if let Some(expected) = expected_identity
         && opened_id != expected
     {
