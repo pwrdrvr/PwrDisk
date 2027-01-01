@@ -788,6 +788,13 @@ pub struct Disktree {
     /// this is whether the person has opened it. It stays open for the
     /// session, whatever is selected, so it is not undone by every arrow.
     pub selection_details: bool,
+    /// The last frame drew the selection, and with it the button that
+    /// answers a copied path.
+    pub selection_drawn: bool,
+    /// The path copied last, for as long as its button says so.
+    pub copied_path: Option<PathBuf>,
+    /// Clears `copied_path`; a newer copy replaces it and its wait.
+    copied_path_reset: Option<gpui_kit::Task<()>>,
     pub focus: FocusHandle,
     /// The app is quitting: what this window holds is left to the system,
     /// which takes a process's memory back whole when it exits.
@@ -1238,6 +1245,9 @@ impl Disktree {
             app_menu_open: false,
             show_selection: true,
             selection_details: false,
+            selection_drawn: false,
+            copied_path: None,
+            copied_path_reset: None,
             focus: cx.focus_handle(),
             crumb_menu: None,
             path_input: None,
@@ -6016,6 +6026,41 @@ impl Disktree {
         cx.reveal_path(&path);
     }
 
+    /// Copy the path of the tile a key acts on.
+    pub fn copy_target_path(&mut self, cx: &mut Context<'_, Self>) {
+        let crumbs =
+            self.action_target().unwrap_or_else(|| self.crumbs.clone());
+        if let Some(path) = self.path_at(&crumbs) {
+            self.copy_path(path, cx);
+        }
+    }
+
+    /// Copy `path` in full, not as the panel shortens it: `~` means nothing
+    /// to most programs, nor to a shell once the path is quoted.
+    pub fn copy_path(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
+            path.display().to_string(),
+        ));
+        if !self.selection_drawn {
+            self.say(
+                format!("copied {}", self.display_path(&path)),
+                Status::Success,
+                cx,
+            );
+        }
+        self.copied_path = Some(path);
+        self.copied_path_reset = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(crate::settings::COPY_FEEDBACK)
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.copied_path = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
     /// Every binding, in reading order of the hint bar, so the keys and the
     /// documented list cannot drift apart.
     fn dispatch_key(
@@ -6285,6 +6330,7 @@ impl Disktree {
                 cx.notify();
             }
             "o" if !control => self.reveal_target(cx),
+            "y" if !control => self.copy_target_path(cx),
             "?" => {
                 self.open_help(cx);
             }

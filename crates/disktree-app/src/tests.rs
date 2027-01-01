@@ -4373,6 +4373,103 @@ fn showing_a_tile_that_is_gone_says_so_instead(cx: &mut TestAppContext) {
     assert!(message.contains("no longer on disk"), "{message}");
 }
 
+/// The button copies the path it sits beside, in full, and answers on
+/// itself for a moment, for that path only.
+#[gpui_kit::test]
+fn the_copy_button_copies_the_path_it_follows(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    // Shown as `~/junk`, so a copy of the display form would be caught.
+    let junk = temp.path().join("junk");
+    update(&view, cx, |app, cx| {
+        app.home = Some(temp.path().to_path_buf());
+        app.selected = app.crumbs_for_path(&junk);
+        cx.notify();
+    });
+    click_on(cx, "copy-path");
+    assert_eq!(clipboard(cx), junk.display().to_string());
+    assert_eq!(
+        read(&view, cx, |app| app.copied_path.clone()),
+        Some(junk.clone())
+    );
+    assert!(read(&view, cx, Disktree::notice).is_none(), "no toast");
+
+    // A second copy starts the wait again.
+    let most = crate::settings::COPY_FEEDBACK * 2 / 3;
+    cx.executor().advance_clock(most);
+    click_on(cx, "copy-path");
+    cx.executor().advance_clock(most);
+    cx.run_until_parked();
+    assert!(read(&view, cx, |app| app.copied_path.is_some()));
+    cx.executor().advance_clock(most);
+    cx.run_until_parked();
+    assert!(read(&view, cx, |app| app.copied_path.is_none()));
+}
+
+/// `y` copies what `o` would show, and says so in a toast only when the
+/// panel's button is not there to answer.
+#[gpui_kit::test]
+fn y_copies_the_path_with_or_without_the_panel(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx) = view_over(temp.path(), cx);
+    draw(cx);
+    let (junk, keep) = (temp.path().join("junk"), temp.path().join("keep"));
+    update(&view, cx, |app, _| {
+        app.selected = app.crumbs_for_path(&junk);
+    });
+    press(cx, "y");
+    assert_eq!(clipboard(cx), junk.display().to_string());
+    assert!(read(&view, cx, Disktree::notice).is_none());
+
+    update(&view, cx, |app, _| {
+        app.selected = app.crumbs_for_path(&keep);
+    });
+    press(cx, "p");
+    assert!(cx.debug_bounds("copy-path").is_none());
+    press(cx, "y");
+    assert_eq!(clipboard(cx), keep.display().to_string());
+    let (message, _) = read(&view, cx, Disktree::notice).expect("a toast");
+    assert!(message.starts_with("copied "), "{message}");
+}
+
+/// An SSH scan's path is the host's own, with no local home to shorten it.
+#[gpui_kit::test]
+fn a_remote_path_is_copied_as_the_host_has_it(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = fixture();
+    let (view, cx, root) = remote_view_over(temp.path(), cx);
+    update(&view, cx, |app, cx| {
+        app.remote = Some("server".into());
+        app.selected = None;
+        cx.notify();
+    });
+    click_on(cx, "copy-path");
+    assert_eq!(clipboard(cx), root.display().to_string());
+}
+
+/// A long path gives way to the button, which stays inside the panel.
+#[gpui_kit::test]
+fn a_long_path_keeps_the_copy_button_in_sight(cx: &mut TestAppContext) {
+    cx.update(init);
+    let temp = removable_tempdir();
+    let long = temp.path().join("a-long-directory-name-".repeat(10));
+    std::fs::create_dir_all(&long).expect("mkdir");
+    std::fs::write(long.join("blob.bin"), vec![b'x'; 10_000]).expect("write");
+    let (view, cx) = view_over(temp.path(), cx);
+    update(&view, cx, |app, _| {
+        app.selected = app.crumbs_for_path(&long);
+    });
+    draw(cx);
+    let button = cx.debug_bounds("copy-path").expect("the button");
+    let window = cx.update(|window, _| window.viewport_size());
+    assert!(button.right() <= window.width, "{button:?}");
+    assert!(button.size.width >= crate::ui::size::POINTER_TARGET);
+    click_on(cx, "copy-path");
+    assert_eq!(clipboard(cx), long.display().to_string());
+}
+
 #[gpui_kit::test]
 fn command_chords_are_not_read_as_plain_letters(cx: &mut TestAppContext) {
     cx.update(init);
