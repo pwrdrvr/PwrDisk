@@ -1524,6 +1524,7 @@ fn explore(
     // only gives way when the mosaic would be too narrow to read.
     let panel = (app.show_selection || app.is_indexing())
         && width_rems >= PANEL_SHOWN_REMS;
+    app.selection_drawn = panel && !app.is_indexing();
     let compact =
         window.viewport_size().height.as_f32() / app.rem < COMPACT_PANEL_REMS;
     // The legend's row is the mosaic's column, less its padding.
@@ -4357,6 +4358,39 @@ fn worth_head(
     })
 }
 
+/// Copies the path it follows, and answers on itself with a check.
+fn copy_path_button(
+    app: &Disktree,
+    path: &Path,
+    theme: &Theme,
+    cx: &Context<'_, Disktree>,
+) -> impl IntoElement + use<> {
+    use gpui_omarchy::IconName;
+
+    let (glyph, label, ink) = if app.copied_path.as_deref() == Some(path) {
+        (IconName::Check, "Copied path", theme.bright)
+    } else {
+        (IconName::Copy, "Copy path", theme.secondary)
+    };
+    let path = path.to_path_buf();
+    with_tooltip(
+        button("copy-path", "", ButtonVariant::Secondary, cx)
+            .debug_selector(|| "copy-path".into())
+            .accessibility_label(label)
+            .tab_stop(true)
+            .flex_shrink_0()
+            .justify_center()
+            .p_0()
+            .size(size::POINTER_TARGET)
+            .child(gpui_omarchy::icon(glyph).size(icon::SM).text_color(ink))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.copy_path(path.clone(), cx);
+                window.focus(&this.focus, cx);
+            })),
+        label,
+    )
+}
+
 /// What the keys act on: its name and place, its size set large with its
 /// share of the scan, when it was last written, what git says, and the two
 /// things to do with it.
@@ -4396,48 +4430,55 @@ fn selection_section(
     let is_current_root = target == app.crumbs;
     let highlight = palette::highlight(theme);
 
-    let identity =
-        div()
-            .flex()
-            .flex_col()
-            .gap(space::XS)
-            .min_w_0()
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(space::SM)
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .w(space::XS)
-                            .h(text::HEADING)
-                            .bg(palette::category_accent(theme, node.category)),
-                    )
-                    .child(
-                        div()
-                            .text_size(text::HEADING)
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(theme.bright)
-                            .whitespace_nowrap()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .child(node.name().to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(text::CAPTION)
-                    .text_color(theme.secondary)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_ellipsis()
-                    .child(path.as_deref().map_or_else(String::new, |path| {
-                        app.display_path(path)
-                    })),
-            );
+    let identity = div()
+        .flex()
+        .flex_col()
+        .gap(space::XS)
+        .min_w_0()
+        .child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::SM)
+                .min_w_0()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .w(space::XS)
+                        .h(text::HEADING)
+                        .bg(palette::category_accent(theme, node.category)),
+                )
+                .child(
+                    div()
+                        .text_size(text::HEADING)
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(theme.bright)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(node.name().to_string()),
+                ),
+        )
+        .children(path.as_deref().map(|path| {
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(space::XS)
+                .min_w_0()
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(text::CAPTION)
+                        .text_color(theme.secondary)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .child(app.display_path(path)),
+                )
+                .child(copy_path_button(app, path, theme, cx))
+        }));
 
     // With private weights the card leads with the figure the tile is
     // sized by; the clone split under it still gives both.
@@ -8495,6 +8536,7 @@ fn help_overlay(app: &Disktree, cx: &Context<'_, Disktree>) -> Stateful<Div> {
                 "Show it in the file manager"
             },
         ),
+        ("y", "Copy its full path"),
         (
             "shift-u",
             "Updates: the version, the release channel, check now",

@@ -277,6 +277,7 @@ until the next scan.
 | `g` | the whole disk |
 | `p` | show or hide the selection line |
 | `o` | show it in Finder, File Explorer or the file manager |
+| `y` | copy its full path, as the button beside the path in the side panel does |
 | right-click | show that tile in Finder, File Explorer or the file manager |
 | `shift u` | updates: the version, the release channel, check now |
 | `?` | every key |
